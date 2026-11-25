@@ -1,0 +1,75 @@
+"""Regenerate mhxy_trade/assets/*.png from the reference screenshots, deterministically.
+
+    python tools/make_assets.py [--out DIR]
+
+Crops come from fixtures 01 (empty window), 02 (other side ticked) and 06 (summons view), cut at the rectangles
+mhxy_trade.layout defines. If layout.SCREENSHOT_CLIENT_ORIGIN or any rectangle changes, rerun this and commit the PNGs.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from mhxy_trade.assets import ASSET_DIR, ASSET_NAMES  # noqa: E402
+from mhxy_trade.imaging import load_png, save_png  # noqa: E402
+from mhxy_trade.layout import (CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN, checkbox_rect, slot_rect,  # noqa: E402
+                               summon_row_rect, title_band_rect, view_probe_rect)
+from mhxy_trade.model import Image  # noqa: E402
+
+FIXTURES = ROOT / "docs" / "reference" / "screenshots"
+SOURCE_FIXTURES = (1, 2, 6)
+
+
+def load_fixture_frame(n: int) -> Image:
+    """Client-area crop (1024x768) of reference screenshot n."""
+    matches = sorted(FIXTURES.glob(f"{n:02d}-*.png"))
+    if not matches:
+        raise FileNotFoundError(f"no reference screenshot {n:02d} in {FIXTURES}")
+    ox, oy = SCREENSHOT_CLIENT_ORIGIN
+    w, h = CLIENT_SIZE
+    return load_png(matches[0])[oy:oy + h, ox:ox + w].copy()
+
+
+def build_assets(frames: dict[int, Image]) -> dict[str, Image]:
+    f1, f2, f6 = frames[1], frames[2], frames[6]
+    crops = {
+        "title_band": title_band_rect().crop(f1),
+        "empty_slot": slot_rect("other", 0).crop(f1),
+        "empty_summon_row": summon_row_rect("own", 0).crop(f6),
+        "items_layout": view_probe_rect("items").crop(f1),
+        "summons_layout": view_probe_rect("summons").crop(f6),
+        "checkbox_checked": checkbox_rect("other", "items").crop(f2),
+        "checkbox_unchecked": checkbox_rect("own", "items").crop(f1),
+        "checkbox_unchecked_other": checkbox_rect("other", "items").crop(f1),
+    }
+    assert set(crops) == set(ASSET_NAMES), "make_assets and mhxy_trade.assets.Assets disagree on the asset list"
+    return {name: img.copy() for name, img in crops.items()}
+
+
+def write_assets(out_dir: Path) -> list[Path]:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    images = build_assets({n: load_fixture_frame(n) for n in SOURCE_FIXTURES})
+    paths = []
+    for name in ASSET_NAMES:
+        path = out_dir / f"{name}.png"
+        save_png(images[name], path)
+        paths.append(path)
+    return paths
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Regenerate the reference-image assets from the screenshot fixtures.")
+    ap.add_argument("--out", default=str(ASSET_DIR), help="output directory (default: mhxy_trade/assets)")
+    args = ap.parse_args(argv)
+    for path in write_assets(Path(args.out)):
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

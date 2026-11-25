@@ -1,0 +1,151 @@
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from conftest import FIXTURE_CLIENT_ORIGIN
+from mhxy_trade import layout
+from mhxy_trade.assets import ASSET_NAMES, load_assets
+from mhxy_trade.imaging import load_png
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, park_point, qty_rect, silver_rect,
+                               slot_rect, summon_row_rect, tab_rect, title_band_rect, tooltip_search_rect,
+                               trade_button_rect, view_probe_rect)
+from mhxy_trade.model import Rect
+
+from helpers import center, close_to, crop_row, crop_slot, to_client
+
+CLIENT_W, CLIENT_H = 1024, 768
+# tooltip rectangles measured on screenshots 07, 08, 09 (screenshot coordinates, 1px border colour 248,252,248)
+OBSERVED_TOOLTIPS = [Rect(6, 128, 314, 170), Rect(53, 126, 314, 170), Rect(129, 149, 314, 170)]
+
+
+def _every_rect():
+    for side in ("own", "other"):
+        for i in range(3):
+            yield f"slot {side} {i}", slot_rect(side, i)
+            yield f"qty {side} {i}", qty_rect(side, i)
+            yield f"row {side} {i}", summon_row_rect(side, i)
+        yield f"silver {side}", silver_rect(side)
+        for view in ("items", "summons"):
+            yield f"checkbox {side} {view}", checkbox_rect(side, view)
+    for view in ("items", "summons"):
+        yield f"tab {view}", tab_rect(view)
+        yield f"probe {view}", view_probe_rect(view)
+    yield "trade", trade_button_rect()
+    yield "cancel", cancel_button_rect()
+    yield "title", title_band_rect()
+    yield "dialog", dialog_rect()
+    for i in range(3):
+        yield f"tooltip search {i}", tooltip_search_rect(i)
+
+
+def test_origin_has_a_single_source():
+    assert FIXTURE_CLIENT_ORIGIN is layout.SCREENSHOT_CLIENT_ORIGIN
+
+
+def test_to_client_subtracts_the_origin():
+    ox, oy = layout.SCREENSHOT_CLIENT_ORIGIN
+    assert to_client(Rect(124, 135, 52, 52)) == Rect(124 - ox, 135 - oy, 52, 52) == slot_rect("own", 0)
+
+
+@pytest.mark.parametrize("name,rect", list(_every_rect()))
+def test_every_rect_lies_inside_the_client_area(name, rect):
+    assert rect.x >= 0 and rect.y >= 0 and rect.w > 0 and rect.h > 0, name
+    assert rect.x + rect.w <= CLIENT_W and rect.y + rect.h <= CLIENT_H, name
+
+
+def test_slot_geometry_matches_the_measured_grid():
+    for side, top in (("own", 135), ("other", 331)):
+        assert [slot_rect(side, i) for i in range(3)] == [
+            to_client(Rect(x, top, 52, 52)) for x in (124, 180, 236)]
+    assert qty_rect("other", 1) == to_client(Rect(180, 389, 52, 22))
+    assert silver_rect("own") == to_client(Rect(220, 106, 102, 22))
+    assert checkbox_rect("other", "summons") == to_client(Rect(329, 303, 22, 22))
+    assert center(trade_button_rect()) == to_client(Rect(383, 390, 70, 23)).center()
+
+
+def test_invalid_arguments_are_rejected():
+    for bad in (lambda: slot_rect("own", 3), lambda: slot_rect("own", -1), lambda: slot_rect("both", 0),
+                lambda: summon_row_rect("other", 3), lambda: checkbox_rect("own", "bag"), lambda: tab_rect("bag"),
+                lambda: tooltip_search_rect(3), lambda: silver_rect("x"), lambda: view_probe_rect("bag")):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_empty_slot_asset_matches_every_empty_slot(fixture_frame):
+    empty = load_assets().empty_slot
+    f1 = fixture_frame(1)
+    for side in ("own", "other"):
+        for i in range(3):
+            assert np.array_equal(crop_slot(f1, i, side), empty), (side, i)
+    f2 = fixture_frame(2)
+    assert not np.array_equal(crop_slot(f2, 0), empty)          # holds an item
+    assert np.array_equal(crop_slot(f2, 1), empty) and np.array_equal(crop_slot(f2, 2), empty)
+
+
+def test_empty_summon_row_matches_empty_rows_whatever_their_pixel_parity(fixture_frame):
+    # row tops alternate odd/even; the game's striped dialog background must not leak into the crop
+    empty = load_assets().empty_summon_row
+    f6 = fixture_frame(6)
+    assert len({summon_row_rect("own", i).y % 2 for i in range(3)}) == 2
+    for i in range(3):
+        assert np.array_equal(crop_row(f6, i, "own"), empty), i
+        assert not np.array_equal(crop_row(f6, i, "other"), empty), i
+
+
+def test_park_point_is_on_the_title_band():
+    x, y = park_point()
+    t = title_band_rect()
+    assert t.x <= x < t.x + t.w and t.y <= y < t.y + t.h
+
+
+def test_tooltip_search_rect_covers_every_observed_tooltip():
+    for slot, observed in enumerate(OBSERVED_TOOLTIPS):
+        search = tooltip_search_rect(slot)
+        o = to_client(observed)
+        assert search.x <= o.x and search.y <= o.y, slot
+        assert o.x + o.w <= search.x + search.w and o.y + o.h <= search.y + search.h, slot
+
+
+def test_tooltip_search_rect_is_generous_but_sensible():
+    for slot in range(3):
+        search = tooltip_search_rect(slot)
+        top_of_slot = slot_rect("other", slot).y
+        assert search.y + search.h <= top_of_slot                    # tooltips sit above the hovered slot
+        assert search.y >= title_band_rect().y + title_band_rect().h  # never swallows the title band
+        assert search.w <= 400 and search.h <= 260                   # not "the whole screen"
+
+
+def test_close_to_compares_each_component():
+    assert close_to(Rect(10, 10, 100, 50), Rect(13, 8, 98, 52), tol=3)
+    assert not close_to(Rect(10, 10, 100, 50), Rect(10, 10, 104, 50), tol=3)
+
+
+def _load_make_assets():
+    path = Path(__file__).resolve().parent.parent / "tools" / "make_assets.py"
+    spec = importlib.util.spec_from_file_location("make_assets", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_make_assets_regenerates_the_committed_assets_exactly(tmp_path):
+    module = _load_make_assets()
+    module.write_assets(tmp_path)
+    assert sorted(p.name for p in tmp_path.glob("*.png")) == sorted(f"{n}.png" for n in ASSET_NAMES)
+    committed = Path(module.ASSET_DIR)
+    for name in ASSET_NAMES:
+        assert np.array_equal(load_png(tmp_path / f"{name}.png"), load_png(committed / f"{name}.png")), name
+
+
+def test_assets_have_the_layout_sizes():
+    a = load_assets()
+    assert a.title_band.shape[:2] == (title_band_rect().h, title_band_rect().w)
+    assert a.empty_slot.shape[:2] == (52, 52)
+    assert a.empty_summon_row.shape[:2] == (summon_row_rect("own", 0).h, summon_row_rect("own", 0).w)
+    assert a.items_layout.shape[:2] == (view_probe_rect("items").h, view_probe_rect("items").w)
+    assert a.summons_layout.shape[:2] == (view_probe_rect("summons").h, view_probe_rect("summons").w)
+    for box in (a.checkbox_checked, a.checkbox_unchecked, a.checkbox_unchecked_other):
+        assert box.shape[:2] == (22, 22)
+    assert not np.array_equal(a.checkbox_unchecked, a.checkbox_unchecked_other)   # the two sides draw "off" differently

@@ -3,10 +3,9 @@ from pathlib import Path
 import pytest
 
 from mhxy_trade.imaging import load_png
+from mhxy_trade.layout import SCREENSHOT_CLIENT_ORIGIN as FIXTURE_CLIENT_ORIGIN  # single source of truth
 
 FIXTURES = Path(__file__).resolve().parent.parent / "docs" / "reference" / "screenshots"
-# Provisional estimate: screenshot 1036x831 minus 1024x768 -> 6 px each side, 63 px on top. Task 2 corrects it.
-FIXTURE_CLIENT_ORIGIN = (6, 63)
 
 
 def _raw(n: int):

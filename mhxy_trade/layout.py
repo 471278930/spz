@@ -1,0 +1,156 @@
+"""Where everything sits in the trade window.
+
+Every number below was measured pixel by pixel on the reference screenshots (docs/reference/screenshots), in
+*screenshot* coordinates; the public functions subtract SCREENSHOT_CLIENT_ORIGIN and return *client-area*
+coordinates (what Game.capture() returns, 1024x768). If the origin estimate ever turns out wrong, change that one
+constant, rerun tools/make_assets.py and commit the regenerated mhxy_trade/assets/*.png.
+
+Measurements (screenshots 01 and 06, exact box edges, border pixels included):
+  * dialog 106..606 x 70..428; title band blue 71..89
+  * silver boxes 102x22 at x=220, y=106 (own) / 302 (other)
+  * item slots 52x52 at x=124/180/236, y=135 / 331; quantity boxes 52x22 right below, y=193 / 389
+  * confirm tick boxes 22x22: items view (299,135) / (299,331), summons view (329,107) / (329,303)
+  * summon rows 191x22 at x=130..320, tops 135/165/194 (own) and 332/361/390 (other); summon_row_rect returns only
+    their 179-px text area (x 136..314), see _ROW_X below
+  * view tabs, trade and cancel buttons 70x23
+"""
+from __future__ import annotations
+
+from .model import Rect, Side, View
+
+CLIENT_SIZE = (1024, 768)
+
+# Where the client area's top-left corner sits inside the reference screenshots (1036x831 minus 1024x768).
+# ESTIMATE until the live probe confirms it (Task 13); the only copy in the code base.
+SCREENSHOT_CLIENT_ORIGIN = (6, 63)
+
+# ---- seeds, screenshot coordinates ------------------------------------------------------------------------------
+_DIALOG = (106, 70, 501, 359)
+_TITLE_BAND = (110, 71, 493, 19)             # inside the dialog, clear of the rounded corners (those show the scene)
+_PARK = (200, 80)                            # on the title bar, left of the title text, away from the "?" button
+
+_SLOT_XS = (124, 180, 236)
+_SLOT_SIZE = 52
+_SLOT_Y = {"own": 135, "other": 331}
+_QTY_Y = {"own": 193, "other": 389}
+_QTY_H = 22
+_SILVER = {"own": (220, 106, 102, 22), "other": (220, 302, 102, 22)}
+_CHECKBOX_XY = {("own", "items"): (299, 135), ("other", "items"): (299, 331),
+                ("own", "summons"): (329, 107), ("other", "summons"): (329, 303)}
+_CHECKBOX_SIZE = 22
+# Summon rows: the text area only. The rounded row ends sit on the dialog's striped (even/odd line) background, so
+# including them would make the crop depend on whether the row's top line is odd or even. x 136..314 does not.
+_ROW_X, _ROW_W, _ROW_H = 136, 179, 22
+_ROW_Y = {"own": (135, 165, 194), "other": (332, 361, 390)}
+_TAB = {"items": (383, 106, 70, 23), "summons": (477, 106, 70, 23)}
+_TRADE = (383, 390, 70, 23)
+_CANCEL = (477, 390, 70, 23)
+# View probes, both on the other side and clear of everything that varies: right of the slots (a hovered slot's glow
+# and cursor stop at x=295), left of the backpack panel, below the tick box, below the silver row. They hold only the
+# dialog background, the tick box's "确认" caption (static text; it sits under the tick box, so it moves between the
+# two views) and, in the summons view, the right-hand ends of the three text rows. Never covered by a tooltip.
+_VIEW_PROBE = {"items": (297, 355, 30, 58), "summons": (297, 326, 60, 87)}
+
+# Tooltips (screenshots 07-09): 314x170, bottom edge 13..36 px above the hovered slot, left edge 107..127 px left of
+# the slot's left edge. Search window: that range plus ~20 px slack on each side, from just under the title band
+# down to the top of the other side's slots.
+_TOOLTIP_LEFT_OF_SLOT = 147
+_TOOLTIP_RIGHT_OF_SLOT = 227
+_TOOLTIP_TOP = 92
+
+
+def _check_side(side: Side) -> None:
+    if side not in ("own", "other"):
+        raise ValueError(f"bad side: {side!r}")
+
+
+def _check_view(view: View) -> None:
+    if view not in ("items", "summons"):
+        raise ValueError(f"bad view: {view!r}")
+
+
+def _check_index(i: int) -> None:
+    if i not in (0, 1, 2):
+        raise ValueError(f"bad slot/row index: {i!r}")
+
+
+def _client(x: int, y: int, w: int, h: int) -> Rect:
+    ox, oy = SCREENSHOT_CLIENT_ORIGIN
+    return Rect(x - ox, y - oy, w, h)
+
+
+def _clamped(x0: int, y0: int, x1: int, y1: int) -> Rect:
+    """Client-area rect for screenshot-coordinate edges x0..x1, y0..y1 (exclusive end), clipped to the client area."""
+    ox, oy = SCREENSHOT_CLIENT_ORIGIN
+    cx0, cy0 = max(0, x0 - ox), max(0, y0 - oy)
+    cx1, cy1 = min(CLIENT_SIZE[0], x1 - ox), min(CLIENT_SIZE[1], y1 - oy)
+    return Rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
+
+
+def dialog_rect() -> Rect:
+    return _client(*_DIALOG)
+
+
+def title_band_rect() -> Rect:
+    return _client(*_TITLE_BAND)
+
+
+def slot_rect(side: Side, i: int) -> Rect:
+    _check_side(side)
+    _check_index(i)
+    return _client(_SLOT_XS[i], _SLOT_Y[side], _SLOT_SIZE, _SLOT_SIZE)
+
+
+def qty_rect(side: Side, i: int) -> Rect:
+    _check_side(side)
+    _check_index(i)
+    return _client(_SLOT_XS[i], _QTY_Y[side], _SLOT_SIZE, _QTY_H)
+
+
+def silver_rect(side: Side) -> Rect:
+    _check_side(side)
+    return _client(*_SILVER[side])
+
+
+def checkbox_rect(side: Side, view: View) -> Rect:
+    _check_side(side)
+    _check_view(view)
+    x, y = _CHECKBOX_XY[(side, view)]
+    return _client(x, y, _CHECKBOX_SIZE, _CHECKBOX_SIZE)
+
+
+def summon_row_rect(side: Side, i: int) -> Rect:
+    _check_side(side)
+    _check_index(i)
+    return _client(_ROW_X, _ROW_Y[side][i], _ROW_W, _ROW_H)
+
+
+def tab_rect(view: View) -> Rect:
+    _check_view(view)
+    return _client(*_TAB[view])
+
+
+def trade_button_rect() -> Rect:
+    return _client(*_TRADE)
+
+
+def cancel_button_rect() -> Rect:
+    return _client(*_CANCEL)
+
+
+def view_probe_rect(view: View) -> Rect:
+    """Region whose exact pixels tell which view (items / summons) the window is showing."""
+    _check_view(view)
+    return _client(*_VIEW_PROBE[view])
+
+
+def park_point() -> tuple[int, int]:
+    """A point on the trade window's title bar: parking the mouse here triggers no hover tooltip."""
+    return _client(_PARK[0], _PARK[1], 1, 1).center()
+
+
+def tooltip_search_rect(slot_index: int) -> Rect:
+    """Where a hover tooltip for the other side's slot `slot_index` can appear (it is drawn above the slot)."""
+    _check_index(slot_index)
+    slot_x = _SLOT_XS[slot_index]
+    return _clamped(slot_x - _TOOLTIP_LEFT_OF_SLOT, _TOOLTIP_TOP, slot_x + _TOOLTIP_RIGHT_OF_SLOT, _SLOT_Y["other"])
