@@ -126,15 +126,24 @@ def main(argv=None) -> int:
         return Rect(r.x - real_origin[0], r.y - real_origin[1], r.w, r.h).center()
 
     panel = Rect(LEFT_PANEL.x - real_origin[0], LEFT_PANEL.y - real_origin[1], LEFT_PANEL.w, LEFT_PANEL.h)
-    before = panel.crop(game.capture()).copy()
-    game.click(*client_pos("btn_summons"))
-    time.sleep(0.5)
-    mid_frame = game.capture()
-    save_png(mid_frame, out / "after_click_summons.png")
-    changed = not np.array_equal(panel.crop(mid_frame), before)
-    game.click(*client_pos("btn_items"))
-    time.sleep(0.5)
-    after_frame = game.capture()
+    clicked_summons = False
+    try:
+        before = panel.crop(game.capture()).copy()
+        game.click(*client_pos("btn_summons"))  # click() itself refuses unless window_ok()
+        clicked_summons = True
+        time.sleep(0.5)
+        mid_frame = game.capture()
+        save_png(mid_frame, out / "after_click_summons.png")
+        changed = not np.array_equal(panel.crop(mid_frame), before)
+        game.click(*client_pos("btn_items"))  # re-checked after the sleep
+        time.sleep(0.5)
+        after_frame = game.capture()
+    except winapi.GameWindowNotReady as e:
+        note = "；“召唤兽”标签可能仍处于选中状态，请手动点回“物品”" if clicked_summons else ""
+        lines += [f"- (d) 中止：游戏窗口不再可用（{e}），未再发送输入{note}", ""]
+        _write_report(lines)
+        print(f"游戏窗口不在最前或已关闭，探测中止{note}。")
+        return 4
     save_png(after_frame, out / "after_click_items.png")
     restored = np.array_equal(panel.crop(after_frame), before)
     lines.append(f"- (d) 点“召唤兽”后左侧面板变化: {'是' if changed else '否'}; 点“物品”后恢复原样: {'是' if restored else '否'}")

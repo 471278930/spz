@@ -75,12 +75,19 @@ def _process_image_name(pid: int) -> str:
         _kernel32.CloseHandle(h)
 
 
+class GameWindowNotReady(RuntimeError):
+    """The game window is gone, hidden, minimized, not in front, or has no usable client area."""
+
+
 def _client_rect_screen(hwnd: int) -> Rect:
     rc = wintypes.RECT()
-    _user32.GetClientRect(hwnd, ctypes.byref(rc))
     pt = wintypes.POINT(0, 0)
-    _user32.ClientToScreen(hwnd, ctypes.byref(pt))
-    return Rect(pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top)
+    if not _user32.GetClientRect(hwnd, ctypes.byref(rc)) or not _user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        raise GameWindowNotReady("cannot read the window client rect")
+    w, h = rc.right - rc.left, rc.bottom - rc.top
+    if w <= 0 or h <= 0:
+        raise GameWindowNotReady(f"window client area is empty ({w}x{h})")
+    return Rect(pt.x, pt.y, w, h)
 
 
 def _text(fn, hwnd: int) -> str:
@@ -217,6 +224,10 @@ class LiveGame:
         return bool(_user32.IsWindow(h) and _user32.IsWindowVisible(h)
                     and not _user32.IsIconic(h) and _user32.GetForegroundWindow() == h)
 
+    def _require_ready(self) -> None:
+        if not self.window_ok():
+            raise GameWindowNotReady("game window is not visible/foreground; no input sent")
+
     def _abs_move(self, x: int, y: int) -> _INPUT:
         c = self._client()
         sx, sy = c.x + x, c.y + y
@@ -227,9 +238,11 @@ class LiveGame:
         return _mouse(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny)
 
     def move_to(self, x: int, y: int) -> None:
+        self._require_ready()
         _send(self._abs_move(x, y))
 
     def click(self, x: int, y: int) -> None:
+        self._require_ready()
         _send(self._abs_move(x, y))
         time.sleep(0.05)
         _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
@@ -238,6 +251,7 @@ class LiveGame:
 
     def type_digits(self, text: str) -> None:
         self.validate_digits(text)
+        self._require_ready()
         for ch in text:
             vk = 0x30 + int(ch)
             _send(_key(vk, False))
