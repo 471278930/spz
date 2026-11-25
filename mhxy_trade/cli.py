@@ -325,7 +325,8 @@ def _cmd_enroll_variant(args, *, game_factory, clock, **_kwargs) -> int:
     out_dir = Path(args.out_dir) if args.out_dir is not None else cfg.data_dir
     lines = cfg.tooltip_lines.get(args.item, (0, -1))
     image_path = enroll_variant(game, store, book, args.item, args.variant, slot, out_dir,
-                                clock=clock, step_timeout_s=cfg.step_timeout_s, lines=lines)
+                                clock=clock, settle_s=cfg.settle_s,
+                                step_timeout_s=cfg.step_timeout_s, lines=lines)
     print(f"已录入悬停变体：{args.item} / {args.variant}")
     print(f"提示框截图已保存到：{image_path}")
     print(f"请打开这张图片，确认画面里显示的技能/数值确实是“{args.variant}”，"

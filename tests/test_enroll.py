@@ -114,11 +114,30 @@ def _number_box(*widths: int):
     return box
 
 
-def test_enroll_digits_refuses_repeated_character(tmp_path):
+def test_enroll_digits_refuses_repeated_character_with_different_segments(tmp_path):
     store = TemplateStore(tmp_path)
     with pytest.raises(EnrollError):
         enroll_digits(_number_box(2, 2, 3), store, "qty", "122")   # box actually shows 123
     assert store.glyphs("qty") == {}
+
+
+def test_enroll_digits_repeated_identical_glyphs_are_allowed(tmp_path):
+    store = TemplateStore(tmp_path)
+    enroll_digits(_number_box(2, 2), store, "qty", "11")
+    assert set(store.glyphs("qty")) == {"1"}
+
+
+def test_enroll_digits_100_sample_on_the_fixture_succeeds(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_digits(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
+    assert set(store.glyphs("silver")) == {"1", "0"}
+
+
+def test_enroll_digits_same_character_must_use_identical_segments(tmp_path):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError) as e:
+        enroll_digits(_number_box(2, 3), store, "qty", "11")
+    assert "“1”" in str(e.value) and store.glyphs("qty") == {}
 
 
 def test_enroll_digits_refuses_identical_segments_for_different_chars(tmp_path):
@@ -169,8 +188,11 @@ def test_enroll_variant_rejects_signature_of_another_variant(tmp_path, fixture_f
     store.add_icon("魔兽要诀", crop_slot(frame, 0))
     store.add_variant("魔兽要诀", "技能甲",
                       variant_signature(text_mask(frame, find_tooltip(frame, 0))))
-    with pytest.raises(EnrollError):
+    with pytest.raises(EnrollError) as e:
         enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能乙", 0, tmp_path)
+    # The dedicated guard names the conflicting variant; add_variant's generic ValueError
+    # would not be enough to prove this check ran.
+    assert "技能甲" in str(e.value) and "不能再录成" in str(e.value)
     assert store.variants("魔兽要诀") == ["技能甲"]
     assert not (tmp_path / "魔兽要诀-技能乙.png").exists()
 

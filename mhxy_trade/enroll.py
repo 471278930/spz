@@ -82,17 +82,26 @@ def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> No
 
     # Within one call, never let one glyph be stored under two different digits: a typo like
     # "--text 122" against a box showing "123" would otherwise silently replace 2's glyph.
-    if len(set(text)) != len(text):
-        raise EnrollError(f"文字“{text}”里同一个数字出现了多次，无法判断哪个字形对应哪个数字；"
-                          "没有录入任何字模")
+    # A repeated character is fine (e.g. "100") as long as all its segments are identical.
     for i in range(len(segments)):
         for j in range(i + 1, len(segments)):
-            if (segments[i].shape == segments[j].shape
+            if (text[i] != text[j] and segments[i].shape == segments[j].shape
                     and np.array_equal(segments[i], segments[j])):
                 raise EnrollError(
                     f"第 {i + 1} 个和第 {j + 1} 个字形像素完全相同，却要分别录成"
                     f"“{text[i]}”和“{text[j]}”；没有录入任何字模"
                 )
+    for ch in dict.fromkeys(text):
+        positions = [i for i, other in enumerate(text) if other == ch]
+        if len(positions) < 2:
+            continue
+        first = segments[positions[0]]
+        if any(segments[i].shape != first.shape or not np.array_equal(segments[i], first)
+               for i in positions[1:]):
+            raise EnrollError(
+                f"文字“{text}”里数字“{ch}”出现了多次，但对应的字形像素不一致；"
+                "没有录入任何字模"
+            )
 
     # Check every glyph for a conflict before writing any of them.
     known = store.glyphs(font)
@@ -111,7 +120,8 @@ def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> No
 
 def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str, variant: str,
                    slot: int, out_dir: Path, *, clock: Clock | None = None,
-                   step_timeout_s: float = 5.0, lines: tuple[int, ...] = (0, -1)) -> Path:
+                   settle_s: float = 0.0, step_timeout_s: float = 5.0,
+                   lines: tuple[int, ...] = (0, -1)) -> Path:
     """Hover an item slot, capture its tooltip and store the variant signature.
 
     The slot's icon is checked against the enrolled icon for ``item`` *before* hovering, so a
@@ -131,9 +141,10 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
 
     clock = clock or _SystemClock()
     # Park first and prove the slot really holds `item` before hovering: a wrong slot would
-    # otherwise store the wrong variant under this name and later pay the wrong price.
+    # otherwise store the wrong variant under this name and later pay the wrong price.  Give
+    # the hover glow time to fade first, exactly as the reader does after every move.
     game.move_to(*park_point())
-    clock.sleep(_HOVER_POLL_S)
+    clock.sleep(settle_s if settle_s > 0 else 0.001)
     parked_frame = game.capture()
     slot_crop = slot_rect("other", slot).crop(parked_frame)
     if store.match_icon(slot_crop) != [item]:
