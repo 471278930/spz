@@ -1,23 +1,31 @@
-"""Fakes for driving TradeReader without a live game.
+"""Fakes for driving TradeReader / TradeRunner without a live game.
 
-ScriptedGame is a fake of the game's *visible* behaviour, not of the reader's internals: it owns a
-current view and a mouse position, returns the current view's frame, replaces that frame with the
-hover frame while a slot is hovered, switches views when a tab's centre is clicked, and paints typed
-digits into the own silver box.  Every call is recorded so tests can assert the reader's actions.
+ScriptedGame is a fake of the game's *visible* behaviour, not of the components' internals: it owns
+a current view and a mouse position, returns the current view's frame, replaces that frame with the
+hover frame while a slot is hovered, switches views when a tab's centre is clicked, paints typed
+digits into the own silver box, ticks the own confirm box when it is clicked, and reacts to the
+trade/cancel buttons.  Every call is recorded so tests can assert the actions taken.
 """
 from __future__ import annotations
 
 import numpy as np
 
+from mhxy_trade.assets import load_assets
 from mhxy_trade.config import Config
 from mhxy_trade.imaging import paste
-from mhxy_trade.layout import checkbox_rect, qty_rect, silver_rect, slot_rect, tab_rect
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, qty_rect, silver_rect,
+                               slot_rect, summon_row_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
 
 # The simulated UI settles instantly, so tests can use a short (but non-zero) settle time and a
 # one-second step timeout; neither is ever slept for real (FakeClock only accumulates).
 CFG = Config(mode="observe", max_total=None, max_silver_digits=None,
              settle_s=0.05, step_timeout_s=1)
+
+# A full-mode config for TradeRunner tests.  The short waits keep the simulated timeouts cheap; the
+# safety caps are the values the controller fixed for auto mode.
+AUTO_CFG = Config(mode="auto", max_total=10_000, max_silver_digits=6,
+                  wait_confirm_s=1, step_timeout_s=1, settle_s=0.05, finalize_timeout_s=1)
 
 # Own silver-box drawing geometry, measured on fixture 04 ("100" typed, no caret):
 # digits.read_number trims 5 px left/right and 1 px top/bottom from the box; the first glyph starts
@@ -40,18 +48,35 @@ class FakeClock:
 
 
 class ScriptedGame:
-    def __init__(self, silver_glyphs: dict[str, Image] | None = None) -> None:
+    def __init__(self, silver_glyphs: dict[str, Image] | None = None, *,
+                 after_trade: str = "gone", corrupt_typing: bool = False,
+                 checkbox_sticks: bool = True, vanish_after_type: bool = False,
+                 window_ok_flag: bool = True, gone_frame: Image | None = None,
+                 popup_frame: Image | None = None) -> None:
+        if after_trade not in ("gone", "popup", "same"):
+            raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text)
         self.calls: list[tuple] = []          # every Game call, including capture/window_ok
         self.stray_clicks: list[tuple[int, int]] = []
         self.ignore_move_away = False         # simulate a tooltip that stays after the mouse leaves
         self.silver_glyphs = dict(silver_glyphs or {})
+        self.after_trade = after_trade        # what clicking 交易 does: close / popup / stay
+        self.corrupt_typing = corrupt_typing  # type a different number than requested
+        self.checkbox_sticks = checkbox_sticks  # clicking the own box leaves it ticked
+        self.vanish_after_type = vanish_after_type  # window disappears right after typing
+        self.window_ok_flag = window_ok_flag  # False: the game window is gone
+        self.gone_frame = gone_frame          # the closed-window frame (else derived from the items frame)
+        self.popup_frame = popup_frame        # the unknown-popup frame (else derived from the items frame)
         self._frames: dict[View, Image | None] = {"items": None, "summons": None}
         self._view: View = "items"
         self._hover: dict[int, Image] = {}
         self._hovered: int | None = None
         self._x, self._y = -1, -1
         self._lost_after: int | None = None
+        self._window_lost = False
+        self._gone = False                    # the trade window has closed
+        self._gone_captures = 0
+        self._next: tuple[Image, Image, View] | None = None
 
     # ---- test setup -----------------------------------------------------------------------------------------
     def set_view_frames(self, items: Image | None = None, summons: Image | None = None,
@@ -72,9 +97,37 @@ class ScriptedGame:
         """window_ok() starts returning False once more than n Game calls have happened."""
         self._lost_after = n
 
+    def lose_window(self) -> None:
+        """The game window is gone from now on (window_ok() returns False)."""
+        self._window_lost = True
+
+    def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
+        """After the current trade window closes, present this second trade on the *second* capture.
+
+        The first capture after closing is the closed-window frame (so a finishing runner can see the
+        window has gone); the next one installs the second trade, optionally starting in the summons
+        view.
+        """
+        if start_view not in ("items", "summons"):
+            raise ValueError(f"bad view: {start_view!r}")
+        self._next = (items, summons, start_view)
+
     # ---- Game protocol --------------------------------------------------------------------------------------
     def capture(self) -> Image:
         self._record(("capture",))
+        if self._gone and self._next is not None:
+            self._gone_captures += 1
+            if self._gone_captures >= 2:
+                items, summons, start_view = self._next
+                self._next = None
+                self._frames = {"items": items, "summons": summons}
+                self._view = start_view
+                self._hover = {}
+                self._hovered = None
+                self._gone = False
+                self._gone_captures = 0
+        if self._gone:
+            return self._gone_image().copy()
         if self._view == "items" and self._hovered is not None and self._hovered in self._hover:
             return self._hover[self._hovered].copy()
         frame = self._frames[self._view]
@@ -93,16 +146,74 @@ class ScriptedGame:
             self._view = "items"
         elif (x, y) == tab_rect("summons").center():
             self._view = "summons"
+        elif (x, y) == cancel_button_rect().center():
+            self._close_window()
+        elif (x, y) == trade_button_rect().center():
+            self._trade_clicked()
+        elif (x, y) == checkbox_rect("own", "items").center():
+            self._own_checkbox_clicked()
         else:
             self.stray_clicks.append((x, y))
 
     def type_digits(self, text: str) -> None:
         self._record(("type", text))
-        self._paint_own_silver(text)
+        shown = self._corrupted(text) if self.corrupt_typing else text
+        self._paint_own_silver(shown)
+        if self.vanish_after_type:
+            self._close_window()
 
     def window_ok(self) -> bool:
         self._record(("window_ok",))
+        if not self.window_ok_flag or self._window_lost:
+            return False
         return self._lost_after is None or len(self.calls) <= self._lost_after
+
+    # ---- button behaviour -----------------------------------------------------------------------------------
+    def _close_window(self) -> None:
+        self._gone = True
+        self._gone_captures = 0
+
+    def _trade_clicked(self) -> None:
+        if self.after_trade == "same":
+            return
+        if self.after_trade == "popup":
+            frame = self.popup_frame
+            if frame is None:
+                items = self._frames["items"]
+                if items is None:
+                    raise RuntimeError("no items frame to derive the popup frame from")
+                frame = popup_overlay(items)
+            self._frames["items"] = frame
+            return
+        self._close_window()
+
+    def _own_checkbox_clicked(self) -> None:
+        if not self.checkbox_sticks:
+            return
+        frame = self._frames["items"]
+        if frame is None:
+            raise RuntimeError("no items frame to tick the own checkbox in")
+        out = frame.copy()
+        paste(out, checkbox_rect("own", "items"), load_assets().checkbox_checked)
+        self._frames["items"] = out
+
+    def _corrupted(self, text: str) -> str:
+        """A different number rendered with the same glyphs, to simulate an edit box that misreads."""
+        alternatives = sorted(ch for ch in self.silver_glyphs if ch.isdigit())
+        if not text or not alternatives:
+            return text
+        for ch in alternatives:
+            if ch != text[-1]:
+                return text[:-1] + ch
+        return text
+
+    def _gone_image(self) -> Image:
+        if self.gone_frame is not None:
+            return self.gone_frame
+        frame = self._frames["items"]
+        if frame is None:
+            raise RuntimeError("no items frame to derive the closed-window frame from")
+        return closed_frame(frame)
 
     # ---- internals ------------------------------------------------------------------------------------------
     def _record(self, call: tuple) -> None:
@@ -163,3 +274,55 @@ def three_item_base(frame) -> Image:
     checked = checkbox_rect("other", "items")
     paste(base, checked, checked.crop(f8))
     return base
+
+
+def trade_frames(fixture_frame) -> tuple[Image, Image]:
+    """The item/summons frames of the standard one-item trade.
+
+    Items: fixture 02 (other slot 0 = 精魄灵石, quantity 1, other side confirmed).  Summons: fixture 06
+    with the other side's three rows replaced by the empty-row asset, so the summons view is empty.
+    """
+    items = fixture_frame(2).copy()
+    summons = fixture_frame(6).copy()
+    empty = load_assets().empty_summon_row
+    for i in range(3):
+        paste(summons, summon_row_rect("other", i), empty)
+    return items, summons
+
+
+def closed_frame(frame: Image) -> Image:
+    """`frame` with the whole trade dialog painted black: the trade window has closed."""
+    out = frame.copy()
+    r = dialog_rect()
+    out[r.y:r.y + r.h, r.x:r.x + r.w] = 0
+    return out
+
+
+def popup_overlay(frame: Image) -> Image:
+    """`frame` with a solid rectangle over the dialog's interior (the title band stays visible).
+
+    This is an unknown screen: the trade window is still "there" (its title band matches) but no view
+    can be detected, so the runner must stop without clicking.
+    """
+    out = frame.copy()
+    r = dialog_rect()
+    out[r.y + 30:r.y + r.h, r.x:r.x + r.w] = (255, 0, 255)
+    return out
+
+
+class StubLogbook:
+    """Minimal stand-in for Task 11's Logbook: records `(outcome, reading)` per trade.
+
+    With `stop` and `stop_after`, it sets the stop event once that many trades have been recorded, so
+    `run_forever` can be driven to completion without threads or real time.
+    """
+
+    def __init__(self, stop=None, stop_after: int | None = None) -> None:
+        self.records: list[tuple] = []
+        self._stop = stop
+        self._stop_after = stop_after
+
+    def record(self, outcome, reading, frame) -> None:
+        self.records.append((outcome, reading))
+        if self._stop is not None and self._stop_after is not None and len(self.records) >= self._stop_after:
+            self._stop.set()
