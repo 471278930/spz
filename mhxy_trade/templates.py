@@ -1,0 +1,115 @@
+"""On-disk template library: PNG files plus one JSON index, exact-pixel lookup via a hash of the bytes.
+
+Layout under the store root:
+  index.json              {"version": 1, "icons": {name: file}, "summons": {name: file}}
+  icons/<hash>.png        file names are a hash of the name, never the name itself
+  summons/<hash>.png
+New template kinds (glyphs, variants) are added as further sections of the index and further sub-directories.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .imaging import load_png, save_png
+from .model import Image
+
+_INDEX = "index.json"
+_VERSION = 1
+
+
+class DuplicateIcon(Exception):
+    def __init__(self, existing: str):
+        super().__init__(f"identical icon pixels already enrolled as {existing!r}")
+        self.existing = existing
+
+
+def _pixel_key(img: Image) -> tuple:
+    arr = np.ascontiguousarray(img, dtype=np.uint8)
+    return (arr.shape, hashlib.sha1(arr.tobytes()).digest())
+
+
+def _file_for(name: str) -> str:
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()[:24] + ".png"
+
+
+class _Section:
+    """One kind of template: name -> image, plus pixel-key -> names for O(1) lookup."""
+
+    def __init__(self, root: Path, kind: str, files: dict[str, str]):
+        self.dir = root / kind
+        self.files = dict(files)
+        self.images: dict[str, Image] = {}
+        self.by_key: dict[tuple, list[str]] = {}
+        for name, fname in self.files.items():
+            self._remember(name, load_png(self.dir / fname))
+
+    def _remember(self, name: str, img: Image) -> None:
+        self.images[name] = img
+        self.by_key.setdefault(_pixel_key(img), []).append(name)
+
+    def _forget(self, name: str) -> None:
+        key = _pixel_key(self.images.pop(name))
+        names = self.by_key[key]
+        names.remove(name)
+        if not names:
+            del self.by_key[key]
+
+    def put(self, name: str, img: Image) -> None:
+        img = np.ascontiguousarray(img, dtype=np.uint8).copy()
+        if name in self.images:
+            self._forget(name)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        fname = _file_for(name)
+        save_png(img, self.dir / fname)
+        self.files[name] = fname
+        self._remember(name, img)
+
+    def match(self, img: Image) -> list[str]:
+        key = _pixel_key(img)
+        # the hash narrows to candidates; compare shape and bytes for real so a hash collision cannot matter
+        return [n for n in self.by_key.get(key, []) if np.array_equal(self.images[n], img)]
+
+
+class TemplateStore:
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        index_path = self.root / _INDEX
+        index = {}
+        if index_path.exists():
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        self._icons = _Section(self.root, "icons", index.get("icons", {}))
+        self._summons = _Section(self.root, "summons", index.get("summons", {}))
+
+    def _save_index(self) -> None:
+        index = {"version": _VERSION, "icons": self._icons.files, "summons": self._summons.files}
+        tmp = self.root / (_INDEX + ".tmp")
+        tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.root / _INDEX)
+
+    def add_icon(self, name: str, img: Image) -> None:
+        for existing in self._icons.match(img):
+            if existing != name:
+                raise DuplicateIcon(existing)
+        self._icons.put(name, img)
+        self._save_index()
+
+    def match_icon(self, img: Image) -> list[str]:
+        return self._icons.match(img)
+
+    def has_icon(self, name: str) -> bool:
+        return name in self._icons.files
+
+    def add_summon(self, name: str, row_img: Image) -> None:
+        self._summons.put(name, row_img)
+        self._save_index()
+
+    def match_summon(self, row_img: Image) -> list[str]:
+        return self._summons.match(row_img)
+
+    def has_summon(self, name: str) -> bool:
+        return name in self._summons.files

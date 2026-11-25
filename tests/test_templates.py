@@ -1,0 +1,81 @@
+import json
+
+import numpy as np
+import pytest
+
+from mhxy_trade.templates import DuplicateIcon, TemplateStore
+from tests.helpers import crop_row, crop_slot
+
+
+def test_enrolled_icon_matches_other_frames(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("精魄灵石", crop_slot(fixture_frame(2), 0))
+    assert store.match_icon(crop_slot(fixture_frame(3), 0)) == ["精魄灵石"]
+    assert store.match_icon(crop_slot(fixture_frame(4), 0)) == ["精魄灵石"]
+
+
+def test_duplicate_icon_under_other_name_rejected(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("甲", crop_slot(fixture_frame(2), 0))
+    with pytest.raises(DuplicateIcon) as e:
+        store.add_icon("乙", crop_slot(fixture_frame(3), 0))
+    assert e.value.existing == "甲"
+    assert not store.has_icon("乙")
+
+
+def test_same_name_overwrites(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("甲", crop_slot(fixture_frame(2), 0))
+    store.add_icon("甲", crop_slot(fixture_frame(8), 0))
+    assert store.match_icon(crop_slot(fixture_frame(2), 0)) == []
+    assert store.match_icon(crop_slot(fixture_frame(8), 0)) == ["甲"]
+    assert TemplateStore(tmp_path).match_icon(crop_slot(fixture_frame(8), 0)) == ["甲"]
+
+
+def test_store_persists(tmp_path, fixture_frame):
+    TemplateStore(tmp_path).add_icon("甲", crop_slot(fixture_frame(2), 0))
+    reopened = TemplateStore(tmp_path)
+    assert reopened.has_icon("甲")
+    assert reopened.match_icon(crop_slot(fixture_frame(3), 0)) == ["甲"]
+
+
+def test_creates_missing_root(tmp_path):
+    root = tmp_path / "a" / "b"
+    TemplateStore(root).add_summon("x", np.zeros((4, 5, 3), np.uint8))
+    assert TemplateStore(root).has_summon("x")
+
+
+def test_filenames_do_not_use_names(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_icon('a/b:c*?"', np.zeros((4, 5, 3), np.uint8))
+    store.add_summon("树怪", np.ones((4, 5, 3), np.uint8))
+    files = [p.name for p in tmp_path.rglob("*") if p.is_file()]
+    assert all("树怪" not in f and "a/b" not in f for f in files)
+    index = next(p for p in tmp_path.rglob("*.json"))
+    assert "树怪" in index.read_text(encoding="utf-8")  # ensure_ascii=False
+    assert json.loads(index.read_text(encoding="utf-8"))
+    assert TemplateStore(tmp_path).has_icon('a/b:c*?"')
+
+
+def test_equal_bytes_different_shape_do_not_collide(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_icon("a", np.zeros((2, 6, 3), np.uint8))
+    assert store.match_icon(np.zeros((3, 4, 3), np.uint8)) == []
+    assert store.match_icon(np.zeros((2, 6, 3), np.uint8)) == ["a"]
+
+
+def test_icons_and_summons_are_separate_kinds(tmp_path):
+    store = TemplateStore(tmp_path)
+    img = np.zeros((4, 5, 3), np.uint8)
+    store.add_icon("i", img)
+    assert store.match_summon(img) == []
+    store.add_summon("s", img)  # same pixels as an icon is fine across kinds
+    assert store.match_summon(img) == ["s"]
+
+
+def test_summon_duplicate_pixels_return_all_names(tmp_path):
+    store = TemplateStore(tmp_path)
+    img = np.zeros((4, 5, 3), np.uint8)
+    store.add_summon("s1", img)
+    store.add_summon("s2", img)
+    assert sorted(store.match_summon(img)) == ["s1", "s2"]
