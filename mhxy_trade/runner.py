@@ -81,15 +81,11 @@ class TradeRunner:
         if not decision.accept:
             if self.cfg.mode == "observe":
                 return self._finish("rejected", decision.reasons, None, reading)
-            if self.stop.is_set():
-                return self._finish("aborted", ("STOPPED",), None, reading)
-            if not self.game.window_ok():
-                return self._finish("aborted", ("WINDOW_LOST",), None, reading)
-            # The window may have vanished between reader.read() and this click; never click blind.
-            if not trade_window_present(self._capture()):
-                return self._finish("aborted", ("NO_WINDOW",), None, reading)
-            if not self._click(cancel_button_rect()):
-                return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            # The window may have vanished or turned into a popup between reader.read() and this
+            # click; the guarded cancel re-captures before any input.
+            failed = self._guarded_cancel(reading)
+            if failed is not None:
+                return failed
             return self._finish("rejected", decision.reasons, None, reading)
         total = decision.total
         if total is None:  # decide() cannot accept without a total; never type from a partial result
@@ -149,8 +145,9 @@ class TradeRunner:
                 return None
             if self.clock.now() >= deadline:
                 if self.cfg.mode != "observe":
-                    if not self._click(cancel_button_rect()):
-                        return self._finish("aborted", ("INPUT_BLOCKED",), None, None)
+                    failed = self._guarded_cancel(None)
+                    if failed is not None:
+                        return failed
                 return self._finish("cancelled", ("CONFIRM_TIMEOUT",), None, None)
             self.clock.sleep(self._poll())
 
@@ -161,10 +158,16 @@ class TradeRunner:
         """
         if self.stop.is_set() or not self.game.window_ok():
             return self._finish("aborted", ("READ_ERROR",), None, None)
-        if not trade_window_present(self._capture()):
+        frame = self._capture()
+        if not trade_window_present(frame):
             return self._finish("aborted", ("READ_ERROR",), None, None)
         if self.cfg.mode == "observe":
             return self._finish("rejected", ("READ_ERROR",), None, None)
+        if self._view_of(frame) is None:
+            # A popup can leave the title band visible; never click 取消 on an unknown screen.  Keep
+            # the popup as the alarm evidence in the log.
+            self.stop.set()
+            return self._finish("aborted", ("READ_ERROR",), None, None, frame=frame)
         if not self._click(cancel_button_rect()):
             return self._finish("aborted", ("READ_ERROR",), None, None)
         return self._finish("rejected", ("READ_ERROR",), None, None)
@@ -184,8 +187,9 @@ class TradeRunner:
             if read.kind == "number" and read.value == total:
                 return None
             if self.clock.now() >= deadline:
-                if not self._click(cancel_button_rect()):
-                    return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+                failed = self._guarded_cancel(reading)
+                if failed is not None:
+                    return failed
                 return self._finish("rejected", ("SILVER_MISMATCH",), None, reading)
             self.clock.sleep(self._poll())
 
@@ -203,8 +207,9 @@ class TradeRunner:
             if checkbox_state(frame, "own", "items") == "checked":
                 return None
             if self.clock.now() >= deadline:
-                if not self._click(cancel_button_rect()):
-                    return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+                failed = self._guarded_cancel(reading)
+                if failed is not None:
+                    return failed
                 return self._finish("rejected", ("CHECKBOX_NOT_CHECKED",), None, reading)
             self.clock.sleep(self._poll())
 
@@ -237,9 +242,10 @@ class TradeRunner:
         """Still a trade window: cancel and give up.  Any other screen: stop all input, don't click."""
         if self._view_of(frame) is None:
             self.stop.set()
-            return self._finish("aborted", ("UNKNOWN_SCREEN",), None, reading)
-        if not self._click(cancel_button_rect()):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            return self._finish("aborted", ("UNKNOWN_SCREEN",), None, reading, frame=frame)
+        failed = self._guarded_cancel(reading)
+        if failed is not None:
+            return failed
         return self._finish("cancelled", ("FINALIZE_TIMEOUT",), None, reading)
 
     # ---- run_forever helpers --------------------------------------------------------------------------------
@@ -281,6 +287,27 @@ class TradeRunner:
         self.clock.sleep(self.cfg.settle_s)
         return True
 
+    def _guarded_cancel(self, reading: TradeReading | None) -> TradeOutcome | None:
+        """Click 取消 exactly once only after a fresh capture proves a live, detectable window.
+
+        Returns None when the click happened; otherwise the aborted outcome (with no click).  A title
+        band with no detectable view is an unknown popup: it is logged as the alarm evidence and
+        ``stop`` is set, so a ``run_forever`` loop cannot re-enter it forever.
+        """
+        if self.stop.is_set():
+            return self._finish("aborted", ("STOPPED",), None, reading, frame=self._last_frame)
+        if not self.game.window_ok():
+            return self._finish("aborted", ("WINDOW_LOST",), None, reading, frame=self._last_frame)
+        frame = self._capture()
+        if not trade_window_present(frame):
+            return self._finish("aborted", ("NO_WINDOW",), None, reading, frame=frame)
+        if self._view_of(frame) is None:
+            self.stop.set()
+            return self._finish("aborted", ("UNKNOWN_SCREEN",), None, reading, frame=frame)
+        if not self._click(cancel_button_rect()):
+            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading, frame=frame)
+        return None
+
     def _view_of(self, frame: Image) -> str | None:
         try:
             return detect_view(frame)
@@ -288,11 +315,13 @@ class TradeRunner:
             return None
 
     def _finish(self, kind: Kind, reasons: tuple[str, ...], total: int | None,
-                reading: TradeReading | None) -> TradeOutcome:
+                reading: TradeReading | None, frame: Image | None = None) -> TradeOutcome:
         outcome = TradeOutcome(kind, reasons, total)
-        # Design 6.5 wants the trade-window screenshot from when the decision was made.  That is the
-        # pre-own-input frame captured as soon as the other side's tick was seen; later captures may
-        # be the post-typing screen or the closed (black) window after 交易.
-        frame = self._decision_frame if self._decision_frame is not None else self._last_frame
+        if frame is None:
+            # Design 6.5 wants the trade-window screenshot from when the decision was made.  That is
+            # the pre-own-input frame captured as soon as the other side's tick was seen; later
+            # captures may be the post-typing screen or the closed (black) window after 交易.
+            # Callers that have a more relevant screen (an unknown popup) pass it explicitly.
+            frame = self._decision_frame if self._decision_frame is not None else self._last_frame
         self.logbook.record(outcome, reading, frame)
         return outcome

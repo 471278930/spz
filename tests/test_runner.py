@@ -11,7 +11,7 @@ from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import ReadError, TradeReader
 from mhxy_trade.runner import TradeRunner
 from mhxy_trade.templates import TemplateStore
-from mhxy_trade.ui_state import trade_window_present
+from mhxy_trade.ui_state import detect_view, trade_window_present
 from tests.fakes import (AUTO_CFG, FakeClock, ScriptedGame, StubLogbook, closed_frame,
                          popup_overlay, trade_frames)
 from tests.helpers import center, crop_qty, crop_silver, crop_slot
@@ -53,7 +53,7 @@ def one_item_trade(tmp_path, fixture_frame):
     made = {"n": 0}
 
     def make(*, after_trade="gone", corrupt_typing=False, checkbox_sticks=True,
-             other_confirms=True, vanish_after_type=False, window_ok=True,
+             other_confirms=True, vanish_after_type=False, popup_after_type=False, window_ok=True,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -74,6 +74,7 @@ def one_item_trade(tmp_path, fixture_frame):
             corrupt_typing=corrupt_typing,
             checkbox_sticks=checkbox_sticks,
             vanish_after_type=vanish_after_type,
+            popup_after_type=popup_after_type,
             window_ok_flag=window_ok,
             gone_frame=closed_frame(fixture_frame(4)),
             popup_frame=popup_overlay(fixture_frame(4)),
@@ -286,3 +287,28 @@ def test_run_forever_idle_path_advances_the_clock(one_item_trade, fixture_frame)
     s.logbook = StubLogbook(s.stop)
     assert s.run_until_stopped() == []
     assert s.clock.now() > 0
+
+
+def test_unknown_screen_logs_the_popup_frame_not_the_decision_frame(one_item_trade):
+    s = one_item_trade(after_trade="popup")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and s.stop.is_set()
+    popup_frame = s.logbook.frames[-1]
+    assert trade_window_present(popup_frame)  # the title band is still there...
+    with pytest.raises(ValueError):           # ...but the view is undetectable: an unknown screen
+        detect_view(popup_frame)
+
+    completed = one_item_trade(after_trade="gone")
+    assert completed.runner(mode="auto").run_once().kind == "completed"
+    decision_frame = completed.logbook.frames[-1]
+    assert trade_window_present(decision_frame)
+    assert not np.array_equal(popup_frame, decision_frame)  # alarms keep the popup, not a stale decision frame
+
+
+def test_popup_before_silver_cancel_aborts_without_clicking(one_item_trade):
+    # The silver readback fails and the screen becomes a popup before the timeout cancel: the guarded
+    # 取消 must not fire into the unknown screen.
+    s = one_item_trade(corrupt_typing=True, popup_after_type=True)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and s.stop.is_set()
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions

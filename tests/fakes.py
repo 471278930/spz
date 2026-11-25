@@ -51,8 +51,8 @@ class ScriptedGame:
     def __init__(self, silver_glyphs: dict[str, Image] | None = None, *,
                  after_trade: str = "gone", corrupt_typing: bool = False,
                  checkbox_sticks: bool = True, vanish_after_type: bool = False,
-                 window_ok_flag: bool = True, gone_frame: Image | None = None,
-                 popup_frame: Image | None = None) -> None:
+                 popup_after_type: bool = False, window_ok_flag: bool = True,
+                 gone_frame: Image | None = None, popup_frame: Image | None = None) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text)
@@ -64,6 +64,7 @@ class ScriptedGame:
         self.corrupt_typing = corrupt_typing  # type a different number than requested
         self.checkbox_sticks = checkbox_sticks  # clicking the own box leaves it ticked
         self.vanish_after_type = vanish_after_type  # window disappears right after typing
+        self.popup_after_type = popup_after_type    # an unknown popup appears right after typing
         self.window_ok_flag = window_ok_flag  # False: the game window is gone
         self.gone_frame = gone_frame          # the closed-window frame (else derived from the items frame)
         self.popup_frame = popup_frame        # the unknown-popup frame (else derived from the items frame)
@@ -163,6 +164,8 @@ class ScriptedGame:
         self._record(("type", text))
         shown = self._corrupted(text) if self.corrupt_typing else text
         self._paint_own_silver(shown)
+        if self.popup_after_type:
+            self._frames["items"] = self._popup_image()
         if self.vanish_after_type:
             self._close_window()
 
@@ -181,13 +184,7 @@ class ScriptedGame:
         if self.after_trade == "same":
             return
         if self.after_trade == "popup":
-            frame = self.popup_frame
-            if frame is None:
-                items = self._frames["items"]
-                if items is None:
-                    raise RuntimeError("no items frame to derive the popup frame from")
-                frame = popup_overlay(items)
-            self._frames["items"] = frame
+            self._frames["items"] = self._popup_image()
             return
         self._close_window()
 
@@ -218,6 +215,14 @@ class ScriptedGame:
         if frame is None:
             raise RuntimeError("no items frame to derive the closed-window frame from")
         return closed_frame(frame)
+
+    def _popup_image(self) -> Image:
+        if self.popup_frame is not None:
+            return self.popup_frame
+        frame = self._frames["items"]
+        if frame is None:
+            raise RuntimeError("no items frame to derive the popup frame from")
+        return popup_overlay(frame)
 
     # ---- internals ------------------------------------------------------------------------------------------
     def _record(self, call: tuple) -> None:
