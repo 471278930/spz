@@ -3,6 +3,7 @@ import io
 from contextlib import redirect_stdout
 
 import numpy as np
+import pytest
 
 from mhxy_trade.cli import GameUnavailable, main
 from mhxy_trade.imaging import save_png
@@ -83,6 +84,17 @@ def cli(argv, game=None, clock=None):
     return rc, out.getvalue()
 
 
+def _has_chinese(text: str) -> bool:
+    return any("一" <= ch <= "鿿" for ch in text)
+
+
+def _no_english_boilerplate(text: str) -> bool:
+    return not any(fragment in text for fragment in
+                   ("invalid choice", "choose from", "required", "unrecognized arguments",
+                    "show this help message and exit", "usage:", "positional arguments",
+                    "options:"))
+
+
 # ---- check-table ------------------------------------------------------------------------------------------
 def test_check_table_lists_missing_templates(tmp_path):
     rc, out = cli(["check-table", "--config", str(cfg_with_table(tmp_path, GOOD))])
@@ -115,6 +127,32 @@ def test_bad_config_toml_is_reported_in_chinese(tmp_path):
     path.write_text("mode = observe\n", encoding="utf-8")
     rc, out = cli(["run", "--config", str(path)])
     assert rc == 2 and "配置文件" in out
+
+
+# ---- argument errors and help are Chinese too --------------------------------------------------------------
+def test_bad_mode_is_reported_in_chinese():
+    rc, out = cli(["run", "--mode", "全自动"])
+    assert rc == 2 and _has_chinese(out) and _no_english_boilerplate(out)
+
+
+def test_missing_required_option_is_reported_in_chinese():
+    rc, out = cli(["enroll", "digits", "--text", "1", "--box", "silver"])
+    assert rc == 2 and _has_chinese(out) and _no_english_boilerplate(out)
+
+
+def test_unknown_flag_is_reported_in_chinese():
+    rc, out = cli(["check-table", "--nope"])
+    assert rc == 2 and _has_chinese(out) and _no_english_boilerplate(out)
+
+
+def test_help_is_chinese():
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(SystemExit) as excinfo:
+        main(["--help"])
+    text = out.getvalue()
+    assert excinfo.value.code == 0
+    assert _has_chinese(text) and _no_english_boilerplate(text)
+    assert "用法：" in text and "选项：" in text
 
 
 # ---- run --------------------------------------------------------------------------------------------------
@@ -192,11 +230,15 @@ def test_cli_enroll_digits_parks_and_reads_the_qty_box(tmp_path, fixture_frame):
 
 def test_cli_enroll_variant_saves_template_and_screenshot(tmp_path, fixture_frame):
     cfg = cfg_with_table(tmp_path)
+    frame = fixture_frame(7)
+    TemplateStore(tmp_path / "data").add_icon("魔兽要诀", crop_slot(frame, 0))
     game = ScriptedGame()
-    game.set_view_frames(items=fixture_frame(7))
+    game.set_view_frames(items=frame)
     rc, out = cli(["enroll", "variant", "魔兽要诀", "技能甲", "--slot", "0",
                    "--config", str(cfg)], game=game)
     assert rc == 0 and "技能甲" in out
+    image_path = tmp_path / "data" / "魔兽要诀-技能甲.png"
+    assert str(image_path) in out and "确认" in out
     store = TemplateStore(tmp_path / "data")
     assert store.variants("魔兽要诀") == ["技能甲"]
-    assert (tmp_path / "data" / "魔兽要诀-技能甲.png").exists()
+    assert image_path.exists()

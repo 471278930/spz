@@ -6,6 +6,7 @@ Exit codes: 0 = success / all templates present, 1 = check-table found gaps,
 from __future__ import annotations
 
 import argparse
+import re
 import threading
 import time
 from dataclasses import replace
@@ -18,7 +19,7 @@ from .hotkey import StopHotkey
 from .imaging import load_png
 from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect
 from .logbook import Logbook
-from .model import Clock, Game
+from .model import Clock, Game, Image
 from .pricebook import PriceBook, PriceBookError
 from .reader import TradeReader
 from .runner import TradeRunner
@@ -41,9 +42,61 @@ class _UsageError(Exception):
     pass
 
 
+# argparse's own message bodies are English; translate the ones the operator can trigger and
+# fall back to a generic Chinese sentence rather than ever forwarding English text.
+_CHOICE_ERROR = re.compile(r"^argument (\S+): invalid choice: (.*?) \(choose from (.*?)\)$")
+_REQUIRED_ERROR = re.compile(r"^the following arguments are required: (.+)$")
+_UNRECOGNIZED_ERROR = re.compile(r"^unrecognized arguments: (.+)$")
+_EXPECTED_ONE_ERROR = re.compile(r"^argument (\S+): expected one argument$")
+_INT_ERROR = re.compile(r"^argument (\S+): invalid int value: (.*?)$")
+_MUTEX_ERROR = re.compile(r"^argument (\S+): not allowed with argument (\S+)$")
+
+
+def _translate_usage_error(message: str) -> str:
+    match = _CHOICE_ERROR.match(message)
+    if match:
+        return f"参数 {match.group(1)} 的取值 {match.group(2)} 无效（可选：{match.group(3)}）"
+    match = _REQUIRED_ERROR.match(message)
+    if match:
+        return f"缺少必填参数：{match.group(1)}"
+    match = _UNRECOGNIZED_ERROR.match(message)
+    if match:
+        return f"无法识别的参数：{match.group(1)}"
+    match = _EXPECTED_ONE_ERROR.match(message)
+    if match:
+        return f"参数 {match.group(1)} 需要一个值"
+    match = _INT_ERROR.match(message)
+    if match:
+        return f"参数 {match.group(1)} 需要整数（收到 {match.group(2)}）"
+    match = _MUTEX_ERROR.match(message)
+    if match:
+        return f"参数 {match.group(1)} 不能和 {match.group(2)} 一起使用"
+    return "参数不正确，请用 --help 查看用法"
+
+
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:  # argparse would print English and exit
-        raise _UsageError(message)
+    """A parser whose usage, help headings and error bodies are all Chinese."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+        self.add_argument("-h", "--help", action="help", help="显示此帮助并退出")
+
+    def error(self, message: str) -> None:  # argparse would print English usage and exit
+        raise _UsageError(_translate_usage_error(message))
+
+    def format_usage(self) -> str:
+        return super().format_usage().replace("usage: ", "用法：", 1)
+
+    def format_help(self) -> str:
+        text = super().format_help().replace("usage: ", "用法：", 1)
+        for english, chinese in (
+            ("positional arguments:", "位置参数："),
+            ("optional arguments:", "选项："),
+            ("options:", "选项："),
+        ):
+            text = text.replace(english, chinese)
+        return text
 
 
 class _SystemClock:
@@ -89,7 +142,7 @@ def _load_store(cfg: Config) -> TemplateStore:
         raise _CliError(f"模板库读取失败：{cfg.data_dir}（{exc}）") from exc
 
 
-def _load_png(path: Path):
+def _load_png(path: Path) -> Image:
     try:
         return load_png(path)
     except OSError as exc:
@@ -271,9 +324,12 @@ def _cmd_enroll_variant(args, *, game_factory, clock, **_kwargs) -> int:
     clock = clock or _SystemClock()
     out_dir = Path(args.out_dir) if args.out_dir is not None else cfg.data_dir
     lines = cfg.tooltip_lines.get(args.item, (0, -1))
-    enroll_variant(game, store, book, args.item, args.variant, slot, out_dir,
-                   clock=clock, step_timeout_s=cfg.step_timeout_s, lines=lines)
-    print(f"已录入悬停变体：{args.item} / {args.variant}（提示截图已存到 {out_dir}）")
+    image_path = enroll_variant(game, store, book, args.item, args.variant, slot, out_dir,
+                                clock=clock, step_timeout_s=cfg.step_timeout_s, lines=lines)
+    print(f"已录入悬停变体：{args.item} / {args.variant}")
+    print(f"提示框截图已保存到：{image_path}")
+    print(f"请打开这张图片，确认画面里显示的技能/数值确实是“{args.variant}”，"
+          f"确认无误后再按这个价格收。")
     return 0
 
 
@@ -313,44 +369,54 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="命令")
 
     run = sub.add_parser("run", help="启动自动交易")
-    run.add_argument("--config", type=Path, default=Path("config.toml"))
-    run.add_argument("--mode", choices=MODES, default=None)
+    run.add_argument("--config", type=Path, default=Path("config.toml"),
+                     help="配置文件路径（默认 config.toml）")
+    run.add_argument("--mode", choices=MODES, default=None,
+                     help="覆盖配置里的运行模式：observe / fill / auto")
     run.set_defaults(handler=_cmd_run)
 
     check = sub.add_parser("check-table", help="检查模板库是否齐全")
-    check.add_argument("--config", type=Path, default=Path("config.toml"))
+    check.add_argument("--config", type=Path, default=Path("config.toml"),
+                       help="配置文件路径（默认 config.toml）")
     check.set_defaults(handler=_cmd_check_table)
 
     enroll = sub.add_parser("enroll", help="从游戏画面录入模板")
     kinds = enroll.add_subparsers(dest="kind", required=True, metavar="类别")
 
     item = kinds.add_parser("item", help="录入物品图标")
-    item.add_argument("name")
-    item.add_argument("--config", type=Path, default=Path("config.toml"))
-    item.add_argument("--slot", type=int)
-    item.add_argument("--from-png", dest="from_png")
+    item.add_argument("name", help="价格表里的物品名称")
+    item.add_argument("--config", type=Path, default=Path("config.toml"),
+                      help="配置文件路径（默认 config.toml）")
+    item.add_argument("--slot", type=int, help="对方物品格编号 0、1 或 2")
+    item.add_argument("--from-png", dest="from_png",
+                      help="改用日志里保存的未知图标 PNG")
     item.set_defaults(handler=_cmd_enroll_item)
 
     summon = kinds.add_parser("summon", help="录入召唤兽名称")
-    summon.add_argument("name")
-    summon.add_argument("--config", type=Path, default=Path("config.toml"))
-    summon.add_argument("--row", type=int)
-    summon.add_argument("--from-png", dest="from_png")
+    summon.add_argument("name", help="价格表里的召唤兽名称")
+    summon.add_argument("--config", type=Path, default=Path("config.toml"),
+                        help="配置文件路径（默认 config.toml）")
+    summon.add_argument("--row", type=int, help="对方召唤兽行编号 0、1 或 2")
+    summon.add_argument("--from-png", dest="from_png",
+                        help="改用日志里保存的未知召唤兽行 PNG")
     summon.set_defaults(handler=_cmd_enroll_summon)
 
     variant = kinds.add_parser("variant", help="录入悬停变体")
-    variant.add_argument("item")
-    variant.add_argument("variant")
-    variant.add_argument("--config", type=Path, default=Path("config.toml"))
-    variant.add_argument("--slot", type=int)
-    variant.add_argument("--out-dir", dest="out_dir")
+    variant.add_argument("item", help="价格表里的悬停物品名称")
+    variant.add_argument("variant", help="价格表变体列里的变体名称")
+    variant.add_argument("--config", type=Path, default=Path("config.toml"),
+                         help="配置文件路径（默认 config.toml）")
+    variant.add_argument("--slot", type=int, help="对方物品格编号 0、1 或 2")
+    variant.add_argument("--out-dir", dest="out_dir",
+                         help="提示框截图的保存目录（默认数据目录）")
     variant.set_defaults(handler=_cmd_enroll_variant)
 
     digits = kinds.add_parser("digits", help="录入数字字模")
-    digits.add_argument("--config", type=Path, default=Path("config.toml"))
-    digits.add_argument("--font", required=True)
-    digits.add_argument("--text", required=True)
-    digits.add_argument("--box", required=True)
+    digits.add_argument("--config", type=Path, default=Path("config.toml"),
+                        help="配置文件路径（默认 config.toml）")
+    digits.add_argument("--font", required=True, help="字模字体：qty 或 silver")
+    digits.add_argument("--text", required=True, help="框里实际显示的数字，例如 123")
+    digits.add_argument("--box", required=True, help="要读取的框：qty:0 / qty:1 / qty:2 或 silver")
     digits.set_defaults(handler=_cmd_enroll_digits)
     return parser
 

@@ -17,7 +17,7 @@ import numpy as np
 from .assets import load_assets
 from .digits import Font, segment_glyphs
 from .imaging import save_png
-from .layout import slot_rect
+from .layout import park_point, slot_rect
 from .model import Clock, Game, Image
 from .pricebook import PriceBook
 from .templates import DuplicateIcon, TemplateStore
@@ -80,6 +80,20 @@ def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> No
             "没有录入任何字模"
         )
 
+    # Within one call, never let one glyph be stored under two different digits: a typo like
+    # "--text 122" against a box showing "123" would otherwise silently replace 2's glyph.
+    if len(set(text)) != len(text):
+        raise EnrollError(f"文字“{text}”里同一个数字出现了多次，无法判断哪个字形对应哪个数字；"
+                          "没有录入任何字模")
+    for i in range(len(segments)):
+        for j in range(i + 1, len(segments)):
+            if (segments[i].shape == segments[j].shape
+                    and np.array_equal(segments[i], segments[j])):
+                raise EnrollError(
+                    f"第 {i + 1} 个和第 {j + 1} 个字形像素完全相同，却要分别录成"
+                    f"“{text[i]}”和“{text[j]}”；没有录入任何字模"
+                )
+
     # Check every glyph for a conflict before writing any of them.
     known = store.glyphs(font)
     for ch, segment in zip(text, segments):
@@ -97,12 +111,14 @@ def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> No
 
 def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str, variant: str,
                    slot: int, out_dir: Path, *, clock: Clock | None = None,
-                   step_timeout_s: float = 5.0, lines: tuple[int, ...] = (0, -1)) -> None:
+                   step_timeout_s: float = 5.0, lines: tuple[int, ...] = (0, -1)) -> Path:
     """Hover an item slot, capture its tooltip and store the variant signature.
 
-    The tooltip crop is also saved as ``<out_dir>/<item>-<variant>.png`` so the operator can
-    check it.  Re-enrolling an existing variant with different text means the tooltip pixels
-    are unstable; that is refused rather than silently overwriting a working template.
+    The slot's icon is checked against the enrolled icon for ``item`` *before* hovering, so a
+    wrong slot can never store a signature under the wrong name.  The tooltip crop is saved as
+    ``<out_dir>/<item>-<variant>.png`` and its path is returned so the CLI can ask the operator
+    to check it.  Re-enrolling an existing variant with different text means the tooltip pixels
+    are unstable; a signature already used by another variant of the item is a mislabelling.
     """
     if book.item_mode(item) != "悬停":
         raise EnrollError(f"价格表里“{item}”的识别方式不是悬停，不能录入悬停变体")
@@ -110,8 +126,22 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
         raise EnrollError(f"变体“{variant}”不在价格表里“{item}”的变体列中，请先填进价格表")
     if slot not in (0, 1, 2):
         raise EnrollError("物品格编号必须是 0、1 或 2")
+    if not store.has_icon(item):
+        raise EnrollError(f"模板库里还没有“{item}”的图标模板，请先运行 enroll item 录入图标")
 
     clock = clock or _SystemClock()
+    # Park first and prove the slot really holds `item` before hovering: a wrong slot would
+    # otherwise store the wrong variant under this name and later pay the wrong price.
+    game.move_to(*park_point())
+    clock.sleep(_HOVER_POLL_S)
+    parked_frame = game.capture()
+    slot_crop = slot_rect("other", slot).crop(parked_frame)
+    if store.match_icon(slot_crop) != [item]:
+        raise EnrollError(
+            f"第 {slot} 格显示的图标不是“{item}”的已录入图标，请确认对方放对了物品；"
+            "没有录入任何内容"
+        )
+
     game.move_to(*slot_rect("other", slot).center())
     deadline = clock.now() + step_timeout_s
     frame: Image | None = None
@@ -132,7 +162,13 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
     except ValueError as exc:
         raise EnrollError(f"悬停提示里没有可用来比对的文字（{exc}）") from exc
 
-    if variant in store.variants(item) and store.match_variant(item, signature) != variant:
+    matched = store.match_variant(item, signature)
+    if matched is not None and matched != variant:
+        raise EnrollError(
+            f"这段提示文字已经录入为“{item}”的变体“{matched}”，不能再录成“{variant}”；"
+            "没有录入任何内容"
+        )
+    if variant in store.variants(item) and matched != variant:
         raise EnrollError(
             f"“{item}”的变体“{variant}”已经录入过，但这次提示文字不同（提示文字不稳定），"
             "没有覆盖旧模板"
@@ -144,8 +180,9 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"{_safe(item)}-{_safe(variant)}.png"
-    save_png(rect.crop(frame).copy(), out_dir / filename)
+    image_path = out_dir / f"{_safe(item)}-{_safe(variant)}.png"
+    save_png(rect.crop(frame).copy(), image_path)
+    return image_path
 
 
 def _safe(name: str) -> str:

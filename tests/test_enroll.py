@@ -100,6 +100,34 @@ def test_enroll_digits_success(tmp_path, fixture_frame):
     assert set(store.glyphs("qty")) == {"1"}
 
 
+def _glyph(width: int):
+    return np.full((3, width, 3), 255, np.uint8)
+
+
+def _number_box(*widths: int):
+    """A synthetic quantity box holding one white glyph per width, left to right."""
+    box = np.zeros((22, 52, 3), np.uint8)
+    x = 7
+    for width in widths:
+        box[8:11, x:x + width] = 255
+        x += width + 2
+    return box
+
+
+def test_enroll_digits_refuses_repeated_character(tmp_path):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_digits(_number_box(2, 2, 3), store, "qty", "122")   # box actually shows 123
+    assert store.glyphs("qty") == {}
+
+
+def test_enroll_digits_refuses_identical_segments_for_different_chars(tmp_path):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_digits(_number_box(2, 2), store, "qty", "12")
+    assert store.glyphs("qty") == {}
+
+
 # ---- hover variants ---------------------------------------------------------------------------------------
 def test_enroll_variant_requires_hover_row_in_table(tmp_path, fixture_frame):
     game, store = hovering(fixture_frame(7), slot=0), TemplateStore(tmp_path)
@@ -111,25 +139,59 @@ def test_enroll_variant_requires_hover_row_in_table(tmp_path, fixture_frame):
 
 def test_enroll_variant_detects_unstable_tooltip(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
-    enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
-    flipped = flip_one_text_pixel(fixture_frame(7))
+    frame = fixture_frame(7)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))
+    enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    flipped = flip_one_text_pixel(frame)
     with pytest.raises(EnrollError):
         enroll_variant(hovering(flipped, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+
+
+def test_enroll_variant_rejects_a_wrong_slot_icon(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("魔兽要诀", crop_slot(fixture_frame(8), 0))     # not what fixture 7 slot 0 shows
+    with pytest.raises(EnrollError):
+        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    assert store.variants("魔兽要诀") == []
+
+
+def test_enroll_variant_requires_an_enrolled_icon(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError) as e:
+        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    assert "enroll item" in str(e.value)
+    assert store.variants("魔兽要诀") == []
+
+
+def test_enroll_variant_rejects_signature_of_another_variant(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    frame = fixture_frame(7)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))
+    store.add_variant("魔兽要诀", "技能甲",
+                      variant_signature(text_mask(frame, find_tooltip(frame, 0))))
+    with pytest.raises(EnrollError):
+        enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能乙", 0, tmp_path)
+    assert store.variants("魔兽要诀") == ["技能甲"]
+    assert not (tmp_path / "魔兽要诀-技能乙.png").exists()
 
 
 def test_enroll_variant_stores_signature_and_screenshot(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     frame = fixture_frame(7)
-    enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))
+    image_path = enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
     assert store.variants("魔兽要诀") == ["技能甲"]
     expected = variant_signature(text_mask(frame, find_tooltip(frame, 0)))
     assert store.match_variant("魔兽要诀", expected) == "技能甲"
-    assert (tmp_path / "魔兽要诀-技能甲.png").exists()
+    assert image_path == tmp_path / "魔兽要诀-技能甲.png" and image_path.exists()
 
 
 def test_enroll_variant_requires_a_visible_tooltip(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    frame = fixture_frame(2)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))       # icon gate passes; the tooltip is absent
     game = ScriptedGame()
-    game.set_view_frames(items=fixture_frame(2))     # no tooltip drawn
+    game.set_view_frames(items=frame)
     with pytest.raises(EnrollError):
-        enroll_variant(game, TemplateStore(tmp_path), BOOK, "魔兽要诀", "技能甲", 0, tmp_path,
+        enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path,
                        clock=FakeClock(), step_timeout_s=1)
