@@ -8,6 +8,8 @@ trade/cancel buttons.  Every call is recorded so tests can assert the actions ta
 """
 from __future__ import annotations
 
+from typing import Callable
+
 import numpy as np
 
 from mhxy_trade.assets import load_assets
@@ -52,6 +54,7 @@ class ScriptedGame:
                  after_trade: str = "gone", corrupt_typing: bool = False,
                  checkbox_sticks: bool = True, vanish_after_type: bool = False,
                  popup_after_type: bool = False, window_ok_flag: bool = True,
+                 lose_window_after_type: bool = False,
                  gone_frame: Image | None = None, popup_frame: Image | None = None) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
@@ -62,12 +65,16 @@ class ScriptedGame:
         self.silver_glyphs = dict(silver_glyphs or {})
         self.after_trade = after_trade        # what clicking 交易 does: close / popup / stay
         self.corrupt_typing = corrupt_typing  # type a different number than requested
-        self.checkbox_sticks = checkbox_sticks  # clicking the own box leaves it ticked
+        self.checkbox_sticks = checkbox_sticks  # clicking the own box toggles it like the real box
         self.vanish_after_type = vanish_after_type  # window disappears right after typing
         self.popup_after_type = popup_after_type    # an unknown popup appears right after typing
         self.window_ok_flag = window_ok_flag  # False: the game window is gone
+        self.lose_window_after_type = lose_window_after_type  # game window lost mid-trade
         self.gone_frame = gone_frame          # the closed-window frame (else derived from the items frame)
         self.popup_frame = popup_frame        # the unknown-popup frame (else derived from the items frame)
+        # A rect the mouse cursor obstructs while the cursor is inside it (models the real cursor
+        # covering a checkbox and making checkbox_state read "unknown").
+        self.cursor_obstructs: Rect | None = None
         self._frames: dict[View, Image | None] = {"items": None, "summons": None}
         self._view: View = "items"
         self._hover: dict[int, Image] = {}
@@ -78,6 +85,11 @@ class ScriptedGame:
         self._gone = False                    # the trade window has closed
         self._gone_captures = 0
         self._next: tuple[Image, Image, View] | None = None
+        self._own_silver_text = ""            # what the own silver edit box currently shows
+        self._idle_captures = 0               # consecutive captures with no input in between
+        self._close_after_idle: int | None = None  # one-shot: close after this many idle captures
+        self._close_when: Callable[["ScriptedGame"], bool] | None = None
+        self.trades_presented = 1            # how many distinct trade windows have been shown
 
     # ---- test setup -----------------------------------------------------------------------------------------
     def set_view_frames(self, items: Image | None = None, summons: Image | None = None,
@@ -106,12 +118,65 @@ class ScriptedGame:
         """The trade window itself closes while the game window stays healthy."""
         self._close_window()
 
-    def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
-        """After the current trade window closes, present this second trade on the *second* capture.
+    def close_trade_window_when(self, predicate: Callable[["ScriptedGame"], bool]) -> None:
+        """Close the trade window at the start of the first capture for which `predicate` is true.
 
-        The first capture after closing is the closed-window frame (so a finishing runner can see the
-        window has gone); the next one installs the second trade, optionally starting in the summons
-        view.
+        `predicate` receives this fake, can inspect ``capture_count``/``actions``, and is only
+        consulted while the trade window is still open.  It models the human closing the window
+        while the reader is parked and reading.
+        """
+        self._close_when = predicate
+
+    def close_trade_window_after_idle_captures(self, n: int) -> None:
+        """Close the window once `n` consecutive captures have happened with no input in between.
+
+        Models the human closing the window after the bot's pass: while the runner waits for the
+        window to disappear it only captures, so the counter reaches `n`; during a pass every input
+        resets it.  One-shot.
+        """
+        self._close_after_idle = n
+
+    def place_mouse(self, x: int, y: int) -> None:
+        """Put the cursor somewhere before the run (e.g. resting on a checkbox)."""
+        self._set_mouse(x, y)
+
+    @property
+    def mouse(self) -> tuple[int, int]:
+        return (self._x, self._y)
+
+    @property
+    def capture_count(self) -> int:
+        return sum(1 for call in self.calls if call[0] == "capture")
+
+    @property
+    def own_silver_text(self) -> str:
+        """Exactly what the own silver edit box shows (digits typed are appended)."""
+        return self._own_silver_text
+
+    @property
+    def own_confirm_checked(self) -> bool:
+        return self._own_checkbox_checked()
+
+    def set_own_silver(self, text: str) -> None:
+        """Paint text into the own silver edit box without recording a type action (setup only)."""
+        self._render_own_silver(text)
+
+    def corrupt_own_confirm(self) -> None:
+        """Make the own confirm box match neither reference, i.e. checkbox_state reads 'unknown'."""
+        frame = self._frames["items"]
+        if frame is None:
+            raise RuntimeError("no items frame")
+        out = frame.copy()
+        r = checkbox_rect("own", "items")
+        out[r.y + r.h // 2, r.x + r.w // 2] ^= 1
+        self._frames["items"] = out
+
+    def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
+        """After the current trade window closes, present this second trade on the *third* capture.
+
+        The first two captures after closing are the closed-window frame, so both a finishing
+        ``run_once`` and the following one-pass "window is gone" poll can see it gone; the next one
+        installs the second trade, optionally starting in the summons view.
         """
         if start_view not in ("items", "summons"):
             raise ValueError(f"bad view: {start_view!r}")
@@ -122,7 +187,7 @@ class ScriptedGame:
         self._record(("capture",))
         if self._gone and self._next is not None:
             self._gone_captures += 1
-            if self._gone_captures >= 2:
+            if self._gone_captures >= 3:
                 items, summons, start_view = self._next
                 self._next = None
                 self._frames = {"items": items, "summons": summons}
@@ -131,14 +196,26 @@ class ScriptedGame:
                 self._hovered = None
                 self._gone = False
                 self._gone_captures = 0
+                self._own_silver_text = ""
+                self.trades_presented += 1
+        if not self._gone:
+            if self._close_when is not None and self._close_when(self):
+                self._close_window()
+            elif (self._close_after_idle is not None
+                  and self._idle_captures >= self._close_after_idle):
+                self._close_window()
+                self._close_after_idle = None
         if self._gone:
-            return self._gone_image().copy()
-        if self._view == "items" and self._hovered is not None and self._hovered in self._hover:
-            return self._hover[self._hovered].copy()
-        frame = self._frames[self._view]
-        if frame is None:
-            raise RuntimeError(f"no frame set for the {self._view!r} view")
-        return frame.copy()
+            out = self._gone_image().copy()
+        elif self._view == "items" and self._hovered is not None and self._hovered in self._hover:
+            out = self._hover[self._hovered].copy()
+        else:
+            frame = self._frames[self._view]
+            if frame is None:
+                raise RuntimeError(f"no frame set for the {self._view!r} view")
+            out = frame.copy()
+        self._maybe_draw_cursor(out)
+        return out
 
     def move_to(self, x: int, y: int) -> None:
         self._record(("move", x, y))
@@ -163,9 +240,13 @@ class ScriptedGame:
     def type_digits(self, text: str) -> None:
         self._record(("type", text))
         shown = self._corrupted(text) if self.corrupt_typing else text
+        # The real edit box appends: typing again after a previous amount produces its
+        # concatenation, which is exactly the dangerous behaviour tests must be able to catch.
         self._paint_own_silver(shown)
         if self.popup_after_type:
             self._frames["items"] = self._popup_image()
+        if self.lose_window_after_type:
+            self._window_lost = True
         if self.vanish_after_type:
             self._close_window()
 
@@ -194,9 +275,19 @@ class ScriptedGame:
         frame = self._frames["items"]
         if frame is None:
             raise RuntimeError("no items frame to tick the own checkbox in")
+        # The real box toggles: the first click ticks it, the next unticks it.
         out = frame.copy()
-        paste(out, checkbox_rect("own", "items"), load_assets().checkbox_checked)
+        asset = (load_assets().checkbox_unchecked if self._own_checkbox_checked()
+                 else load_assets().checkbox_checked)
+        paste(out, checkbox_rect("own", "items"), asset)
         self._frames["items"] = out
+
+    def _own_checkbox_checked(self) -> bool:
+        frame = self._frames["items"]
+        if frame is None:
+            return False
+        box = checkbox_rect("own", "items").crop(frame)
+        return np.array_equal(box, load_assets().checkbox_checked)
 
     def _corrupted(self, text: str) -> str:
         """A different number rendered with the same glyphs, to simulate an edit box that misreads."""
@@ -229,6 +320,18 @@ class ScriptedGame:
         self.calls.append(call)
         if call[0] in ("move", "click", "type"):
             self.actions.append(call)
+            self._idle_captures = 0
+        elif call[0] == "capture":
+            self._idle_captures += 1
+
+    def _maybe_draw_cursor(self, frame: Image) -> None:
+        """Cover the pixels under the cursor, but only inside `cursor_obstructs`."""
+        r = self.cursor_obstructs
+        if r is None or not (r.x <= self._x < r.x + r.w and r.y <= self._y < r.y + r.h):
+            return
+        x0 = max(0, min(frame.shape[1] - 1, self._x - 2))
+        y0 = max(0, min(frame.shape[0] - 1, self._y - 2))
+        frame[y0:y0 + 5, x0:x0 + 5] = 0
 
     def _set_mouse(self, x: int, y: int) -> None:
         self._x, self._y = x, y
@@ -246,6 +349,10 @@ class ScriptedGame:
         return None
 
     def _paint_own_silver(self, text: str) -> None:
+        """Append typed digits to what the box already shows (the real edit box may append)."""
+        self._render_own_silver(self._own_silver_text + text)
+
+    def _render_own_silver(self, text: str) -> None:
         if self._frames["items"] is None:
             raise RuntimeError("no items frame set")
         missing = sorted({ch for ch in text if ch not in self.silver_glyphs})
@@ -263,6 +370,7 @@ class ScriptedGame:
             gh, gw = glyph.shape[:2]
             paste(frame, Rect(x, box.y + _SILVER_MARGIN_Y + _FIRST_GLYPH_Y, gw, gh), glyph)
             x += gw + _GLYPH_GAP
+        self._own_silver_text = text
         self._frames["items"] = frame
 
 

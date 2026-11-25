@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from mhxy_trade.digits import enroll_sample
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, tab_rect, trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, park_point, silver_rect, tab_rect,
+                               trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import ReadError, TradeReader
@@ -37,7 +38,7 @@ class _Scenario:
         else:
             cfg = replace(self.cfg, mode=mode, max_total=None, max_silver_digits=None)
         if reader is None:
-            reader = TradeReader(self.game, self.store, self.book, cfg, self.clock)
+            reader = TradeReader(self.game, self.store, self.book, cfg, self.clock, self.stop)
         return TradeRunner(self.game, reader, self.book, self.store, cfg, self.logbook,
                            self.stop, self.clock)
 
@@ -54,6 +55,7 @@ def one_item_trade(tmp_path, fixture_frame):
 
     def make(*, after_trade="gone", corrupt_typing=False, checkbox_sticks=True,
              other_confirms=True, vanish_after_type=False, popup_after_type=False, window_ok=True,
+             lose_window_after_type=False,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -76,6 +78,7 @@ def one_item_trade(tmp_path, fixture_frame):
             vanish_after_type=vanish_after_type,
             popup_after_type=popup_after_type,
             window_ok_flag=window_ok,
+            lose_window_after_type=lose_window_after_type,
             gone_frame=closed_frame(fixture_frame(4)),
             popup_frame=popup_overlay(fixture_frame(4)),
         )
@@ -312,3 +315,127 @@ def test_popup_before_silver_cancel_aborts_without_clicking(one_item_trade):
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and s.stop.is_set()
     assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+# ---- Critical 1: one pass per window -------------------------------------------------------------------------
+def test_run_forever_fill_makes_one_pass_per_still_open_window(one_item_trade):
+    s = one_item_trade()
+    s.stop = _ClockStop(s.clock, after=2.0)
+    s.runner(mode="fill").run_forever()
+    # The window never closes, yet the clock advanced well past one pass: it was not re-processed.
+    assert [outcome.kind for outcome, _ in s.logbook.records] == ["filled"]
+    assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
+    assert s.game.actions.count(("click", *center(checkbox_rect("own", "items")))) == 1
+    assert s.game.own_silver_text == "100" and s.game.own_confirm_checked
+    assert s.game.trades_presented == 1
+    assert s.clock.now() >= 2.0
+
+
+def test_run_forever_observe_makes_one_pass_per_still_open_window(one_item_trade):
+    s = one_item_trade()
+    s.stop = _ClockStop(s.clock, after=2.0)
+    s.runner(mode="observe").run_forever()
+    assert [outcome.kind for outcome, _ in s.logbook.records] == ["observed"]
+    assert s.game.actions.count(("click", *center(tab_rect("summons")))) == 1
+    assert s.game.trades_presented == 1
+    assert s.clock.now() >= 2.0
+
+
+def test_run_forever_handles_a_second_window_after_the_first_closes(one_item_trade, fixture_frame):
+    s = one_item_trade()
+    items, summons = trade_frames(fixture_frame)
+    s.game.queue_trade(items, summons, start_view="summons")
+    s.game.close_trade_window_after_idle_captures(8)  # the human closes the first window
+    s.logbook = StubLogbook(s.stop, stop_after=2)
+    s.runner(mode="fill").run_forever()
+    assert [outcome.kind for outcome, _ in s.logbook.records] == ["filled", "filled"]
+    assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100"), ("type", "100")]
+    assert s.game.trades_presented == 2  # the second pass really was a different window
+
+
+def test_window_lost_mid_trade_sets_stop_and_does_not_reprocess(one_item_trade):
+    s = one_item_trade(lose_window_after_type=True)
+    s.runner(mode="auto").run_forever()
+    assert s.stop.is_set()
+    assert [outcome.kind for outcome, _ in s.logbook.records] == ["aborted"]
+    assert s.logbook.records[0][0].reasons == ("WINDOW_LOST",)
+    assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert s.game.trades_presented == 1
+
+
+def test_fake_silver_appends_and_confirm_toggles(one_item_trade):
+    # Locks in the two models that make a second pass on one window visible: the edit box appends and
+    # the confirm box toggles (so a second pass would type "100100" and untick our 确认).
+    s = one_item_trade()
+    runner = s.runner(mode="fill")
+    assert runner._type("100") and runner._click(checkbox_rect("own", "items"))
+    assert s.game.own_silver_text == "100" and s.game.own_confirm_checked
+    assert runner._click(checkbox_rect("own", "items"))
+    assert not s.game.own_confirm_checked
+    assert runner._type("100")
+    assert s.game.own_silver_text == "100100"
+
+
+# ---- Important 2: own side must be untouched ----------------------------------------------------------------
+def test_user_typed_silver_aborts_without_input(one_item_trade):
+    s = one_item_trade()
+    s.game.set_own_silver("10")  # the human typed into our box during the wait
+    s.game.actions.clear()
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("OWN_SILVER_NOT_BLANK",)
+    assert not any(a[0] == "type" for a in s.game.actions)
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+def test_user_ticked_confirm_aborts_without_input(one_item_trade):
+    s = one_item_trade()
+    s.game.click(*center(checkbox_rect("own", "items")))  # the human ticked 确认 during the wait
+    s.game.actions.clear()
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("OWN_CONFIRM_CHECKED",)
+    assert not any(a[0] == "type" for a in s.game.actions)
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+def test_unknown_own_confirm_aborts_without_input(one_item_trade):
+    s = one_item_trade()
+    s.game.corrupt_own_confirm()  # e.g. the cursor/tooltip obscures the box
+    s.game.actions.clear()
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("OWN_CONFIRM_UNKNOWN",)
+    assert not any(a[0] == "type" for a in s.game.actions)
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+# ---- Important 3: input guard --------------------------------------------------------------------------------
+def test_runner_type_refuses_when_window_vanished(one_item_trade):
+    s = one_item_trade()
+    runner = s.runner(mode="fill")
+    s.game.close_trade_window()
+    s.game.actions.clear()
+    assert runner._type("100") is False
+    assert s.game.actions == [] and runner._guard_reason == "NO_WINDOW"
+
+
+def test_runner_click_refuses_when_window_vanished(one_item_trade):
+    s = one_item_trade()
+    runner = s.runner(mode="fill")
+    s.game.close_trade_window()
+    s.game.actions.clear()
+    assert runner._click(silver_rect("own")) is False
+    assert s.game.actions == [] and runner._guard_reason == "NO_WINDOW"
+
+
+# ---- carry-in: park before the first confirm read -----------------------------------------------------------
+def test_wait_confirm_parks_before_first_checkbox_read(one_item_trade):
+    s = one_item_trade()
+    box = checkbox_rect("other", "items")
+    s.game.cursor_obstructs = box          # the cursor covers the other side's confirm box...
+    s.game.place_mouse(*center(box))       # ...and it starts there
+    out = s.runner(mode="auto").run_once()
+    # Parking happens before the first checkbox_state read: if it did not, checkbox_state would read
+    # "unknown" for the whole wait and the run would be cancelled instead of completed.
+    assert out.kind == "completed"
+    assert s.game.actions[0] == ("move", *park_point())
+

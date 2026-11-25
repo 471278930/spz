@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from mhxy_trade.digits import NumberRead, enroll_sample, read_number
@@ -8,6 +9,21 @@ from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from tests.fakes import CFG, FakeClock, ScriptedGame, three_item_base
 from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot
+
+
+class _ClockStop:
+    """A stop event that trips once the fake clock reaches a deadline."""
+
+    def __init__(self, clock, after):
+        self.clock = clock
+        self.after = after
+        self._set = False
+
+    def is_set(self):
+        return self._set or self.clock.now() >= self.after
+
+    def set(self):
+        self._set = True
 
 
 @pytest.fixture
@@ -55,6 +71,7 @@ def test_three_items_only_hovers_the_hover_item(enrolled, base3, fixture_frame):
     assert [s.name for s in r.items] == ["魔兽要诀", "九眼天珠", "精魄灵石"]
     assert r.items[0].variant == "神佑复生" and r.items[1].variant is None
     assert [s.qty for s in r.items] == [1, 1, 1] and r.other_silver == 0
+    assert "tooltip0" not in r.unknown_crops  # a matched variant needs no tooltip evidence
     moves = [a for a in game.actions if a[0] == "move"]
     assert (("move", *center(slot_rect("other", 0))) in game.actions) and not any(
         a for a in moves if a[1:] == center(slot_rect("other", 1)))
@@ -131,3 +148,47 @@ def test_scripted_game_renders_typed_silver(tmp_path, fixture_frame):
     game.type_digits("100")
     assert read_number(crop_silver(game.capture(), "own"), "silver", store) == NumberRead("number", 100)
     assert game.actions[-1] == ("type", "100")
+    # ...and a second input appends, modelling the real edit box (the dangerous behaviour).
+    game.type_digits("100")
+    assert game.own_silver_text == "100100"
+    assert read_number(crop_silver(game.capture(), "own"), "silver", store) == NumberRead("number", 100100)
+
+
+def test_unmatched_tooltip_saves_item_and_tooltip_crops(enrolled, base3, fixture_frame):
+    # Design 6.2: an unknown hover variant must leave both the slot icon and the tooltip screenshot
+    # for later enrolment.  Fixture 07's tooltip belongs to slot 0 but its text is altered so it
+    # matches no enrolled 魔兽要诀 variant.
+    hovered = fixture_frame(7).copy()
+    tooltip_rect = find_tooltip(hovered, 0)
+    assert tooltip_rect is not None
+    ys, xs = np.nonzero(text_mask(hovered, tooltip_rect))
+    hovered[tooltip_rect.y + ys[0], tooltip_rect.x + xs[0]] = 0  # change the signature
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: hovered})
+    r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert r.items[0].state == "unknown" and r.items[0].qty is None
+    assert "item0" in r.unknown_crops and "tooltip0" in r.unknown_crops
+    assert np.array_equal(r.unknown_crops["tooltip0"], tooltip_rect.crop(hovered))
+
+
+def test_window_closing_before_summons_click_sends_no_click(enrolled, fixture_frame):
+    # The trade window disappears between the items read and the 召唤兽 tab click.  The guard's fresh
+    # capture (the fourth capture: read start, park guard, items frame, click guard) must see it.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    game.close_trade_window_when(lambda g: g.capture_count >= 4)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in game.actions if a[0] == "click"] == []
+
+
+def test_stop_hotkey_aborts_reader_during_tooltip_poll(enrolled, base3, fixture_frame):
+    # The global stop hotkey must stop the reader too, even mid-hover-poll, before any further click.
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={})  # tooltip never appears
+    clock = FakeClock()
+    stop = _ClockStop(clock, after=0.2)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, clock, stop).read()
+    assert [a for a in game.actions if a[0] == "click"] == []
+

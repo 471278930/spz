@@ -17,6 +17,7 @@ window raises ``ReadError`` at any point.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 
 from .config import Config
@@ -26,8 +27,8 @@ from .model import Clock, Game, Image, ItemSlot, TradeReading
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
 from .templates import TemplateStore
-from .tooltip import TooltipRead, read_tooltip, tooltip_visible
-from .ui_state import detect_view
+from .tooltip import TooltipRead, find_tooltip, read_tooltip, tooltip_visible
+from .ui_state import detect_view, trade_window_present
 
 
 class ReadError(Exception):
@@ -36,12 +37,15 @@ class ReadError(Exception):
 
 class TradeReader:
     def __init__(self, game: Game, store: TemplateStore, book: PriceBook, cfg: Config,
-                 clock: Clock) -> None:
+                 clock: Clock, stop: threading.Event | None = None) -> None:
         self.game = game
         self.store = store
         self.book = book
         self.cfg = cfg
         self.clock = clock
+        # The global stop hotkey must stop the reader too ("随时立即停止"): every mouse move/click
+        # and every hover/poll loop checks it and abandons the read with ReadError.
+        self.stop = stop
 
     def read(self) -> TradeReading:
         frame = self._capture()
@@ -94,13 +98,17 @@ class TradeReader:
         out: list[ItemSlot] = []
         for slot in items:
             if slot.state == "known" and slot.name and self.book.item_mode(slot.name) == "悬停":
-                read = self._hover_tooltip(slot.index, slot.name)
+                read, tooltip_crop = self._hover_tooltip(slot.index, slot.name)
                 if read.state == "matched":
                     out.append(replace(slot, variant=read.variant))
                 else:
                     out.append(ItemSlot(slot.index, "unknown", note=f"{slot.name}: tooltip {read.state}",
                                         qty=None))
                     unknown[f"item{slot.index}"] = slot_rect("other", slot.index).crop(frame).copy()
+                    if tooltip_crop is not None:
+                        # Design 6.2: a new variant must be enrolled from BOTH the icon and the
+                        # tooltip; the logbook saves every unknown_crops entry.
+                        unknown[f"tooltip{slot.index}"] = tooltip_crop
             else:
                 out.append(slot)
         return out
@@ -111,24 +119,37 @@ class TradeReader:
             return 0
         return read.value  # None when unreadable
 
-    def _hover_tooltip(self, index: int, name: str) -> TooltipRead:
-        """Hover one slot, poll for its tooltip, then park and wait until every tooltip is gone."""
+    def _hover_tooltip(self, index: int, name: str) -> tuple[TooltipRead, Image | None]:
+        """Hover one slot, poll for its tooltip, then park and wait until every tooltip is gone.
+
+        Returns the read plus a copy of the tooltip box exactly as it was when read, so an unmatched
+        variant can be logged as evidence; ``None`` when no tooltip ever appeared.
+        """
         lines = self.cfg.tooltip_lines.get(name, (0, -1))
         self._move(slot_rect("other", index).center())
 
+        tooltip_crop: Image | None = None
         deadline = self.clock.now() + self.cfg.step_timeout_s
         while True:
+            self._check_stop()
             self.clock.sleep(self._poll_delay())
-            read = read_tooltip(self._capture(), index, name, self.store, lines)
-            if read.state != "absent" or self.clock.now() >= deadline:
+            frame = self._capture()
+            read = read_tooltip(frame, index, name, self.store, lines)
+            if read.state != "absent":
+                rect = find_tooltip(frame, index)
+                if rect is not None:
+                    tooltip_crop = rect.crop(frame).copy()
+                break
+            if self.clock.now() >= deadline:
                 break
 
         self._move(park_point())
         deadline = self.clock.now() + self.cfg.step_timeout_s
         while True:
+            self._check_stop()
             self.clock.sleep(self._poll_delay())
             if not tooltip_visible(self._capture()):
-                return read
+                return read, tooltip_crop
             if self.clock.now() >= deadline:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
@@ -140,16 +161,41 @@ class TradeReader:
         return frame
 
     def _move(self, point: tuple[int, int]) -> None:
-        self._require_window()
+        self._guard_input()
         self.game.move_to(*point)
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
 
     def _click(self, point: tuple[int, int]) -> None:
-        self._require_window()
+        self._guard_input()
         self.game.click(*point)
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
+
+    def _check_stop(self) -> None:
+        if self.stop is not None and self.stop.is_set():
+            raise ReadError("已按下停止热键，读取中止")
+
+    def _guard_input(self) -> None:
+        """Immediately before *every* move/click: prove the input can land safely, else ReadError.
+
+        A fresh capture must still show the trade window with a detectable view, the game window must
+        be healthy, and the stop hotkey must not be set.  Without this, a tab click could land in the
+        game world after the human closed the window mid-read.
+        """
+        self._check_stop()
+        if not self.game.window_ok():
+            raise ReadError("游戏窗口丢失、被遮挡或交易窗口已关闭")
+        try:
+            frame = self.game.capture()
+        except (OSError, RuntimeError) as exc:
+            raise ReadError("无法截取游戏画面") from exc
+        if not trade_window_present(frame):
+            raise ReadError("交易窗口已关闭，已停止输入")
+        try:
+            detect_view(frame)
+        except ValueError as exc:
+            raise ReadError("无法识别交易窗口当前的视图") from exc
 
     def _require_window(self) -> None:
         if not self.game.window_ok():

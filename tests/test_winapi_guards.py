@@ -44,6 +44,30 @@ def test_type_digits_value_error_precedes_readiness_check(monkeypatch, sent, gam
     assert sent == []
 
 
+def test_click_aborts_between_move_and_mouse_down(monkeypatch, sent, game):
+    # The window leaves the foreground in the 50 ms between the move and the button-down: only the
+    # move may have been sent, never a down/up pair.
+    answers = iter([True, False])
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    with pytest.raises(GameWindowNotReady):
+        game.click(5, 5)
+    assert len(sent) == 1  # the absolute move only
+
+
+def test_click_releases_button_when_window_lost_between_down_and_up(monkeypatch, sent, game):
+    # The button was pressed, then the window left the foreground: it must be released (fail closed)
+    # and the click reported as refused.
+    answers = iter([True, True, False])
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    with pytest.raises(GameWindowNotReady):
+        game.click(5, 5)
+    assert len(sent) == 3  # move, mouse-down, release mouse-up
+    released = sent[-1][0]
+    assert released.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP
+
+
 def test_client_rect_zero_raises(monkeypatch):
     class FakeUser32:
         def GetClientRect(self, hwnd, ref):

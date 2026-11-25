@@ -255,7 +255,7 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
 
     print(f"开始运行（模式：{cfg.mode}，停止热键：{cfg.stop_hotkey}）")
     try:
-        reader = TradeReader(game, store, book, cfg, clock)
+        reader = TradeReader(game, store, book, cfg, clock, stop)
         runner = TradeRunner(game, reader, book, store, cfg, Logbook(cfg.log_dir), stop, clock)
         runner.run_forever()
     except KeyboardInterrupt:

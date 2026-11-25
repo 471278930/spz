@@ -245,8 +245,17 @@ class LiveGame:
         self._require_ready()
         _send(self._abs_move(x, y))
         time.sleep(0.05)
+        # Re-check between the move and the button-down: if the window left the foreground in
+        # those 50 ms, a down+up would land on whatever is now in front.
+        self._require_ready()
         _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
         time.sleep(0.05)
+        if not self.window_ok():
+            # Never leave the left button held: release it first, then fail closed.
+            _send(_mouse(_MOUSEEVENTF_LEFTUP))
+            raise GameWindowNotReady(
+                "game window left the foreground between mouse-down and mouse-up; "
+                "the button was released and no further input was sent")
         _send(_mouse(_MOUSEEVENTF_LEFTUP))
 
     def type_digits(self, text: str) -> None:

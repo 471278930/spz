@@ -17,7 +17,7 @@ from typing import Literal, Protocol
 from .config import Config
 from .decision import decide
 from .digits import read_number
-from .layout import cancel_button_rect, checkbox_rect, silver_rect, trade_button_rect
+from .layout import cancel_button_rect, checkbox_rect, park_point, silver_rect, trade_button_rect
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
 from .reader import ReadError, TradeReader
@@ -54,6 +54,8 @@ class TradeRunner:
         self.clock = clock
         self._last_frame: Image | None = None
         self._decision_frame: Image | None = None  # pre-own-input frame the decision was made on
+        self._guard_reason: str | None = None     # why the most recent input guard refused
+        self._guard_frame: Image | None = None     # the capture that guard refused on
 
     # ---- entry points ---------------------------------------------------------------------------------------
     def run_once(self) -> TradeOutcome:
@@ -77,6 +79,14 @@ class TradeRunner:
             reading = self.reader.read()
         except ReadError:
             return self._handle_read_error()
+
+        # 2a. The own side must be untouched: the human may type an amount or tick 确认 during the
+        # wait.  Typing into a non-blank box would append, and clicking a ticked box would untick it
+        # while our 确认 is still live, so any doubt here aborts before a single key or click.
+        own_problem, own_frame = self._own_side_problem()
+        if own_problem is not None:
+            return self._finish("aborted", (own_problem,), None, reading, frame=own_frame)
+
         decision = decide(reading, self.book, self.cfg)
         if not decision.accept:
             if self.cfg.mode == "observe":
@@ -95,16 +105,16 @@ class TradeRunner:
 
         # 3. Type the total into our silver box and prove it reads back.
         if not self._click(silver_rect("own")):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            return self._input_failure(reading)
         if not self._type(str(total)):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            return self._input_failure(reading)
         failed = self._verify_silver(total, reading)
         if failed is not None:
             return failed
 
         # 4. Tick our own confirm box and prove it is ticked.
         if not self._click(checkbox_rect("own", "items")):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            return self._input_failure(reading)
         failed = self._verify_checkbox(reading)
         if failed is not None:
             return failed
@@ -116,15 +126,36 @@ class TradeRunner:
         return self._finalize(total, reading)
 
     def run_forever(self) -> None:
-        """Wait for trade windows and run each one until ``stop`` is set."""
+        """Wait for trade windows and run each one until ``stop`` is set.
+
+        Exactly one pass per window: whatever ``run_once`` returns, the next pass only starts once a
+        fresh capture proves the trade window is gone.  In observe/fill the window normally stays
+        open until the human acts, so this is the normal path -- without it the same window would be
+        read (and, in fill, typed into and re-ticked) over and over.
+        """
         while not self.stop.is_set():
             if not self._wait_for_window():
                 return
-            self.run_once()
+            outcome = self.run_once()
+            if "WINDOW_LOST" in outcome.reasons:
+                # The game window went away mid-flow: the runner cannot know what the human did
+                # manually, so this is terminal -- never resume the abandoned window.
+                self.stop.set()
+                return
+            if not self._wait_for_window_gone():
+                return
 
     # ---- steps ----------------------------------------------------------------------------------------------
     def _wait_confirm(self) -> TradeOutcome | None:
         """Wait for the other side to tick.  On timeout cancel (except in observe mode) and give up."""
+        # Park the cursor on the title bar before the first poll.  If it were left resting on the
+        # other side's confirm box, checkbox_state would read "unknown" for the whole wait.
+        reason, frame = self._input_problem()
+        if reason is not None:
+            return self._input_failure(None, reason=reason, frame=frame)
+        self.game.move_to(*park_point())
+        self.clock.sleep(self.cfg.settle_s)
+
         deadline = self.clock.now() + self.cfg.wait_confirm_s
         while True:
             if self.stop.is_set():
@@ -144,10 +175,14 @@ class TradeRunner:
                 self._decision_frame = frame
                 return None
             if self.clock.now() >= deadline:
+                failed = None
                 if self.cfg.mode != "observe":
                     failed = self._guarded_cancel(None)
-                    if failed is not None:
-                        return failed
+                # A cancel decision moves the cursor (or leaves it on the box in observe mode);
+                # park it again so the next window starts from a clean position.
+                self._park_if_window_present()
+                if failed is not None:
+                    return failed
                 return self._finish("cancelled", ("CONFIRM_TIMEOUT",), None, None)
             self.clock.sleep(self._poll())
 
@@ -169,7 +204,7 @@ class TradeRunner:
             self.stop.set()
             return self._finish("aborted", ("READ_ERROR",), None, None, frame=frame)
         if not self._click(cancel_button_rect()):
-            return self._finish("aborted", ("READ_ERROR",), None, None)
+            return self._input_failure(None)
         return self._finish("rejected", ("READ_ERROR",), None, None)
 
     def _verify_silver(self, total: int, reading: TradeReading) -> TradeOutcome | None:
@@ -222,7 +257,7 @@ class TradeRunner:
         if not trade_window_present(self._capture()):
             return self._finish("aborted", ("NO_WINDOW",), None, reading)
         if not self._click(trade_button_rect()):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            return self._input_failure(reading)
 
         deadline = self.clock.now() + self.cfg.finalize_timeout_s
         while True:
@@ -260,6 +295,17 @@ class TradeRunner:
             self.clock.sleep(self._poll())
         return False
 
+    def _wait_for_window_gone(self) -> bool:
+        """Block until a fresh capture no longer shows a trade window; False once stop is set."""
+        while not self.stop.is_set():
+            if not self.game.window_ok():
+                self.clock.sleep(self._poll())
+                continue
+            if not trade_window_present(self._capture()):
+                return True
+            self.clock.sleep(self._poll())
+        return False
+
     # ---- primitives -----------------------------------------------------------------------------------------
     def _poll(self) -> float:
         # Config allows settle_s = 0; never busy-spin the timeout loops with a frozen clock.
@@ -270,22 +316,65 @@ class TradeRunner:
         self._last_frame = frame
         return frame
 
-    def _ready(self) -> bool:
-        return not self.stop.is_set() and self.game.window_ok()
+    def _input_problem(self) -> tuple[str | None, Image | None]:
+        """Fresh proof that input is safe *right now*; ``(None, frame)`` means go.
+
+        Every input (click / type / move) goes through this: a trade window can close between the
+        last read and the next event (Esc, a disconnect), and a click at the old tab/button
+        coordinates would land in the game world.  The predicate is the same one the cancel guard
+        has always used: not stopped, game window healthy, a fresh capture still shows the trade
+        window, and its view is detectable.
+        """
+        if self.stop.is_set():
+            return "STOPPED", self._last_frame
+        if not self.game.window_ok():
+            return "WINDOW_LOST", self._last_frame
+        frame = self._capture()
+        if not trade_window_present(frame):
+            return "NO_WINDOW", frame
+        if self._view_of(frame) is None:
+            return "UNKNOWN_SCREEN", frame
+        return None, frame
+
+    def _input_failure(self, reading: TradeReading | None, *,
+                       reason: str | None = None,
+                       frame: Image | None = None) -> TradeOutcome:
+        """Abort without input, mapping the guard's refusal to an outcome.
+
+        An unknown screen is logged as the alarm evidence and sets ``stop``; a lost game window is
+        terminal (``_finish`` also sets ``stop``); a closed trade window is a plain abort that
+        ``run_forever`` waits out before the next window.
+        """
+        reason = reason if reason is not None else (self._guard_reason or "INPUT_BLOCKED")
+        frame = frame if frame is not None else self._guard_frame
+        if reason in ("UNKNOWN_SCREEN", "WINDOW_LOST"):
+            self.stop.set()
+        return self._finish("aborted", (reason,), None, reading, frame=frame)
 
     def _click(self, rect: Rect) -> bool:
-        if not self._ready():
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        if reason is not None:
             return False
         self.game.click(*rect.center())
         self.clock.sleep(self.cfg.settle_s)
         return True
 
     def _type(self, text: str) -> bool:
-        if not self._ready():
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        if reason is not None:
             return False
         self.game.type_digits(text)
         self.clock.sleep(self.cfg.settle_s)
         return True
+
+    def _park_if_window_present(self) -> None:
+        """Park on the title bar if -- and only if -- the trade window is still safely there."""
+        reason, _ = self._input_problem()
+        if reason is None:
+            self.game.move_to(*park_point())
+            self.clock.sleep(self.cfg.settle_s)
 
     def _guarded_cancel(self, reading: TradeReading | None) -> TradeOutcome | None:
         """Click 取消 exactly once only after a fresh capture proves a live, detectable window.
@@ -294,19 +383,33 @@ class TradeRunner:
         band with no detectable view is an unknown popup: it is logged as the alarm evidence and
         ``stop`` is set, so a ``run_forever`` loop cannot re-enter it forever.
         """
-        if self.stop.is_set():
-            return self._finish("aborted", ("STOPPED",), None, reading, frame=self._last_frame)
-        if not self.game.window_ok():
-            return self._finish("aborted", ("WINDOW_LOST",), None, reading, frame=self._last_frame)
-        frame = self._capture()
-        if not trade_window_present(frame):
-            return self._finish("aborted", ("NO_WINDOW",), None, reading, frame=frame)
-        if self._view_of(frame) is None:
-            self.stop.set()
-            return self._finish("aborted", ("UNKNOWN_SCREEN",), None, reading, frame=frame)
+        reason, frame = self._input_problem()
+        if reason is not None:
+            return self._input_failure(reading, reason=reason, frame=frame)
         if not self._click(cancel_button_rect()):
-            return self._finish("aborted", ("INPUT_BLOCKED",), None, reading, frame=frame)
+            return self._input_failure(reading)
         return None
+
+    def _own_side_problem(self) -> tuple[str | None, Image]:
+        """Capture once and check that the human's own side is untouched.
+
+        The bot appends to whatever the own silver box already shows and a click toggles the own
+        confirm box, so a non-blank silver amount or a ticked/unknown confirm box must abort before
+        any input.  The reason strings are ``OWN_SILVER_NOT_BLANK``, ``OWN_SILVER_UNREADABLE``,
+        ``OWN_CONFIRM_CHECKED`` and ``OWN_CONFIRM_UNKNOWN``.
+        """
+        frame = self._capture()
+        silver = read_number(silver_rect("own").crop(frame), "silver", self.store)
+        if silver.kind == "number":
+            return "OWN_SILVER_NOT_BLANK", frame
+        if silver.kind == "unreadable":
+            return "OWN_SILVER_UNREADABLE", frame
+        state = checkbox_state(frame, "own", "items")
+        if state == "checked":
+            return "OWN_CONFIRM_CHECKED", frame
+        if state == "unknown":
+            return "OWN_CONFIRM_UNKNOWN", frame
+        return None, frame
 
     def _view_of(self, frame: Image) -> str | None:
         try:
@@ -316,6 +419,10 @@ class TradeRunner:
 
     def _finish(self, kind: Kind, reasons: tuple[str, ...], total: int | None,
                 reading: TradeReading | None, frame: Image | None = None) -> TradeOutcome:
+        if "WINDOW_LOST" in reasons:
+            # The game window is gone: whatever the human did manually from here is unknowable, so
+            # never resume this window.  ``run_forever`` treats this outcome as terminal.
+            self.stop.set()
         outcome = TradeOutcome(kind, reasons, total)
         if frame is None:
             # Design 6.5 wants the trade-window screenshot from when the decision was made.  That is
