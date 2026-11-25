@@ -1,14 +1,17 @@
 import threading
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from mhxy_trade.digits import enroll_sample
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, tab_rect, trade_button_rect)
+from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import ReadError, TradeReader
 from mhxy_trade.runner import TradeRunner
 from mhxy_trade.templates import TemplateStore
+from mhxy_trade.ui_state import trade_window_present
 from tests.fakes import (AUTO_CFG, FakeClock, ScriptedGame, StubLogbook, closed_frame,
                          popup_overlay, trade_frames)
 from tests.helpers import center, crop_qty, crop_silver, crop_slot
@@ -110,6 +113,32 @@ class _FailingReader:
         raise ReadError("simulated read failure")
 
 
+class _VanishingReader:
+    """Returns a rejecting reading but closes the trade window while 'reading'."""
+
+    def __init__(self, game):
+        self.game = game
+
+    def read(self):
+        self.game.close_trade_window()
+        return TradeReading(items=(), summons=(), other_silver=0)
+
+
+class _ClockStop:
+    """A stop event that trips once the fake clock reaches a deadline."""
+
+    def __init__(self, clock, after):
+        self.clock = clock
+        self.after = after
+        self._set = False
+
+    def is_set(self):
+        return self._set or self.clock.now() >= self.after
+
+    def set(self):
+        self._set = True
+
+
 def test_observe_mode_only_moves_and_clicks_tabs(one_item_trade):
     s = one_item_trade(); out = s.runner(mode="observe").run_once()
     assert out.kind == "observed" and out.total == 100 and not any(a[0] == "type" for a in s.game.actions)
@@ -201,3 +230,59 @@ def test_read_error_aborts_when_window_lost(one_item_trade):
 def test_run_forever_handles_two_trades_in_a_row(two_trades):
     outcomes = two_trades.run_until_stopped()
     assert len(outcomes) == 2 and outcomes[0].kind == "completed" and outcomes[1].kind == "completed"
+
+
+def test_decision_frame_is_logged_not_the_closed_window(one_item_trade):
+    # Design 6.5: the logged screenshot is the trade window when the decision was made, not the
+    # post-close black frame (completed) or the post-typing screen.
+    completed = one_item_trade(after_trade="gone")
+    assert completed.runner(mode="auto").run_once().kind == "completed"
+    done_frame = completed.logbook.frames[-1]
+    assert trade_window_present(done_frame)
+
+    filled = one_item_trade()
+    assert filled.runner(mode="fill").run_once().kind == "filled"
+    fill_frame = filled.logbook.frames[-1]
+    assert trade_window_present(fill_frame)
+
+    rejected = one_item_trade(price_table="")
+    assert rejected.runner(mode="auto").run_once().kind == "rejected"
+    reject_frame = rejected.logbook.frames[-1]
+    assert trade_window_present(reject_frame)
+
+    assert np.array_equal(done_frame, fill_frame) and np.array_equal(fill_frame, reject_frame)
+
+
+def test_reject_does_not_click_when_window_vanishes_after_reading(one_item_trade):
+    s = one_item_trade()
+    out = s.runner(mode="auto", reader=_VanishingReader(s.game)).run_once()
+    assert out.kind == "aborted"
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+def test_unknown_view_sets_stop_and_aborts(one_item_trade, fixture_frame):
+    s = one_item_trade()
+    popup = popup_overlay(fixture_frame(4))
+    s.game.set_view_frames(items=popup, summons=popup)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and s.stop.is_set()
+    assert s.game.actions == []
+
+
+def test_run_forever_stops_on_unknown_view_instead_of_spinning(one_item_trade, fixture_frame):
+    s = one_item_trade()
+    popup = popup_overlay(fixture_frame(4))
+    s.game.set_view_frames(items=popup, summons=popup)
+    s.runner(mode="auto").run_forever()
+    assert s.stop.is_set()
+    assert [outcome.kind for outcome, _ in s.logbook.records] == ["aborted"]
+
+
+def test_run_forever_idle_path_advances_the_clock(one_item_trade, fixture_frame):
+    s = one_item_trade()
+    closed = closed_frame(fixture_frame(4))
+    s.game.set_view_frames(items=closed, summons=closed)  # no trade window is ever present
+    s.stop = _ClockStop(s.clock, after=0.01)
+    s.logbook = StubLogbook(s.stop)
+    assert s.run_until_stopped() == []
+    assert s.clock.now() > 0

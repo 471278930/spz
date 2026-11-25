@@ -53,11 +53,13 @@ class TradeRunner:
         self.stop = stop
         self.clock = clock
         self._last_frame: Image | None = None
+        self._decision_frame: Image | None = None  # pre-own-input frame the decision was made on
 
     # ---- entry points ---------------------------------------------------------------------------------------
     def run_once(self) -> TradeOutcome:
         """Handle the trade window that is visible right now, through to its end."""
         self._last_frame = None
+        self._decision_frame = None
         if self.stop.is_set():
             return self._finish("aborted", ("STOPPED",), None, None)
         if not self.game.window_ok():
@@ -77,12 +79,21 @@ class TradeRunner:
             return self._handle_read_error()
         decision = decide(reading, self.book, self.cfg)
         if not decision.accept:
-            if self.cfg.mode != "observe":
-                if not self._click(cancel_button_rect()):
-                    return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
+            if self.cfg.mode == "observe":
+                return self._finish("rejected", decision.reasons, None, reading)
+            if self.stop.is_set():
+                return self._finish("aborted", ("STOPPED",), None, reading)
+            if not self.game.window_ok():
+                return self._finish("aborted", ("WINDOW_LOST",), None, reading)
+            # The window may have vanished between reader.read() and this click; never click blind.
+            if not trade_window_present(self._capture()):
+                return self._finish("aborted", ("NO_WINDOW",), None, reading)
+            if not self._click(cancel_button_rect()):
+                return self._finish("aborted", ("INPUT_BLOCKED",), None, reading)
             return self._finish("rejected", decision.reasons, None, reading)
         total = decision.total
-        assert total is not None  # decide() only accepts a trade with a positive total
+        if total is None:  # decide() cannot accept without a total; never type from a partial result
+            return self._finish("aborted", ("NO_TOTAL",), None, reading)
         if self.cfg.mode == "observe":
             return self._finish("observed", (), total, reading)
 
@@ -129,8 +140,12 @@ class TradeRunner:
                 return self._finish("aborted", ("NO_WINDOW",), None, None)
             view = self._view_of(frame)
             if view is None:
+                # A screen with the title band but no recognisable view is not a trade window we can
+                # act on; in a run_forever loop it must be terminal, not re-entered forever.
+                self.stop.set()
                 return self._finish("aborted", ("UNKNOWN_VIEW",), None, None)
             if checkbox_state(frame, "other", view) == "checked":
+                self._decision_frame = frame
                 return None
             if self.clock.now() >= deadline:
                 if self.cfg.mode != "observe":
@@ -275,5 +290,9 @@ class TradeRunner:
     def _finish(self, kind: Kind, reasons: tuple[str, ...], total: int | None,
                 reading: TradeReading | None) -> TradeOutcome:
         outcome = TradeOutcome(kind, reasons, total)
-        self.logbook.record(outcome, reading, self._last_frame)
+        # Design 6.5 wants the trade-window screenshot from when the decision was made.  That is the
+        # pre-own-input frame captured as soon as the other side's tick was seen; later captures may
+        # be the post-typing screen or the closed (black) window after 交易.
+        frame = self._decision_frame if self._decision_frame is not None else self._last_frame
+        self.logbook.record(outcome, reading, frame)
         return outcome

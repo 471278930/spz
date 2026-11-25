@@ -101,6 +101,10 @@ class ScriptedGame:
         """The game window is gone from now on (window_ok() returns False)."""
         self._window_lost = True
 
+    def close_trade_window(self) -> None:
+        """The trade window itself closes while the game window stays healthy."""
+        self._close_window()
+
     def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
         """After the current trade window closes, present this second trade on the *second* capture.
 
@@ -313,16 +317,19 @@ def popup_overlay(frame: Image) -> Image:
 class StubLogbook:
     """Minimal stand-in for Task 11's Logbook: records `(outcome, reading)` per trade.
 
-    With `stop` and `stop_after`, it sets the stop event once that many trades have been recorded, so
-    `run_forever` can be driven to completion without threads or real time.
+    `frames` keeps the frame passed to each `record` call (the runner's decision-time screenshot) for
+    tests that pin it.  With `stop` and `stop_after`, it sets the stop event once that many trades
+    have been recorded, so `run_forever` can be driven to completion without threads or real time.
     """
 
     def __init__(self, stop=None, stop_after: int | None = None) -> None:
         self.records: list[tuple] = []
+        self.frames: list = []
         self._stop = stop
         self._stop_after = stop_after
 
     def record(self, outcome, reading, frame) -> None:
         self.records.append((outcome, reading))
+        self.frames.append(frame)
         if self._stop is not None and self._stop_after is not None and len(self.records) >= self._stop_after:
             self._stop.set()
