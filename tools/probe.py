@@ -1,0 +1,161 @@
+"""Gate probe: does a real capture of the game match the reference screenshot pixel-for-pixel?
+
+Run with the bot account's tab in front and a trade window open:  python tools/probe.py
+Appends results to docs/superpowers/probe-report.md and saves captures to probe_out/.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
+from mhxy_trade.model import Rect  # noqa: E402
+
+PROVISIONAL_ORIGIN = (6, 63)
+# Seed rectangles in screenshot coordinates (reference screenshot 01).
+REGIONS = {
+    "title_band": Rect(107, 70, 500, 20),
+    "btn_items": Rect(384, 107, 68, 20),
+    "btn_summons": Rect(478, 107, 68, 20),
+    "btn_trade": Rect(384, 391, 68, 20),
+    "btn_cancel": Rect(478, 391, 68, 20),
+}
+LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switching 物品 -> 召唤兽
+SEARCH_RADIUS = 12
+METHODS = ("grab", "printwindow")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="探测真实窗口截图是否与参考截图逐像素一致，并测试点击。")
+    ap.add_argument("--hwnd", type=lambda s: int(s, 0), help="候选窗口多于一个时，指定窗口句柄")
+    ap.add_argument("--no-click", action="store_true", help="只截图比较，不点击")
+    ap.add_argument("--out", default=str(ROOT / "probe_out"), help="截图输出目录")
+    args = ap.parse_args(argv)
+
+    from mhxy_trade import winapi
+
+    wins = winapi.find_game_windows()
+    if not wins:
+        print("未找到游戏窗口（进程 mhtab.exe / mhmain.exe 的可见顶层窗口）。请先启动游戏并保持窗口可见。")
+        return 1
+    if args.hwnd is not None:
+        wins = [w for w in wins if w.hwnd == args.hwnd]
+        if not wins:
+            print(f"候选窗口中没有句柄 {args.hwnd:#x}。")
+            return 1
+    lines = [f"## 探测 {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
+    lines.append(f"- (a) 候选窗口数: {len(wins)}")
+    for w in wins:
+        lines.append(f"  - hwnd={w.hwnd:#x} pid={w.pid} cls={w.cls} title={w.title!r} client(屏幕)={w.client}")
+    if len(wins) > 1:
+        print("发现多个候选窗口，请用 --hwnd 指定其中一个：")
+        for w in wins:
+            print(f"  {w.hwnd:#x}  {w.title}")
+        _write_report(lines + ["- 多个候选窗口，未继续", ""])
+        return 2
+    win = wins[0]
+    scale = winapi.dpi_scale_percent(win.hwnd)
+    lines.append(f"- (b) 客户区尺寸: {win.client.w}x{win.client.h}"
+                 + ("" if (win.client.w, win.client.h) == (1024, 768) else "  **不是 1024x768，需报告用户**"))
+    lines.append(f"- (e) DPI 缩放: {scale}%" + ("" if scale == 100 else "  **必须为 100%**"))
+
+    out = Path(args.out)
+    out.mkdir(exist_ok=True)
+    ref = load_png(sorted((ROOT / "docs" / "reference" / "screenshots").glob("01-*.png"))[0])
+    ox, oy = PROVISIONAL_ORIGIN
+
+    gate_ok = False
+    best_method = None
+    for method in METHODS:
+        try:
+            frame = winapi.capture_client(win, method)
+        except Exception as e:  # noqa: BLE001 - report any capture failure
+            lines.append(f"- 截图方式 {method}: 失败 {type(e).__name__}: {e}")
+            continue
+        save_png(frame, out / f"client_{method}.png")
+        lines.append(f"- 截图方式 {method}: 形状 {frame.shape}")
+        offsets = set()
+        all_zero = True
+        for name, r in REGIONS.items():
+            patch = r.crop(ref)
+            prov = Rect(r.x - ox, r.y - oy, r.w, r.h)
+            if prov.y + prov.h <= frame.shape[0] and prov.x + prov.w <= frame.shape[1]:
+                diff = int(np.count_nonzero(prov.crop(frame) != patch))
+            else:
+                diff = -1
+            hit = locate_exact(frame, patch, (prov.x, prov.y), SEARCH_RADIUS)
+            if hit is None:
+                all_zero = False
+                lines.append(f"  - {name}: 临时原点处差异 {diff} 字节; ±{SEARCH_RADIUS}px 内未找到精确匹配")
+            else:
+                offsets.add((r.x - hit[0], r.y - hit[1]))
+                lines.append(f"  - {name}: 临时原点处差异 {diff} 字节; 精确匹配于 {hit}, 推得原点 {(r.x - hit[0], r.y - hit[1])}")
+        consistent = all_zero and len(offsets) == 1
+        lines.append(f"  - (c) {method} 静态区域差异为 0: {'是' if consistent else '否'}"
+                     + (f"; 截图原点 = {next(iter(offsets))}" if consistent else ""))
+        if consistent and not gate_ok:
+            gate_ok, best_method, real_origin = True, method, next(iter(offsets))
+    if not gate_ok:
+        lines += ["- **闸门失败：没有任何截图方式的静态区域差异为 0。停止，向用户报告。**", ""]
+        _write_report(lines)
+        print("闸门失败，详见 docs/superpowers/probe-report.md")
+        return 3
+
+    if args.no_click:
+        lines += ["- (d) 已跳过点击（--no-click）", ""]
+        _write_report(lines)
+        return 0
+
+    game = winapi.LiveGame(win, best_method)
+    if not game.window_ok():
+        lines += ["- (d) 窗口不是前台窗口或已最小化，跳过点击。请把游戏窗口切到最前。", ""]
+        _write_report(lines)
+        print("游戏窗口不在最前，无法点击。")
+        return 4
+
+    def client_pos(name: str):
+        r = REGIONS[name]
+        return Rect(r.x - real_origin[0], r.y - real_origin[1], r.w, r.h).center()
+
+    panel = Rect(LEFT_PANEL.x - real_origin[0], LEFT_PANEL.y - real_origin[1], LEFT_PANEL.w, LEFT_PANEL.h)
+    before = panel.crop(game.capture()).copy()
+    game.click(*client_pos("btn_summons"))
+    time.sleep(0.5)
+    mid_frame = game.capture()
+    save_png(mid_frame, out / "after_click_summons.png")
+    changed = not np.array_equal(panel.crop(mid_frame), before)
+    game.click(*client_pos("btn_items"))
+    time.sleep(0.5)
+    after_frame = game.capture()
+    save_png(after_frame, out / "after_click_items.png")
+    restored = np.array_equal(panel.crop(after_frame), before)
+    lines.append(f"- (d) 点“召唤兽”后左侧面板变化: {'是' if changed else '否'}; 点“物品”后恢复原样: {'是' if restored else '否'}")
+    lines.append("  - 请人工查看 probe_out/after_click_summons.png 确认左侧为 3 行文字")
+    lines.append("")
+    _write_report(lines)
+    print("完成，详见 docs/superpowers/probe-report.md")
+    return 0 if (changed and restored) else 5
+
+
+def _write_report(lines: list[str]) -> None:
+    path = ROOT / "docs" / "superpowers" / "probe-report.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(lines) + "\n"
+    if path.exists():
+        text = path.read_text(encoding="utf-8") + "\n" + text
+    else:
+        text = "# 探测报告\n\n" + text
+    path.write_text(text, encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

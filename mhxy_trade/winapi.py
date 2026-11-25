@@ -1,0 +1,246 @@
+"""Windows layer: find the game window, capture its client area, send real mouse/keyboard input.
+
+Coordinates passed to LiveGame are client coordinates; GameWindow.client is in screen coordinates.
+"""
+from __future__ import annotations
+
+import ctypes
+import time
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from PIL import ImageGrab
+
+from .model import Image, Rect
+
+GAME_EXES = ("mhtab.exe", "mhmain.exe")
+PW_CLIENTONLY = 0x1
+PW_RENDERFULLCONTENT = 0x2
+
+_user32 = ctypes.windll.user32
+_kernel32 = ctypes.windll.kernel32
+
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_KEYEVENTF_KEYUP = 0x0002
+_SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+
+
+@dataclass(frozen=True)
+class GameWindow:
+    hwnd: int
+    title: str
+    cls: str
+    pid: int
+    client: Rect  # screen coordinates
+
+
+def set_dpi_aware() -> None:
+    """Per-monitor DPI awareness; must run before any window geometry is queried."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (OSError, AttributeError):
+        try:
+            _user32.SetProcessDPIAware()
+        except (OSError, AttributeError):
+            pass
+
+
+def dpi_scale_percent(hwnd: int | None = None) -> int:
+    try:
+        dpi = _user32.GetDpiForWindow(hwnd) if hwnd else _user32.GetDpiForSystem()
+        return round(dpi * 100 / 96)
+    except (OSError, AttributeError):
+        return 100
+
+
+def _process_image_name(pid: int) -> str:
+    h = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        return ""
+    finally:
+        _kernel32.CloseHandle(h)
+
+
+def _client_rect_screen(hwnd: int) -> Rect:
+    rc = wintypes.RECT()
+    _user32.GetClientRect(hwnd, ctypes.byref(rc))
+    pt = wintypes.POINT(0, 0)
+    _user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return Rect(pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top)
+
+
+def _text(fn, hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    fn(hwnd, buf, len(buf))
+    return buf.value
+
+
+def find_game_windows() -> list[GameWindow]:
+    set_dpi_aware()
+    found: list[GameWindow] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _lparam):
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _process_image_name(pid.value) in GAME_EXES:
+            found.append(GameWindow(
+                hwnd=int(hwnd),
+                title=_text(_user32.GetWindowTextW, hwnd),
+                cls=_text(_user32.GetClassNameW, hwnd),
+                pid=pid.value,
+                client=_client_rect_screen(hwnd),
+            ))
+        return True
+
+    _user32.EnumWindows(visit, 0)
+    return found
+
+
+def _capture_grab(win: GameWindow) -> Image:
+    c = win.client
+    im = ImageGrab.grab(bbox=(c.x, c.y, c.x + c.w, c.y + c.h), all_screens=True)
+    return np.array(im.convert("RGB"), dtype=np.uint8)
+
+
+def _capture_printwindow(win: GameWindow) -> Image:
+    gdi32 = ctypes.windll.gdi32
+    w, h = win.client.w, win.client.h
+    screen_dc = _user32.GetDC(0)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bmp = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+    old = gdi32.SelectObject(mem_dc, bmp)
+    try:
+        if not _user32.PrintWindow(win.hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
+            raise OSError("PrintWindow failed")
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                        ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+        bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * h * 4)
+        if not gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
+            raise OSError("GetDIBits failed")
+        bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
+        return np.ascontiguousarray(bgra[:, :, 2::-1])
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem_dc)
+        _user32.ReleaseDC(0, screen_dc)
+
+
+def capture_client(win: GameWindow, method: Literal["grab", "printwindow"]) -> Image:
+    if method == "grab":
+        return _capture_grab(win)
+    if method == "printwindow":
+        return _capture_printwindow(win)
+    raise ValueError(f"unknown capture method: {method!r}")
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def _send(*inputs: _INPUT) -> None:
+    arr = (_INPUT * len(inputs))(*inputs)
+    if _user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)) != len(inputs):
+        raise OSError("SendInput failed")
+
+
+def _mouse(flags: int, dx: int = 0, dy: int = 0) -> _INPUT:
+    i = _INPUT(type=_INPUT_MOUSE)
+    i.mi = _MOUSEINPUT(dx, dy, 0, flags, 0, 0)
+    return i
+
+
+def _key(vk: int, up: bool) -> _INPUT:
+    i = _INPUT(type=_INPUT_KEYBOARD)
+    i.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, 0)
+    return i
+
+
+class LiveGame:
+    def __init__(self, win: GameWindow, method: str = "grab"):
+        self.win = win
+        self.method = method
+
+    @staticmethod
+    def validate_digits(text: str) -> None:
+        if not text or any(ch not in "0123456789" for ch in text):
+            raise ValueError(f"only digits 0-9 are allowed, got {text!r}")
+
+    def _client(self) -> Rect:
+        return _client_rect_screen(self.win.hwnd)
+
+    def capture(self) -> Image:
+        return capture_client(GameWindow(self.win.hwnd, self.win.title, self.win.cls, self.win.pid, self._client()),
+                              self.method)  # type: ignore[arg-type]
+
+    def window_ok(self) -> bool:
+        h = self.win.hwnd
+        return bool(_user32.IsWindow(h) and _user32.IsWindowVisible(h)
+                    and not _user32.IsIconic(h) and _user32.GetForegroundWindow() == h)
+
+    def _abs_move(self, x: int, y: int) -> _INPUT:
+        c = self._client()
+        sx, sy = c.x + x, c.y + y
+        vx, vy = _user32.GetSystemMetrics(_SM_XVIRTUALSCREEN), _user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+        vw, vh = _user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN), _user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
+        nx = ((sx - vx) * 65536 + vw // 2) // vw
+        ny = ((sy - vy) * 65536 + vh // 2) // vh
+        return _mouse(_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny)
+
+    def move_to(self, x: int, y: int) -> None:
+        _send(self._abs_move(x, y))
+
+    def click(self, x: int, y: int) -> None:
+        _send(self._abs_move(x, y))
+        time.sleep(0.05)
+        _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
+        time.sleep(0.05)
+        _send(_mouse(_MOUSEEVENTF_LEFTUP))
+
+    def type_digits(self, text: str) -> None:
+        self.validate_digits(text)
+        for ch in text:
+            vk = 0x30 + int(ch)
+            _send(_key(vk, False))
+            time.sleep(0.03)
+            _send(_key(vk, True))
+            time.sleep(0.03)
