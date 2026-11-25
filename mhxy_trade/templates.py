@@ -1,7 +1,7 @@
 """On-disk template library: PNG files plus one JSON index, exact-pixel lookup via a hash of the bytes.
 
 Layout under the store root:
-  index.json              {"version": 1, "icons": {name: file}, "summons": {name: file}}
+  index.json              {"version": 1, "icons": {name: file}, "summons": {name: file}, "glyphs": {font: {char: file}}}
   icons/<hash>.png        file names are a hash of the name, never the name itself
   summons/<hash>.png
 New template kinds (glyphs, variants) are added as further sections of the index and further sub-directories.
@@ -84,9 +84,13 @@ class TemplateStore:
             index = json.loads(index_path.read_text(encoding="utf-8"))
         self._icons = _Section(self.root, "icons", index.get("icons", {}))
         self._summons = _Section(self.root, "summons", index.get("summons", {}))
+        # glyphs: one section per font, stored under glyphs/<font>/, index key "glyphs": {font: {char: file}}
+        self._glyphs = {font: _Section(self.root / "glyphs", font, files)
+                        for font, files in index.get("glyphs", {}).items()}
 
     def _save_index(self) -> None:
-        index = {"version": _VERSION, "icons": self._icons.files, "summons": self._summons.files}
+        index = {"version": _VERSION, "icons": self._icons.files, "summons": self._summons.files,
+                 "glyphs": {font: sec.files for font, sec in self._glyphs.items()}}
         tmp = self.root / (_INDEX + ".tmp")
         tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.root / _INDEX)
@@ -113,3 +117,18 @@ class TemplateStore:
 
     def has_summon(self, name: str) -> bool:
         return name in self._summons.files
+
+    def add_glyph(self, font: str, ch: str, img: Image) -> None:
+        sec = self._glyphs.get(font)
+        if sec is not None:
+            for existing in sec.match(img):
+                if existing != ch:
+                    raise ValueError(f"glyph pixels already enrolled as {existing!r} in font {font!r}")
+        else:
+            sec = self._glyphs[font] = _Section(self.root / "glyphs", font, {})
+        sec.put(ch, img)
+        self._save_index()
+
+    def glyphs(self, font: str) -> dict[str, Image]:
+        sec = self._glyphs.get(font)
+        return dict(sec.images) if sec else {}
