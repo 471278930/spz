@@ -1,10 +1,13 @@
 """On-disk template library: PNG files plus one JSON index, exact-pixel lookup via a hash of the bytes.
 
 Layout under the store root:
-  index.json              {"version": 1, "icons": {name: file}, "summons": {name: file}, "glyphs": {font: {char: file}}}
+  index.json              {"version": 1, "icons": {name: file}, "summons": {name: file},
+                           "glyphs": {font: {char: file}}, "variants": {item: {variant: hex signature}}}
   icons/<hash>.png        file names are a hash of the name, never the name itself
   summons/<hash>.png
 New template kinds (glyphs, variants) are added as further sections of the index and further sub-directories.
+Variant signatures are opaque bytes (see tooltip.variant_signature), so they are kept as hex in the index
+rather than in files.
 """
 from __future__ import annotations
 
@@ -87,10 +90,16 @@ class TemplateStore:
         # glyphs: one section per font, stored under glyphs/<font>/, index key "glyphs": {font: {char: file}}
         self._glyphs = {font: _Section(self.root / "glyphs", font, files)
                         for font, files in index.get("glyphs", {}).items()}
+        # variants: item -> variant -> signature bytes (hex in the index, see tooltip.variant_signature)
+        self._variants: dict[str, dict[str, bytes]] = {
+            item: {variant: bytes.fromhex(sig) for variant, sig in variants.items()}
+            for item, variants in index.get("variants", {}).items()}
 
     def _save_index(self) -> None:
         index = {"version": _VERSION, "icons": self._icons.files, "summons": self._summons.files,
-                 "glyphs": {font: sec.files for font, sec in self._glyphs.items()}}
+                 "glyphs": {font: sec.files for font, sec in self._glyphs.items()},
+                 "variants": {item: {variant: sig.hex() for variant, sig in variants.items()}
+                              for item, variants in self._variants.items()}}
         tmp = self.root / (_INDEX + ".tmp")
         tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.root / _INDEX)
@@ -132,3 +141,27 @@ class TemplateStore:
     def glyphs(self, font: str) -> dict[str, Image]:
         sec = self._glyphs.get(font)
         return dict(sec.images) if sec else {}
+
+    def add_variant(self, item: str, variant: str, signature: bytes) -> None:
+        """Enrol `signature` as `variant` of `item`; re-adding the same pair overwrites the old signature.
+
+        A signature already enrolled under a different variant of the same item is ambiguous and rejected.
+        The same signature may be used by different items (matching is always scoped to one item).
+        """
+        signature = bytes(signature)
+        variants = self._variants.setdefault(item, {})
+        for other, sig in variants.items():
+            if other != variant and sig == signature:
+                raise ValueError(f"identical variant signature already enrolled as {other!r} for item {item!r}")
+        variants[variant] = signature
+        self._save_index()
+
+    def match_variant(self, item: str, signature: bytes) -> str | None:
+        signature = bytes(signature)
+        for variant, sig in self._variants.get(item, {}).items():
+            if sig == signature:
+                return variant
+        return None
+
+    def variants(self, item: str) -> list[str]:
+        return list(self._variants.get(item, {}))
