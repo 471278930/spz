@@ -1,0 +1,151 @@
+from pathlib import Path
+
+import pytest
+
+from mhxy_trade.config import Config, ConfigError
+
+
+def write(tmp_path, text, name="config.toml"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_auto_requires_max_total(tmp_path):
+    path = write(tmp_path, 'mode = "auto"\nmax_silver_digits = 8\n')
+    with pytest.raises(ConfigError) as e:
+        Config.load(path)
+    assert "max_total" in str(e.value)
+
+
+def test_auto_requires_max_silver_digits(tmp_path):
+    path = write(tmp_path, 'mode = "auto"\nmax_total = 50000\n')
+    with pytest.raises(ConfigError) as e:
+        Config.load(path)
+    assert "max_silver_digits" in str(e.value)
+
+
+def test_auto_requires_both_caps_names_both(tmp_path):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "auto"\n'))
+    message = str(e.value)
+    assert "max_total" in message and "max_silver_digits" in message
+
+
+def test_direct_auto_construction_without_caps_is_refused():
+    with pytest.raises(ConfigError) as e:
+        Config(mode="auto", max_total=None, max_silver_digits=None)
+    assert "max_total" in str(e.value)
+
+
+def test_direct_auto_construction_with_caps_is_allowed():
+    cfg = Config(mode="auto", max_total=50000, max_silver_digits=8)
+    assert cfg.mode == "auto"
+
+
+@pytest.mark.parametrize("mode", ["observe", "fill"])
+def test_non_auto_modes_may_leave_caps_unset(tmp_path, mode):
+    loaded = Config.load(write(tmp_path, f'mode = "{mode}"\n'))
+    assert loaded == Config(mode=mode)
+    assert loaded.max_total is None and loaded.max_silver_digits is None
+
+
+def test_missing_mode_is_an_error(tmp_path):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, "max_total = 100\n"))
+    assert "mode" in str(e.value)
+
+
+def test_unknown_key_is_an_error_naming_it(tmp_path):
+    path = write(tmp_path, 'mode = "observe"\nmax_totl = 100\n')
+    with pytest.raises(ConfigError) as e:
+        Config.load(path)
+    assert "max_totl" in str(e.value)
+
+
+def test_unknown_mode_value_is_an_error(tmp_path):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "全自动"\n'))
+    assert "mode" in str(e.value)
+
+
+def test_defaults_when_keys_omitted(tmp_path):
+    cfg = Config.load(write(tmp_path, 'mode = "fill"\n'))
+    assert cfg == Config(
+        mode="fill",
+        max_total=None,
+        max_silver_digits=None,
+        wait_confirm_s=60,
+        step_timeout_s=5,
+        settle_s=0.3,
+        finalize_timeout_s=30,
+        stop_hotkey="ctrl+alt+f12",
+        data_dir=Path("data"),
+        log_dir=Path("logs"),
+        tooltip_lines={},
+    )
+    assert cfg.tooltip_lines == {}
+    assert cfg.data_dir == Path("data") and cfg.log_dir == Path("logs")
+
+
+def test_every_value_is_loaded(tmp_path):
+    path = write(tmp_path, """\
+mode = "auto"
+max_total = 50000
+max_silver_digits = 7
+wait_confirm_s = 10.5
+step_timeout_s = 2
+settle_s = 0.1
+finalize_timeout_s = 12
+stop_hotkey = "ctrl+f9"
+data_dir = "d:/data"
+log_dir = "d:/logs"
+
+[tooltip_lines]
+"魔兽要诀" = [0, -1]
+"九眼天珠" = [1]
+""")
+    cfg = Config.load(path)
+    assert cfg.mode == "auto"
+    assert (cfg.max_total, cfg.max_silver_digits) == (50000, 7)
+    assert cfg.wait_confirm_s == 10.5
+    assert cfg.step_timeout_s == 2.0 and isinstance(cfg.step_timeout_s, float)
+    assert cfg.settle_s == 0.1
+    assert cfg.finalize_timeout_s == 12.0
+    assert cfg.stop_hotkey == "ctrl+f9"
+    assert cfg.data_dir == Path("d:/data") and cfg.log_dir == Path("d:/logs")
+    assert cfg.tooltip_lines == {"魔兽要诀": (0, -1), "九眼天珠": (1,)}
+
+
+@pytest.mark.parametrize("line,key", [
+    ('max_total = "50000"', "max_total"),
+    ("max_total = true", "max_total"),
+    ("max_total = 0", "max_total"),
+    ("max_total = -1", "max_total"),
+    ("max_silver_digits = 0", "max_silver_digits"),
+    ('wait_confirm_s = "60"', "wait_confirm_s"),
+    ("settle_s = -0.1", "settle_s"),
+    ("stop_hotkey = 3", "stop_hotkey"),
+    ("data_dir = 3", "data_dir"),
+])
+def test_bad_values_name_the_key(tmp_path, line, key):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, f'mode = "observe"\n{line}\n'))
+    assert key in str(e.value)
+
+
+@pytest.mark.parametrize("lines", [
+    "tooltip_lines = 5",
+    'tooltip_lines = { 魔兽要诀 = "0,-1" }',
+    "tooltip_lines = { 魔兽要诀 = [] }",
+    'tooltip_lines = { 魔兽要诀 = [0, "x"] }',
+])
+def test_bad_tooltip_lines_are_an_error(tmp_path, lines):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, f'mode = "observe"\n{lines}\n'))
+    assert "tooltip_lines" in str(e.value)
+
+
+def test_invalid_toml_is_wrapped_as_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        Config.load(write(tmp_path, "mode = observe\n"))

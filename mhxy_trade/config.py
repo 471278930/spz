@@ -1,0 +1,153 @@
+"""Runtime configuration, loaded from a strict TOML file.
+
+The configuration decides how much silver the program may spend, so it is
+parsed strictly: unknown keys and badly typed values are fatal, ``mode`` has
+no default (an operator must choose it explicitly), and ``auto`` refuses to
+start unless both safety caps are configured.  Direct construction of
+``Config`` enforces the same rules as ``Config.load``.
+"""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+Mode = Literal["observe", "fill", "auto"]
+MODES: tuple[str, ...] = ("observe", "fill", "auto")
+
+_KEYS = {
+    "mode",
+    "max_total",
+    "max_silver_digits",
+    "wait_confirm_s",
+    "step_timeout_s",
+    "settle_s",
+    "finalize_timeout_s",
+    "stop_hotkey",
+    "data_dir",
+    "log_dir",
+    "tooltip_lines",
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    mode: Mode
+    max_total: int | None = None
+    max_silver_digits: int | None = None
+    wait_confirm_s: float = 60
+    step_timeout_s: float = 5
+    settle_s: float = 0.3  # wait for the UI to settle after every action
+    finalize_timeout_s: float = 30
+    stop_hotkey: str = "ctrl+alt+f12"
+    data_dir: Path = Path("data")
+    log_dir: Path = Path("logs")
+    # Per-item tooltip lines to compare; empty means the default (0, -1).
+    tooltip_lines: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.mode not in MODES:
+            raise ConfigError(
+                f"配置项 mode 必须是 {' / '.join(MODES)} 之一（当前 {self.mode!r}）"
+            )
+        missing = [
+            name
+            for name in ("max_total", "max_silver_digits")
+            if getattr(self, name) is None
+        ]
+        if self.mode == "auto" and missing:
+            raise ConfigError(
+                f"运行模式 auto 必须配置 {', '.join(missing)}（交易金额上限不可省略）"
+            )
+        for name in ("max_total", "max_silver_digits"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ConfigError(f"配置项 {name} 必须是正整数或留空（当前 {value!r}）")
+        for name in ("wait_confirm_s", "step_timeout_s", "settle_s", "finalize_timeout_s"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ConfigError(f"配置项 {name} 必须是非负数（当前 {value!r}）")
+        if not isinstance(self.stop_hotkey, str) or not self.stop_hotkey:
+            raise ConfigError(f"配置项 stop_hotkey 必须是非空字符串（当前 {self.stop_hotkey!r}）")
+        for name in ("data_dir", "log_dir"):
+            value = getattr(self, name)
+            if not isinstance(value, Path) or not str(value):
+                raise ConfigError(f"配置项 {name} 必须是路径（当前 {value!r}）")
+        if not isinstance(self.tooltip_lines, dict):
+            raise ConfigError("配置项 tooltip_lines 必须是表（物品名 -> 行号列表）")
+        for name, lines in self.tooltip_lines.items():
+            if not isinstance(name, str) or not isinstance(lines, tuple) or not lines:
+                raise ConfigError(f"配置项 tooltip_lines.{name} 必须是非空的整数元组")
+            if any(type(index) is not int for index in lines):
+                raise ConfigError(f"配置项 tooltip_lines.{name} 必须只包含整数")
+
+    @classmethod
+    def load(cls, path: Path) -> Config:
+        try:
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"配置文件 {path} 不是合法的 TOML：{exc}") from exc
+
+        unknown = sorted(set(data) - _KEYS)
+        if unknown:
+            raise ConfigError(f"未知配置项：{', '.join(unknown)}")
+        if "mode" not in data:
+            raise ConfigError(
+                f"缺少必填配置项 mode，请明确选择 {' / '.join(MODES)}"
+            )
+
+        raw_lines = data.get("tooltip_lines", {})
+        if not isinstance(raw_lines, dict):
+            raise ConfigError("配置项 tooltip_lines 必须是表（物品名 -> 行号列表）")
+        tooltip_lines: dict[str, tuple[int, ...]] = {}
+        for name, lines in raw_lines.items():
+            if not isinstance(lines, list) or not lines or any(
+                type(index) is not int for index in lines
+            ):
+                raise ConfigError(
+                    f"配置项 tooltip_lines.{name} 必须是非空的整数列表"
+                )
+            tooltip_lines[name] = tuple(lines)
+
+        return cls(
+            mode=data["mode"],
+            max_total=_int_or_none(data, "max_total"),
+            max_silver_digits=_int_or_none(data, "max_silver_digits"),
+            wait_confirm_s=_float_or_default(data, "wait_confirm_s", 60),
+            step_timeout_s=_float_or_default(data, "step_timeout_s", 5),
+            settle_s=_float_or_default(data, "settle_s", 0.3),
+            finalize_timeout_s=_float_or_default(data, "finalize_timeout_s", 30),
+            stop_hotkey=_str_or_default(data, "stop_hotkey", "ctrl+alt+f12"),
+            data_dir=Path(_str_or_default(data, "data_dir", "data")),
+            log_dir=Path(_str_or_default(data, "log_dir", "logs")),
+            tooltip_lines=tooltip_lines,
+        )
+
+
+def _int_or_none(data: dict, key: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ConfigError(f"配置项 {key} 必须是整数（当前 {value!r}）")
+    return value
+
+
+def _float_or_default(data: dict, key: str, default: float) -> float:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"配置项 {key} 必须是数字（当前 {value!r}）")
+    return float(value)
+
+
+def _str_or_default(data: dict, key: str, default: str) -> str:
+    value = data.get(key, default)
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"配置项 {key} 必须是非空字符串（当前 {value!r}）")
+    return value
