@@ -1,0 +1,135 @@
+"""Enrolment helpers: turn crops from the game into templates, refusing anything ambiguous."""
+import numpy as np
+import pytest
+
+from mhxy_trade.assets import load_assets
+from mhxy_trade.enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon,
+                               enroll_variant)
+from mhxy_trade.pricebook import PriceBook, PriceRow
+from mhxy_trade.templates import TemplateStore
+from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
+from tests.fakes import FakeClock, ScriptedGame
+from tests.helpers import crop_qty, crop_row, crop_silver, crop_slot
+
+# The Task 7 reference price table.
+BOOK = PriceBook([
+    PriceRow("物品", "材料甲", "图标", "", 1000),
+    PriceRow("物品", "魔兽要诀", "悬停", "技能甲", 2000),
+    PriceRow("物品", "魔兽要诀", "悬停", "技能乙", 3000),
+    PriceRow("召唤兽", "召唤兽甲", "名称", "", 4000),
+])
+
+
+def hovering(frame, slot: int) -> ScriptedGame:
+    """A ScriptedGame whose capture() always returns `frame` (the tooltip is already drawn)."""
+    game = ScriptedGame()
+    game.set_view_frames(items=frame)
+    return game
+
+
+def flip_one_text_pixel(frame):
+    """Copy of `frame` with one tooltip text pixel changed to the dark background colour."""
+    out = frame.copy()
+    rect = find_tooltip(out, 0)
+    assert rect is not None
+    mask = text_mask(out, rect)
+    ys, xs = np.nonzero(mask)
+    assert len(ys) > 0
+    out[rect.y + int(ys[-1]), rect.x + int(xs[-1])] = (0, 0, 0)
+    return out
+
+
+# ---- items ------------------------------------------------------------------------------------------------
+def test_enroll_item_rejects_empty_slot(tmp_path, fixture_frame):
+    with pytest.raises(EnrollError):
+        enroll_item(crop_slot(fixture_frame(1), 0), TemplateStore(tmp_path), BOOK, "材料甲")
+
+
+def test_enroll_item_success(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_item(crop_slot(fixture_frame(2), 0), store, BOOK, "材料甲")
+    assert store.has_icon("材料甲")
+
+
+def test_enroll_item_duplicate_hints_hover(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_item(crop_slot(fixture_frame(2), 0), store, BOOK, "材料甲")
+    with pytest.raises(EnrollError) as e:
+        enroll_item(crop_slot(fixture_frame(3), 0), store, BOOK, "材料乙")
+    assert "同图标不同名" in str(e.value) and "悬停" in str(e.value)
+
+
+# ---- summons ----------------------------------------------------------------------------------------------
+def test_enroll_summon_rejects_empty_row(tmp_path):
+    empty = load_assets().empty_summon_row.copy()
+    with pytest.raises(EnrollError):
+        enroll_summon(empty, TemplateStore(tmp_path), BOOK, "召唤兽甲")
+
+
+def test_enroll_summon_success(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_summon(crop_row(fixture_frame(6), 0), store, BOOK, "召唤兽甲")
+    assert store.has_summon("召唤兽甲")
+
+
+# ---- digits -----------------------------------------------------------------------------------------------
+def test_enroll_digits_length_mismatch(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_digits(crop_silver(fixture_frame(3), "own"), store, "silver", "10")
+    assert store.glyphs("silver") == {}          # a mismatch must write nothing
+
+
+def test_enroll_digits_blank_box_is_refused(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_digits(crop_silver(fixture_frame(1), "own"), store, "silver", "1")
+    assert store.glyphs("silver") == {}
+
+
+def test_enroll_digits_rejects_non_digits(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_digits(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1a")
+    assert store.glyphs("qty") == {}
+
+
+def test_enroll_digits_success(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_digits(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1")
+    assert set(store.glyphs("qty")) == {"1"}
+
+
+# ---- hover variants ---------------------------------------------------------------------------------------
+def test_enroll_variant_requires_hover_row_in_table(tmp_path, fixture_frame):
+    game, store = hovering(fixture_frame(7), slot=0), TemplateStore(tmp_path)
+    with pytest.raises(EnrollError):
+        enroll_variant(game, store, BOOK, "材料甲", "x", 0, tmp_path)          # not a 悬停 item
+    with pytest.raises(EnrollError):
+        enroll_variant(game, store, BOOK, "魔兽要诀", "技能丙", 0, tmp_path)   # variant not in the table
+
+
+def test_enroll_variant_detects_unstable_tooltip(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    flipped = flip_one_text_pixel(fixture_frame(7))
+    with pytest.raises(EnrollError):
+        enroll_variant(hovering(flipped, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+
+
+def test_enroll_variant_stores_signature_and_screenshot(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    frame = fixture_frame(7)
+    enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    assert store.variants("魔兽要诀") == ["技能甲"]
+    expected = variant_signature(text_mask(frame, find_tooltip(frame, 0)))
+    assert store.match_variant("魔兽要诀", expected) == "技能甲"
+    assert (tmp_path / "魔兽要诀-技能甲.png").exists()
+
+
+def test_enroll_variant_requires_a_visible_tooltip(tmp_path, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(2))     # no tooltip drawn
+    with pytest.raises(EnrollError):
+        enroll_variant(game, TemplateStore(tmp_path), BOOK, "魔兽要诀", "技能甲", 0, tmp_path,
+                       clock=FakeClock(), step_timeout_s=1)

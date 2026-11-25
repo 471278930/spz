@@ -1,0 +1,33 @@
+# 梦幻西游面对面交易自动处理工具 —— 配置示例
+# 复制成 config.toml 后按需修改。模板库和价格表都放在 data_dir 里：
+#   data_dir/index.json、icons/、summons/、glyphs/   （由 enroll 命令生成）
+#   data_dir/price.csv                                （手工维护的价格表）
+
+# 运行模式：observe（观察，不做任何交易操作）、fill（填价并勾选，不点交易）、auto（全自动）
+mode = "observe"
+
+# 单笔交易允许支付的银两上限。全自动（auto）之前必须填写。
+# max_total = 50000
+
+# 己方银两框最多能显示几位数字（防止输入被截断）。全自动（auto）之前必须填写。
+# max_silver_digits = 7
+
+# 等待对方勾选确认的最长秒数（超时会取消交易，观察档不会点取消）。
+wait_confirm_s = 60
+# 每个操作步骤（等待提示框、读回银两、读回勾选）的超时秒数。
+step_timeout_s = 5
+# 每次操作后等待界面更新的秒数。
+settle_s = 0.3
+# 点“交易”后等待窗口关闭的最长秒数。
+finalize_timeout_s = 30
+# 全局停止热键：任何时候按下都会立即停止所有自动操作。
+stop_hotkey = "ctrl+alt+f12"
+
+# 数据目录（模板库和 price.csv）与日志目录。
+data_dir = "data"
+log_dir = "logs"
+
+# 每种悬停物品比对提示框的哪几行（行号从 0 开始，-1 表示最后一行）。
+# 不写则使用默认的 [0, -1]：物品名那一行 + 最后一行（魔兽要诀是“所带技能”行）。
+[tooltip_lines]
+# "魔兽要诀" = [0, -1]

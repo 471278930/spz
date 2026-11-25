@@ -1,0 +1,153 @@
+"""Turn crops taken from the live game into templates, refusing anything ambiguous.
+
+The operator sees these functions only through ``python -m mhxy_trade enroll ...``.  Every
+refusal raises :class:`EnrollError` with a Chinese message, because the operator is a game
+player, not a programmer.  Nothing is written unless the crop really is what the operator says
+it is: an empty slot/row, a blank number box or an absent tooltip is an error, never a silently
+stored template.
+"""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .assets import load_assets
+from .digits import Font, segment_glyphs
+from .imaging import save_png
+from .layout import slot_rect
+from .model import Clock, Game, Image
+from .pricebook import PriceBook
+from .templates import DuplicateIcon, TemplateStore
+from .tooltip import find_tooltip, text_mask, variant_signature
+
+_HOVER_POLL_S = 0.05
+_BAD_FILENAME = re.compile(r'[\\/:*?"<>|]')
+
+
+class EnrollError(Exception):
+    """The crop cannot be enrolled as the operator asked (Chinese message for the CLI)."""
+
+
+class _SystemClock:
+    def now(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+def _same(a: Image, b: Image) -> bool:
+    return a.shape == b.shape and np.array_equal(a, b)
+
+
+def enroll_item(icon: Image, store: TemplateStore, book: PriceBook, name: str) -> None:
+    """Enrol one item's icon pixels under ``name``."""
+    if _same(icon, load_assets().empty_slot):
+        raise EnrollError("这个物品格是空的，没有可录入的图标（请让对方先放上物品）")
+    try:
+        store.add_icon(name, icon)
+    except DuplicateIcon as exc:
+        message = f"同图标不同名：这张图标已经录入为“{exc.existing}”"
+        if book.item_mode(exc.existing) != "悬停":
+            message += "。请在价格表里把它改为悬停，再分别录入各个变体"
+        raise EnrollError(message) from exc
+
+
+def enroll_summon(row: Image, store: TemplateStore, book: PriceBook, name: str) -> None:
+    """Enrol one summon row's text pixels under ``name``."""
+    if _same(row, load_assets().empty_summon_row):
+        raise EnrollError("这行召唤兽是空的，没有可录入的名称（请让对方先放上召唤兽）")
+    store.add_summon(name, row)
+
+
+def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> None:
+    """Enrol the glyphs in a quantity/silver box.
+
+    Segment first: the count must equal ``len(text)`` and every character must be 0-9, so a
+    wrong sample writes nothing at all (``TemplateStore.add_glyph`` saves immediately).
+    """
+    if not text or any(ch not in "0123456789" for ch in text):
+        raise EnrollError(f"只能录入 0-9 的数字（收到 {text!r}）")
+    segments = segment_glyphs(box)
+    if not segments:
+        raise EnrollError("这个框里现在是空的，没有数字可以录入")
+    if len(segments) != len(text):
+        raise EnrollError(
+            f"框里有 {len(segments)} 个字形，但文字“{text}”是 {len(text)} 个字符；"
+            "没有录入任何字模"
+        )
+
+    # Check every glyph for a conflict before writing any of them.
+    known = store.glyphs(font)
+    for ch, segment in zip(text, segments):
+        for other, existing in known.items():
+            if other != ch and existing.shape == segment.shape and np.array_equal(existing, segment):
+                raise EnrollError(
+                    f"字模“{ch}”与已录入的字模“{other}”像素完全相同，无法区分；没有录入任何字模"
+                )
+    for ch, segment in zip(text, segments):
+        try:
+            store.add_glyph(font, ch, segment)
+        except ValueError as exc:  # pragma: no cover - the pre-check above should catch everything
+            raise EnrollError(f"录入字模“{ch}”失败：{exc}") from exc
+
+
+def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str, variant: str,
+                   slot: int, out_dir: Path, *, clock: Clock | None = None,
+                   step_timeout_s: float = 5.0, lines: tuple[int, ...] = (0, -1)) -> None:
+    """Hover an item slot, capture its tooltip and store the variant signature.
+
+    The tooltip crop is also saved as ``<out_dir>/<item>-<variant>.png`` so the operator can
+    check it.  Re-enrolling an existing variant with different text means the tooltip pixels
+    are unstable; that is refused rather than silently overwriting a working template.
+    """
+    if book.item_mode(item) != "悬停":
+        raise EnrollError(f"价格表里“{item}”的识别方式不是悬停，不能录入悬停变体")
+    if variant not in book.variants(item):
+        raise EnrollError(f"变体“{variant}”不在价格表里“{item}”的变体列中，请先填进价格表")
+    if slot not in (0, 1, 2):
+        raise EnrollError("物品格编号必须是 0、1 或 2")
+
+    clock = clock or _SystemClock()
+    game.move_to(*slot_rect("other", slot).center())
+    deadline = clock.now() + step_timeout_s
+    frame: Image | None = None
+    rect = None
+    while True:
+        clock.sleep(_HOVER_POLL_S)
+        frame = game.capture()
+        rect = find_tooltip(frame, slot)
+        if rect is not None:
+            break
+        if clock.now() >= deadline:
+            raise EnrollError(
+                "鼠标停在物品格上后没有出现悬停提示（提示可能被遮挡，或游戏窗口不在前台）"
+            )
+
+    try:
+        signature = variant_signature(text_mask(frame, rect), lines)
+    except ValueError as exc:
+        raise EnrollError(f"悬停提示里没有可用来比对的文字（{exc}）") from exc
+
+    if variant in store.variants(item) and store.match_variant(item, signature) != variant:
+        raise EnrollError(
+            f"“{item}”的变体“{variant}”已经录入过，但这次提示文字不同（提示文字不稳定），"
+            "没有覆盖旧模板"
+        )
+    try:
+        store.add_variant(item, variant, signature)
+    except ValueError as exc:
+        raise EnrollError(f"悬停提示文字与“{item}”已录入的其他变体完全相同：{exc}") from exc
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{_safe(item)}-{_safe(variant)}.png"
+    save_png(rect.crop(frame).copy(), out_dir / filename)
+
+
+def _safe(name: str) -> str:
+    """Keep user-supplied names usable as Windows file names."""
+    return _BAD_FILENAME.sub("_", name).strip() or "_"

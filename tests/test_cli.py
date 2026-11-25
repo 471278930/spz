@@ -1,0 +1,202 @@
+"""The operator-facing command line: exit codes, Chinese messages, and check-table."""
+import io
+from contextlib import redirect_stdout
+
+import numpy as np
+
+from mhxy_trade.cli import GameUnavailable, main
+from mhxy_trade.imaging import save_png
+from mhxy_trade.layout import park_point
+from mhxy_trade.templates import TemplateStore
+from tests.fakes import FakeClock, ScriptedGame
+from tests.helpers import crop_slot
+
+GOOD = ("类别,名称,识别方式,变体,单价\n"
+        "物品,材料甲,图标,,1000\n"
+        "物品,魔兽要诀,悬停,技能甲,2000\n"
+        "物品,魔兽要诀,悬停,技能乙,3000\n"
+        "召唤兽,召唤兽甲,名称,,4000\n")
+
+
+def _toml_path(path) -> str:
+    return str(path).replace("\\", "/")
+
+
+def write_config(tmp_path, data_dir, *, caps=True, name="config.toml"):
+    lines = ['mode = "observe"']
+    if caps:
+        lines += ["max_total = 10000", "max_silver_digits = 6"]
+    lines += [f'data_dir = "{_toml_path(data_dir)}"',
+              f'log_dir = "{_toml_path(tmp_path / "logs")}"']
+    path = tmp_path / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def write_table(data_dir, text=GOOD):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "price.csv"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def cfg_with_table(tmp_path, text=GOOD):
+    data_dir = tmp_path / "data"
+    write_table(data_dir, text)
+    return write_config(tmp_path, data_dir)
+
+
+def _glyph(digit: int):
+    img = np.zeros((3, 2, 3), np.uint8)
+    img[0, 0, 0] = digit * 20 + 1
+    img[1, 1, 1] = digit * 10 + 2
+    return img
+
+
+def complete_cfg(tmp_path, no_cap=False):
+    """A config whose data directory has every template the reference price table needs."""
+    data_dir = tmp_path / "data"
+    write_table(data_dir)
+    store = TemplateStore(data_dir)
+    store.add_icon("材料甲", np.full((4, 4, 3), 1, np.uint8))
+    store.add_icon("魔兽要诀", np.full((4, 4, 3), 2, np.uint8))
+    store.add_variant("魔兽要诀", "技能甲", b"sig-a")
+    store.add_variant("魔兽要诀", "技能乙", b"sig-b")
+    store.add_summon("召唤兽甲", np.full((4, 4, 3), 3, np.uint8))
+    for font in ("qty", "silver"):
+        for digit in range(10):
+            store.add_glyph(font, str(digit), _glyph(digit))
+    return write_config(tmp_path, data_dir, caps=not no_cap)
+
+
+def cli(argv, game=None, clock=None):
+    """Run main() with output captured and a game factory that never touches the live game."""
+    out = io.StringIO()
+
+    def factory():
+        if game is None:
+            raise AssertionError("the live game must not be opened in tests")
+        return game
+
+    with redirect_stdout(out):
+        rc = main(argv, game_factory=factory, clock=clock or FakeClock())
+    return rc, out.getvalue()
+
+
+# ---- check-table ------------------------------------------------------------------------------------------
+def test_check_table_lists_missing_templates(tmp_path):
+    rc, out = cli(["check-table", "--config", str(cfg_with_table(tmp_path, GOOD))])
+    assert rc == 1 and "材料甲" in out and "技能甲" in out and "召唤兽甲" in out
+    assert "魔兽要诀" in out and "qty" in out and "silver" in out
+
+
+def test_check_table_passes_when_complete(tmp_path):
+    assert cli(["check-table", "--config", str(complete_cfg(tmp_path))])[0] == 0
+
+
+def test_check_table_names_a_missing_price_file(tmp_path):
+    cfg = write_config(tmp_path, tmp_path / "data")
+    rc, out = cli(["check-table", "--config", str(cfg)])
+    assert rc == 2 and "price.csv" in out
+
+
+def test_check_table_names_a_bad_price_row(tmp_path):
+    rc, out = cli(["check-table", "--config", str(cfg_with_table(tmp_path, GOOD.replace("1000", "一千", 1)))])
+    assert rc == 2 and "第 2 行" in out and "单价" in out
+
+
+def test_check_table_names_a_missing_config(tmp_path):
+    rc, out = cli(["check-table", "--config", str(tmp_path / "nope.toml")])
+    assert rc == 2 and "配置文件" in out
+
+
+def test_bad_config_toml_is_reported_in_chinese(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("mode = observe\n", encoding="utf-8")
+    rc, out = cli(["run", "--config", str(path)])
+    assert rc == 2 and "配置文件" in out
+
+
+# ---- run --------------------------------------------------------------------------------------------------
+def test_run_auto_refuses_when_templates_missing(tmp_path):
+    rc, out = cli(["run", "--config", str(cfg_with_table(tmp_path, GOOD)), "--mode", "auto"], game=None)
+    assert rc == 2 and "check-table" in out
+
+
+def test_run_auto_refuses_without_cap(tmp_path):
+    rc, out = cli(["run", "--config", str(complete_cfg(tmp_path, no_cap=True)), "--mode", "auto"])
+    assert rc == 2 and "max_total" in out
+
+
+def test_run_refuses_when_no_game_window(tmp_path):
+    def factory():
+        raise GameUnavailable("没有找到梦幻西游游戏窗口")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(complete_cfg(tmp_path))],
+                  game_factory=factory, clock=FakeClock())
+    assert rc == 2 and "游戏窗口" in out.getvalue()
+
+
+class _ImmediateStop:
+    """A stop hotkey stand-in that stops the run before it starts (tests never spin)."""
+
+    def __init__(self, text, stop):
+        self.text = text
+        self.stop = stop
+
+    def start(self):
+        self.stop.set()
+
+    def close(self):
+        pass
+
+
+def test_run_starts_and_stops_cleanly(tmp_path):
+    game = ScriptedGame()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(complete_cfg(tmp_path))],
+                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=FakeClock())
+    assert rc == 0 and "开始运行" in out.getvalue() and "停止" in out.getvalue()
+
+
+# ---- enroll -----------------------------------------------------------------------------------------------
+def test_cli_enroll_item_from_png(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    png = tmp_path / "icon.png"
+    save_png(crop_slot(fixture_frame(2), 0), png)
+    rc, out = cli(["enroll", "item", "材料甲", "--config", str(cfg), "--from-png", str(png)])
+    assert rc == 0 and "材料甲" in out
+    assert TemplateStore(tmp_path / "data").has_icon("材料甲")
+
+
+def test_cli_enroll_item_refuses_empty_crop(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    png = tmp_path / "empty.png"
+    save_png(crop_slot(fixture_frame(1), 0), png)
+    rc, out = cli(["enroll", "item", "材料甲", "--config", str(cfg), "--from-png", str(png)])
+    assert rc == 2 and "空" in out
+
+
+def test_cli_enroll_digits_parks_and_reads_the_qty_box(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(2))
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "qty",
+                   "--text", "1", "--box", "qty:0"], game=game)
+    assert rc == 0 and "qty" in out
+    assert set(TemplateStore(tmp_path / "data").glyphs("qty")) == {"1"}
+    assert game.actions[0] == ("move", *park_point())
+
+
+def test_cli_enroll_variant_saves_template_and_screenshot(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(7))
+    rc, out = cli(["enroll", "variant", "魔兽要诀", "技能甲", "--slot", "0",
+                   "--config", str(cfg)], game=game)
+    assert rc == 0 and "技能甲" in out
+    store = TemplateStore(tmp_path / "data")
+    assert store.variants("魔兽要诀") == ["技能甲"]
+    assert (tmp_path / "data" / "魔兽要诀-技能甲.png").exists()
