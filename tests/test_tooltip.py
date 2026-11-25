@@ -48,6 +48,21 @@ def test_variant_roundtrip_and_other_items_dont_match(tmp_path, fixture_frame):
     assert read_tooltip(fixture_frame(2), 0, "魔兽要诀", store).state == "absent"
 
 
+def test_read_tooltip_present_but_unreadable_is_unknown(tmp_path, fixture_frame):
+    frame = fixture_frame(7).copy()
+    r = find_tooltip(frame, 0)
+    frame[r.y + 1:r.y + r.h - 1, r.x + 1:r.x + r.w - 1] = 0   # keep the frame, erase every text pixel
+    assert find_tooltip(frame, 0) == r
+    assert read_tooltip(frame, 0, "魔兽要诀", TemplateStore(tmp_path)) == TooltipRead("unknown", None)
+
+
+def test_read_tooltip_line_out_of_range_is_unknown(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    f7 = fixture_frame(7)
+    store.add_variant("魔兽要诀", "神佑复生", variant_signature(text_mask(f7, find_tooltip(f7, 0))))
+    assert read_tooltip(f7, 0, "魔兽要诀", store, lines=(0, 5)) == TooltipRead("unknown", None)
+
+
 def test_signature_ignores_translucent_background(fixture_frame):
     f = fixture_frame(7).copy(); r = find_tooltip(f, 0); mask = text_mask(f, r)
     sig = variant_signature(mask)

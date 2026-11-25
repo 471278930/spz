@@ -167,11 +167,19 @@ class TooltipRead:
 
 def read_tooltip(frame: Image, slot_index: int, item: str, store: TemplateStore,
                  lines: tuple[int, ...] = (0, -1)) -> TooltipRead:
-    """Find the slot's tooltip and look its text up among `item`'s enrolled variants."""
+    """Find the slot's tooltip and look its text up among `item`'s enrolled variants.
+
+    A present tooltip whose text cannot be used (no text bands, or `lines` names a band it does not have) is
+    unreadable, not an error: it reads as "unknown", the same safe direction as no matching variant.
+    """
     rect = find_tooltip(frame, slot_index)
     if rect is None:
         return TooltipRead("absent", None)
-    variant = store.match_variant(item, variant_signature(text_mask(frame, rect), lines))
+    try:
+        signature = variant_signature(text_mask(frame, rect), lines)
+    except ValueError:  # variant_signature's only ValueError: no such text band for the configured `lines`
+        return TooltipRead("unknown", None)
+    variant = store.match_variant(item, signature)
     if variant is None:
         return TooltipRead("unknown", None)
     return TooltipRead("matched", variant)
