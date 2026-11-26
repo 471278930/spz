@@ -36,8 +36,9 @@ SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
 FOREGROUND_WAIT_S = 10
 CAPTURE_NOT_FOREGROUND_MSG = "游戏窗口在采集前不在最前，未采集；请先点一下游戏窗口再重试。"
-VIEW_ATTEMPTS = 3
+VIEW_ATTEMPTS = 4
 VIEW_CLICK_SETTLE_S = 0.5
+TAB_CLICK_GAP_S = 0.15
 
 
 class ForegroundGateError(RuntimeError):
@@ -67,30 +68,42 @@ def require_foreground(game) -> None:
 
 def switch_view(game, point: tuple[int, int], target: str, *, attempts: int = VIEW_ATTEMPTS,
                 settle_s: float = VIEW_CLICK_SETTLE_S, view_of=None, sleep=None,
-                on_click=None, click=None) -> tuple[bool, Image | None]:
+                on_click=None, click=None,
+                warm_up: tuple[int, int] | None = None) -> tuple[bool, Image | None]:
     """Click the view tab at ``point`` until a fresh capture shows ``target``.
 
-    The game sometimes swallows one synthetic click (the window was just activated, or the human
-    moved the mouse at that moment); trusting a single click would make this diagnostic report a
-    spurious failure.  View-tab clicks are idempotent, so an unverified click is repeated, up to
-    ``attempts`` in total.  Returns ``(switched, last_frame)``.  ``view_of``, ``sleep``,
-    ``on_click`` and ``click`` are injectable so tests never touch a window.
+    The game sometimes swallows synthetic clicks (the window was just activated, or the human moved
+    the mouse at that moment); trusting a single click would make this diagnostic report a spurious
+    failure.  Each attempt clicks the tab, clicks it again after ``TAB_CLICK_GAP_S`` (harmless when
+    the first one worked), waits ``settle_s`` and verifies.  After the first failed attempt one
+    click on open ground (``layout.warmup_point()`` unless ``warm_up`` is given) gives the window
+    focus, so the following clicks land.  Up to ``attempts`` attempts in total.  Returns
+    ``(switched, last_frame)``.  ``view_of``, ``sleep``, ``on_click`` and ``click`` are injectable
+    so tests never touch a window.
     """
     view_of = ui_state.detect_view if view_of is None else view_of
     sleep = time.sleep if sleep is None else sleep
     click = game.click if click is None else click
+    warm_up = layout.warmup_point() if warm_up is None else warm_up
     frame: Image | None = None
-    for _ in range(attempts):
+    warmed_up = False
+    for attempt in range(attempts):
         click(*point)
         if on_click is not None:
             on_click()
+        sleep(TAB_CLICK_GAP_S)
+        click(*point)
         sleep(settle_s)
         frame = game.capture()
         try:
             if view_of(frame) == target:
                 return True, frame
         except ValueError:
-            continue
+            pass
+        if not warmed_up and attempt + 1 < attempts:
+            click(*warm_up)
+            sleep(settle_s)
+            warmed_up = True
     return False, frame
 
 

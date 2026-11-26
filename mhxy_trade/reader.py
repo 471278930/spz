@@ -22,7 +22,7 @@ from dataclasses import replace
 
 from .config import Config
 from .digits import read_number
-from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect
+from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect, warmup_point
 from .model import Clock, Game, Image, ItemSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
@@ -36,9 +36,13 @@ class ReadError(Exception):
 
 
 # A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
-# the same instant), so a view-tab switch is clicked again until the captured view changes.  A tab
-# click is idempotent, so retrying is safe; three clicks cover the observed one-click loss.
-VIEW_SWITCH_ATTEMPTS = 3
+# the same instant), so a view-tab switch is clicked twice per attempt and re-verified until the
+# captured view changes.  Clicking the already-active tab is harmless: if the first click switched,
+# the second is a no-op.  After the first failed attempt one click on open ground (``warmup_point``)
+# gives the window focus, which makes the following synthetic clicks land.  Four attempts cover the
+# observed click loss without ever clicking blindly.
+VIEW_SWITCH_ATTEMPTS = 4
+TAB_CLICK_GAP_S = 0.15
 _VIEW_LABELS = {"items": "物品", "summons": "召唤兽"}
 
 
@@ -155,15 +159,21 @@ class TradeReader:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
     def _switch_view(self, target: View) -> Image:
-        """Click ``target``'s tab until a fresh capture shows that view (up to 3 clicks).
+        """Click ``target``'s tab until a fresh capture shows that view (up to 4 attempts).
 
-        A single trusted click is not enough: the game sometimes swallows one synthetic click, which
-        made the summons rows get read out of the items view.  Each attempt goes through ``_click``,
-        so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to every click; the
-        capture after each click proves the switch before anything is read from that view.
+        A single trusted click is not enough: the game sometimes swallows synthetic clicks after
+        the window is activated, which made the summons rows get read out of the items view.  Each
+        attempt sends the tab click, the same click again after ``TAB_CLICK_GAP_S`` (harmless when
+        the first one worked), waits ``cfg.settle_s`` and verifies.  After the first failed attempt
+        one click on open ground (``warmup_point``) gives the game focus.  Every click goes through
+        ``_click``, so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of
+        them; the capture after each attempt proves the switch before anything is read from it.
         """
-        for _ in range(VIEW_SWITCH_ATTEMPTS):
-            self._click(tab_rect(target).center())
+        point = tab_rect(target).center()
+        warmed_up = False
+        for attempt in range(VIEW_SWITCH_ATTEMPTS):
+            self._click(point, TAB_CLICK_GAP_S)
+            self._click(point)
             frame = self._confirm_trade_window(self._capture())
             if frame is None:
                 # Two consecutive captures show no trade window: it was closed during the switch
@@ -174,9 +184,12 @@ class TradeReader:
             except ValueError:
                 # An unrecognizable verification frame is "not the target" for retry purposes; the
                 # trade window itself was already double-confirmed above.
-                continue
+                view = None
             if view == target:
                 return frame
+            if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
+                self._click(warmup_point())
+                warmed_up = True
         label = _VIEW_LABELS[target]
         raise ReadError(f"连续 {VIEW_SWITCH_ATTEMPTS} 次点击“{label}”后，交易窗口仍未切换到{label}视图")
 
@@ -193,10 +206,11 @@ class TradeReader:
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
 
-    def _click(self, point: tuple[int, int]) -> None:
+    def _click(self, point: tuple[int, int], settle_s: float | None = None) -> None:
         self._guard_input()
         self.game.click(*point)
-        self.clock.sleep(self.cfg.settle_s)
+        # The view switch uses a short gap between its two clicks; everything else settles fully.
+        self.clock.sleep(self.cfg.settle_s if settle_s is None else settle_s)
         self._require_window()
 
     def _check_stop(self) -> None:

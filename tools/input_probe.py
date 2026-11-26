@@ -131,8 +131,9 @@ def main() -> int:
     accepted = []
     for name, click in methods:
         try:
-            # The game sometimes swallows one synthetic click; a view-tab click is idempotent, so
-            # verify the view and repeat up to 3 times instead of wrongly rejecting this method.
+            # The game sometimes swallows synthetic clicks; the tab click is idempotent, so each
+            # attempt double-clicks it and verifies up to 4 times, with one warm-up click on open
+            # ground after the first failure (all inside switch_view).
             _, mid = switch_view(game, summons, "summons", settle_s=0.8, view_of=_view, click=click)
             v1 = _view(mid)
             changed = v1.startswith("summons")

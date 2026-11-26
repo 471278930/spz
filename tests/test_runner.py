@@ -404,7 +404,8 @@ def test_run_forever_observe_makes_one_pass_per_still_open_window(one_item_trade
     s.stop = _ClockStop(s.clock, after=2.0)
     s.runner(mode="observe").run_forever()
     assert [outcome.kind for outcome, _ in s.logbook.records] == ["observed"]
-    assert s.game.actions.count(("click", *center(tab_rect("summons")))) == 1
+    # One 召唤兽 view switch = one attempt = a double click (the tab click is deliberately repeated).
+    assert s.game.actions.count(("click", *center(tab_rect("summons")))) == 2
     assert s.game.trades_presented == 1
     assert s.clock.now() >= 2.0
 

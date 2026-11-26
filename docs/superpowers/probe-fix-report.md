@@ -998,3 +998,67 @@ $ python -m pytest -q
 - 只有“截图看不到交易窗口”的两处输入守卫会多截一张；窗口正常时完全不增加截图。
 - 游戏窗口本身丢失时仍在等待前后 `window_ok()` 失败关闭，不会继续发送输入。
 - 未新增依赖；测试全程不接触真实窗口/输入。
+
+## Reliable view switch
+
+现场假设：游戏窗口刚获得前台时，游戏会吞掉最初的合成点击，或需要一个“游戏内”的聚焦点击。
+`tools/input_probe.py` 的一次运行切换成功、后一次在同一健康且最前的窗口上失败，fill 模式也曾
+报「连续 3 次点击“召唤兽”后，交易窗口仍未切换到召唤兽视图」。
+
+### 变更（file:line）
+
+- `mhxy_trade/layout.py:29-35,157-165` 新增 `_WARMUP = (900, 580)` 与 `warmup_point()`：
+  客户区坐标上的空地，避开了交易框（x<=606, y<=428）、左侧面板（x<107）、右侧图标列/任务追踪
+  （y<=320）、右下圆形按钮（x>=960, y>=690）、底部聊天区（y>=648）与底部快捷栏（y>=755）。
+  在 fixture 01 中该点 11×11 邻域是草地场景像素：40+ 种不同颜色，中心像素 `(102,147,50)`，
+  不是平坦的 UI 面板。`tests/test_layout.py` 固定了“避开所有面板”和“fixture 01 场景像素”两条断言。
+- `mhxy_trade/reader.py:44-45` `VIEW_SWITCH_ATTEMPTS = 4`、`TAB_CLICK_GAP_S = 0.15`。
+- `mhxy_trade/reader.py:161-194` `_switch_view`：每次尝试点标签、0.15 秒后再点同一标签（第一次已
+  生效时第二次是无害空操作）、等 `cfg.settle_s`、截图验证；第一次失败且尚未预热时，先向
+  `warmup_point()` 发送且只发送一次预热点击（同样经过 `_guard_input`，尊重 `stop`/`window_ok()`、
+  等待 `settle_s`），再继续剩余尝试；最多 4 次尝试，全失败仍抛原来的中文 `ReadError`。
+- `mhxy_trade/reader.py:209-214` `_click` 增加可选 `settle_s` 参数，仅用于标签双击的 0.15 秒间隔；
+  其余调用行为不变。
+- `tools/probe.py:39-41,69-99` `switch_view` 同步：默认 4 次尝试、每次双击、首次失败后一次预热点击
+  （默认 `layout.warmup_point()`，可用 `warm_up` 注入），全部使用其既有的 `sleep`/`click` 注入点。
+- `tools/input_probe.py:134-136` 注释同步；其两种标签切换本就复用 `switch_view`，因此自动获得新行为，
+  绕过 `LiveGame.click` 的点击助手仍逐次检查前台，预热点击也经过它们。
+
+### 测试（全部使用 `ScriptedGame`/`_TabGame` 假对象，不接触真实窗口/输入）
+
+- `tests/test_reader.py`
+  - `test_warmup_is_sent_after_the_first_failed_attempt_then_the_switch_succeeds`：第一次尝试两次
+    点击均被吞，恰好一次预热点击位于第一次失败尝试之后、第二次成功点击之前，读取正确。
+  - `test_every_attempt_swallowed_raises_with_one_warmup`：8 次标签点击全被吞 → `ReadError`，
+    恰好 4 次尝试（8 次标签点击）+ 1 次预热点击，没有其它点击。
+  - `test_warmup_is_not_sent_after_the_trade_window_is_gone`：第一次尝试失败后窗口关闭 →
+    guard 拒绝，第二次验证截图后即 `ReadError`，没有预热点击。
+  - `test_warmup_honours_the_stop_hotkey`：第二次点击后停止热键触发 → 预热点击被 guard 拒绝。
+  - 既有切换测试按双击次数更新（成功切换 = 2 次点击；第一次被吞、同一尝试的第二次点击成功），
+    “全部吞掉”“无法识别验证帧”“瞬时缺失窗口”“窗口关闭”等测试索引随新增的 guard 截图调整，
+    仍是非空断言。
+- `tests/test_layout.py::test_warmup_point_is_away_from_every_ui_panel` 与
+  `::test_warmup_point_lies_on_scene_pixels_in_fixture_01`。
+- `tests/test_probe_foreground.py`：双击内被吞一次即成功、首次尝试失败后恰好一次预热再成功、
+  4 次尝试全失败时恰好 9 次点击（8 次标签 + 1 次预热）且 4 次截图。
+- `tests/test_runner.py:407` 成功一次“召唤兽”切换的点击计数由 1 改为 2（双击）。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_layout.py tests/test_reader.py tests/test_probe_foreground.py tests/test_input_probe.py tests/test_probe_regions.py -q
+92 passed in 7.98s
+```
+
+```text
+$ python -m pytest -q
+435 passed in 25.33s
+```
+
+### 说明
+
+- 未新增依赖；所有消息仍为中文；测试不接触真实窗口/输入。
+- 预热只发送一次，且仅在第一次尝试失败后仍有剩余尝试时发送；窗口丢失或停止热键触发后绝不补发。
+- 需要在真实游戏上复验：保持交易窗口打开、游戏窗口在最前，重跑 `python tools/input_probe.py`，
+  确认「召唤兽 / 物品」切换成功；若首次尝试仍被吞，报告应显示预热后切换成功。
+

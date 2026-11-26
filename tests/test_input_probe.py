@@ -30,8 +30,9 @@ def _function(tree: ast.Module, name: str) -> ast.FunctionDef:
 
 
 def test_click_helpers_require_the_window_to_stay_in_front():
-    # The retry can click a tab up to three times, so the helpers that bypass LiveGame.click must
-    # re-check the foreground instead of sending input into whatever window is now in front.
+    # The retry can double-click a tab on each of four attempts plus one warm-up click, so the
+    # helpers that bypass LiveGame.click must re-check the foreground instead of sending input into
+    # whatever window is now in front.
     tree = ast.parse(PROBE.read_text(encoding="utf-8"))
     for name in ("_click_setcursor", "_click_postmessage"):
         guards = [node for node in ast.walk(_function(tree, name))

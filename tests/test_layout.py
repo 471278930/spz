@@ -10,7 +10,7 @@ from mhxy_trade.assets import ASSET_NAMES, load_assets
 from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import (CLIENT_SIZE, cancel_button_rect, checkbox_rect, dialog_rect, park_point, qty_rect,
                                silver_rect, slot_rect, summon_row_rect, tab_rect, title_band_rect,
-                               tooltip_search_rect, trade_button_rect, view_probe_rect)
+                               tooltip_search_rect, trade_button_rect, view_probe_rect, warmup_point)
 from mhxy_trade.model import Rect
 
 from helpers import center, close_to, crop_row, crop_slot, to_client
@@ -104,6 +104,33 @@ def test_park_point_is_on_the_title_band():
     x, y = park_point()
     t = title_band_rect()
     assert t.x <= x < t.x + t.w and t.y <= y < t.y + t.h
+
+
+def test_warmup_point_is_away_from_every_ui_panel():
+    # Panel bounds measured on fixture 01 (client coordinates).  The point must hit none of them:
+    # the trade dialog, the left-side panels, the right icon column + quest tracker, the round
+    # bottom-right button, the bottom chat panel and the bottom hotbar.
+    x, y = warmup_point()
+    panels = [
+        dialog_rect(),
+        Rect(0, 40, 107, 230),        # left-side (bag/activity) panels
+        Rect(850, 40, 186, 280),      # right icon column and quest tracker
+        Rect(960, 690, 76, 70),       # round bottom-right button
+        Rect(0, 648, CLIENT_W, 107),  # bottom chat panel
+        Rect(0, 755, CLIENT_W, 76),   # bottom hotbar
+    ]
+    for panel in panels:
+        assert not (panel.x <= x < panel.x + panel.w and panel.y <= y < panel.y + panel.h), panel
+
+
+def test_warmup_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
+    # Fixture 01 is the client area exactly; (900, 580) is grass: its 11x11 neighbourhood has many
+    # distinct colours (scene texture), unlike a flat UI panel.
+    f1 = fixture_frame(1)
+    x, y = warmup_point()
+    patch = f1[y - 5:y + 6, x - 5:x + 6].reshape(-1, 3)
+    assert len(np.unique(patch, axis=0)) >= 16
+    assert tuple(int(c) for c in f1[y, x]) == (102, 147, 50)
 
 
 def test_tooltip_search_rect_covers_every_observed_tooltip():

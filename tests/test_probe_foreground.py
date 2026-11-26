@@ -85,24 +85,39 @@ def _no_sleep(_seconds: float) -> None:
     return None
 
 
-def test_switch_view_retries_a_swallowed_click():
+def test_switch_view_double_clicks_each_attempt():
     game = _TabGame(swallow=1)
     switched, frame = probe.switch_view(
-        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep)
+        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
     assert switched is True
     assert frame == "summons"
-    assert game.clicks == [(7, 9), (7, 9)]  # first swallowed, exactly one retry
+    # The first click is swallowed, the second click of the same attempt succeeds: no warm-up.
+    assert game.clicks == [(7, 9), (7, 9)]
+    assert (1, 2) not in game.clicks
+    assert game.captures == 1
+
+
+def test_switch_view_warms_up_after_the_first_failed_attempt():
+    game = _TabGame(swallow=2)
+    switched, _ = probe.switch_view(
+        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
+    assert switched is True
+    # Both clicks of attempt 1 swallowed, one warm-up click, then attempt 2's double click.
+    assert game.clicks == [(7, 9), (7, 9), (1, 2), (7, 9), (7, 9)]
+    assert game.clicks.count((1, 2)) == 1
     assert game.captures == 2
 
 
-def test_switch_view_gives_up_after_three_swallowed_clicks():
-    game = _TabGame(swallow=3)
+def test_switch_view_gives_up_after_four_swallowed_attempts():
+    game = _TabGame(swallow=20)
     switched, frame = probe.switch_view(
-        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep)
+        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
     assert switched is False
     assert frame == "items"
-    assert game.clicks == [(7, 9)] * 3  # never a fourth click
-    assert game.captures == 3
+    # Four double-clicked attempts plus exactly one warm-up; never a ninth tab click.
+    assert game.clicks == [(7, 9), (7, 9), (1, 2)] + [(7, 9)] * 6
+    assert game.clicks.count((1, 2)) == 1
+    assert game.captures == 4
 
 
 @pytest.mark.parametrize("extra", [[], ["--no-click"]])

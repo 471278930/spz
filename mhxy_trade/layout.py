@@ -27,6 +27,12 @@ SCREENSHOT_CLIENT_ORIGIN = (0, 0)
 _DIALOG = (106, 70, 501, 359)
 _TITLE_BAND = (110, 71, 493, 19)             # inside the dialog, clear of the rounded corners (those show the scene)
 _PARK = (200, 80)                            # on the title bar, left of the title text, away from the "?" button
+# "Focus" click point: open ground, clear of every UI panel in the 1036x831 client.  It sits right of
+# and below the trade dialog (which ends at x=606, y=428), left of the round bottom-right button
+# (x>=968), above the bottom hotbar (y>=755), and below the right icon column / quest tracker
+# (y<=315).  Verified on fixture 01: the 11x11 patch around it is textured grass (40+ distinct
+# colours, centre pixel (102,147,50)), i.e. scene pixels, not a flat UI surface.
+_WARMUP = (900, 580)
 
 _SLOT_XS = (124, 180, 236)
 _SLOT_SIZE = 52
@@ -146,6 +152,17 @@ def view_probe_rect(view: View) -> Rect:
 def park_point() -> tuple[int, int]:
     """A point on the trade window's title bar: parking the mouse here triggers no hover tooltip."""
     return _client(_PARK[0], _PARK[1], 1, 1).center()
+
+
+def warmup_point() -> tuple[int, int]:
+    """A point on open game ground, away from every UI panel.
+
+    The game sometimes swallows the first synthetic click(s) after its window gains the
+    foreground; one harmless click at this point makes it accept the following input.  It lies
+    outside the trade window, the bag/left panels, the right icon column and the bottom hotbar
+    (see ``_WARMUP``), and fixture 01 shows grass-scene pixels there, not a UI surface.
+    """
+    return _client(_WARMUP[0], _WARMUP[1], 1, 1).center()
 
 
 def tooltip_search_rect(slot_index: int) -> Rect:
