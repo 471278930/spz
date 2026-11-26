@@ -1062,3 +1062,32 @@ $ python -m pytest -q
 - 需要在真实游戏上复验：保持交易窗口打开、游戏窗口在最前，重跑 `python tools/input_probe.py`，
   确认「召唤兽 / 物品」切换成功；若首次尝试仍被吞，报告应显示预热后切换成功。
 
+## Absent-window capture dump
+
+实盘 fill 运行以 `READ_ERROR：交易窗口已关闭，已停止输入` 中止，而报警截图显示交易窗口仍开着；
+双重确认的两次截图却都判定标题栏缺失。为留下证据，`_confirm_trade_window` 在第二次截图仍缺失时：
+
+- 把两次截图保存到 `<log_dir>/diag/absent-YYYYmmdd-HHMMSS-1.png` / `-2.png`；
+- 抛出的中文 `ReadError` 单行附带：两次截图相对标题栏资产的差异像素数、两次 `game.window_ok()` 结果、
+  两个文件路径；
+- 保存失败被忽略但计数仍保留。控制流不变：仍然只多截一次、只在两次都缺失时抛错、不发送任何输入。
+
+### 变更清单
+
+- `mhxy_trade/ui_state.py` 新增 `title_band_diff_count(frame)`（标题栏差异像素数，无行为变更）
+- `mhxy_trade/reader.py` `_confirm_trade_window` 抽出 `_raise_window_absent` 做诊断转储与报错
+- `tests/test_reader.py` 新增两例：两次均缺失 → 消息含计数/`window_ok`/两个路径且文件存在；
+  仅一次缺失 → 读取继续且不写任何诊断文件
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_reader.py -q
+29 passed in 8.85s
+```
+
+```text
+$ python -m pytest -q
+437 passed in 26.40s
+```
+

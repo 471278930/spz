@@ -19,16 +19,20 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import NoReturn
 
 from .config import Config
 from .digits import read_number
+from .imaging import save_png
 from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect, warmup_point
 from .model import Clock, Game, Image, ItemSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
 from .templates import TemplateStore
 from .tooltip import TooltipRead, find_tooltip, read_tooltip, tooltip_visible
-from .ui_state import detect_view, trade_window_present
+from .ui_state import detect_view, title_band_diff_count, trade_window_present
 
 
 class ReadError(Exception):
@@ -245,9 +249,10 @@ class TradeReader:
         A single ``grab`` can transiently miss the window while it is still open (tearing / redraw),
         which must not be read as "closed".  When ``frame`` shows the window, it is returned as-is.
         Otherwise wait ``settle_s`` on the injected clock and capture once more: return that frame
-        when it shows the window again (the transient is ignored), or ``None`` when it, too, lacks
-        the window (it truly is gone).  The stop hotkey and the game window are re-checked between
-        the captures, and a lost game window fails closed with ``ReadError``.
+        when it shows the window again (the transient is ignored), or raise ``ReadError`` when it,
+        too, lacks the window (it truly is gone), after dumping both captures to ``log_dir/diag``.
+        The stop hotkey and the game window are re-checked between the captures, and a lost game
+        window fails closed with ``ReadError``.
         """
         if trade_window_present(frame):
             return frame
@@ -258,7 +263,35 @@ class TradeReader:
             second = self._capture()
         except (OSError, RuntimeError) as exc:
             raise ReadError("无法截取游戏画面") from exc
-        return second if trade_window_present(second) else None
+        if trade_window_present(second):
+            return second
+        self._raise_window_absent(frame, second)
+
+    def _raise_window_absent(self, first: Image, second: Image) -> NoReturn:
+        """Dump both absent captures for diagnosis, then fail closed with their evidence.
+
+        This is the only place that saves diagnostic images; it never sends input, never captures
+        again and runs only after both captures were already confirmed to lack the window.  A failed
+        save must not mask the safe abort, so it is ignored; the counts are always reported.
+        """
+        first_diff = title_band_diff_count(first)
+        second_diff = title_band_diff_count(second)
+        first_ok = self.game.window_ok()
+        second_ok = self.game.window_ok()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        diag_dir = Path(self.cfg.log_dir) / "diag"
+        first_path = diag_dir / f"absent-{stamp}-1.png"
+        second_path = diag_dir / f"absent-{stamp}-2.png"
+        try:
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            save_png(first, first_path)
+            save_png(second, second_path)
+        except Exception:  # noqa: BLE001 - the diagnostic must never change the safe abort
+            pass
+        raise ReadError(
+            f"交易窗口已关闭，已停止输入（标题栏差异 {first_diff}/{second_diff} 像素，"
+            f"window_ok {first_ok}/{second_ok}，截图 {first_path} / {second_path}）"
+        )
 
     def _require_window(self) -> None:
         if not self.game.window_ok():

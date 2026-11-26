@@ -1,13 +1,17 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from mhxy_trade.digits import NumberRead, enroll_sample, read_number
+from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import slot_rect, tab_rect, warmup_point
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import ReadError, TradeReader
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
-from tests.fakes import CFG, FakeClock, ScriptedGame, three_item_base
+from mhxy_trade.ui_state import title_band_diff_count
+from tests.fakes import CFG, FakeClock, ScriptedGame, closed_frame, three_item_base
 from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot
 
 
@@ -391,6 +395,43 @@ def test_switch_view_raises_when_both_captures_lack_the_window(enrolled, fixture
     assert [a for a in game.actions if a[0] == "click"] == [
         ("click", *center(tab_rect("summons"))), ("click", *center(tab_rect("summons")))]
     assert ("click", *warmup_point()) not in game.actions
+
+
+def test_absent_window_dumps_both_captures_and_reports_evidence(tmp_path, enrolled, fixture_frame):
+    # Both the guard capture (2) and its recheck (3) lack the window.  The raised message must carry
+    # the title-band diff counts, both window_ok values and the two saved capture paths.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2, 3)
+    cfg = replace(CFG, log_dir=tmp_path)
+    with pytest.raises(ReadError) as excinfo:
+        TradeReader(game, *enrolled, cfg, FakeClock()).read()
+    message = str(excinfo.value)
+    expected_diff = title_band_diff_count(closed_frame(fixture_frame(5)))
+    assert f"标题栏差异 {expected_diff}/{expected_diff} 像素" in message
+    assert "window_ok True/True" in message
+
+    diag = tmp_path / "diag"
+    first = next(diag.glob("absent-*-1.png"))
+    second = next(diag.glob("absent-*-2.png"))
+    assert str(first) in message and str(second) in message
+    absent = closed_frame(fixture_frame(5))
+    assert np.array_equal(load_png(first), absent)
+    assert np.array_equal(load_png(second), absent)
+    assert game.capture_count == 3  # exactly the one existing recheck, no diagnostic capture
+    assert game.actions == []
+
+
+def test_transient_absent_window_writes_no_diagnostic(tmp_path, enrolled, fixture_frame):
+    # Only the guard's first capture (2) misses the window; its recheck (3) shows it again, so the
+    # read continues and no diagnostic image is written.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2)
+    cfg = replace(CFG, log_dir=tmp_path)
+    r = TradeReader(game, *enrolled, cfg, FakeClock()).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert not (tmp_path / "diag").exists()
 
 
 def test_stop_hotkey_aborts_reader_during_tooltip_poll(enrolled, base3, fixture_frame):

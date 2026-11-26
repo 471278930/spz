@@ -17,6 +17,12 @@ def trade_window_present(frame: Image) -> bool:
     return np.array_equal(title_band_rect().crop(frame), load_assets().title_band)
 
 
+def title_band_diff_count(frame: Image) -> int:
+    """Number of title-band pixels that differ from the reference asset (0 when the window is up)."""
+    band = title_band_rect().crop(frame)
+    return int(np.count_nonzero(np.any(band != load_assets().title_band, axis=-1)))
+
+
 def detect_view(frame: Image) -> View:
     """Which tab the window shows. Judged only by the other side's "确认" caption, which sits at a different spot in
     each view: not covered by hover tooltips, not touched by a hovered slot's glow, and independent of whatever the
