@@ -89,6 +89,7 @@ class ScriptedGame:
         self._idle_captures = 0               # consecutive captures with no input in between
         self._close_after_idle: int | None = None  # one-shot: close after this many idle captures
         self._close_when: Callable[["ScriptedGame"], bool] | None = None
+        self._swallow_tab_clicks = 0          # the next N view-tab clicks are ignored by the game
         self.trades_presented = 1            # how many distinct trade windows have been shown
 
     # ---- test setup -----------------------------------------------------------------------------------------
@@ -109,6 +110,14 @@ class ScriptedGame:
     def window_lost_after(self, n: int) -> None:
         """window_ok() starts returning False once more than n Game calls have happened."""
         self._lost_after = n
+
+    def swallow_tab_clicks(self, n: int) -> None:
+        """The game ignores the next `n` clicks on a view tab (a swallowed synthetic click).
+
+        The click is still recorded as an action: the program did send it, the game just did not
+        react.  Modelled on the observed one-click loss when the window was just activated.
+        """
+        self._swallow_tab_clicks = n
 
     def lose_window(self) -> None:
         """The game window is gone from now on (window_ok() returns False)."""
@@ -224,6 +233,10 @@ class ScriptedGame:
     def click(self, x: int, y: int) -> None:
         self._record(("click", x, y))
         self._set_mouse(x, y)
+        on_a_view_tab = (x, y) in (tab_rect("items").center(), tab_rect("summons").center())
+        if on_a_view_tab and self._swallow_tab_clicks > 0:
+            self._swallow_tab_clicks -= 1
+            return
         if (x, y) == tab_rect("items").center():
             self._view = "items"
         elif (x, y) == tab_rect("summons").center():

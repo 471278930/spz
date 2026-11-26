@@ -436,5 +436,74 @@ $ python -m pytest -q
 370 passed in 17.61s
 ```
 
+## Verified view switching
+
+现场发现：游戏窗口刚激活、或操作者同时移动鼠标时，游戏会吞掉一次合成点击。此前 `TradeReader`
+对“物品 / 召唤兽”标签只点一次就信任结果，被吞掉的点击会让召唤兽行从物品视图里读出，
+整个交易被判为 unknown。标签点击是幂等的，因此改为“点击→等 `settle_s`→截图验证→最多重试，共 3 次”。
+
+### 变更（file:line）
+
+- `mhxy_trade/reader.py:41-42` 新增 `VIEW_SWITCH_ATTEMPTS = 3` 与视图中文名 `_VIEW_LABELS`。
+- `mhxy_trade/reader.py:157-171` 新增 `TradeReader._switch_view(target)`：循环 3 次，每次调用既有的
+  `_click()`（含 fresh-presence guard：`_check_stop()`、`window_ok()`、交易窗口存在、能识别视图）
+  再 `_capture()` 验证；只有 `detect_view == target` 才返回该帧。3 次后仍失败抛中文 `ReadError`，
+  消息点名目标视图（「连续 3 次点击“物品/召唤兽”后，交易窗口仍未切换到物品/召唤兽视图」）。
+- `mhxy_trade/reader.py:59-60` 起始若在召唤兽视图，改用 `_switch_view("items")`。
+- `mhxy_trade/reader.py:69` 读取召唤兽前改用 `_switch_view("summons")`，并直接用验证通过的帧读行。
+- `mhxy_trade/reader.py:75` 召唤兽→物品的回路改用 `_switch_view("items")`。
+- 金额、确认、交易、取消的点击未改动，仍是单次且带原验证。
+
+### 工具同步
+
+- `tools/probe.py:68-97` 新增 `switch_view(game, point, target, ...)`：点击标签→等待→截图→
+  `ui_state.detect_view` 验证，最多 3 次；`view_of`/`sleep`/`click`/`on_click` 可注入，
+  测试不接触真实窗口。返回 `(switched, last_frame)`。
+- `tools/probe.py:229-240` 点击阶段的两个标签点击改用该助手，并在报告里附带「视图验证成功/失败」；
+  仍然只点击 `btn_summons` 与 `btn_items` 两个视图标签。
+- `tools/input_probe.py:28,121,127` 复用 `tools.probe.switch_view`，每种输入方式的“召唤兽”与
+  “物品”点击都验证并最多重试 3 次，避免被吞一次点击就误判该输入方式不可用；
+  仍然只点击这两个视图标签。
+
+### 测试（全部使用假对象，不发送任何输入）
+
+- `tests/fakes.py:92,114-120,237-239` 新增 `ScriptedGame.swallow_tab_clicks(n)`：接下来 n 次
+  视图标签点击被游戏忽略，但仍记录为已发送动作。
+- `tests/test_reader.py:99` `test_swallowed_first_tab_click_is_retried`：第一次“召唤兽”点击被吞，
+  重试成功；物品与召唤兽读取均正确，且恰好向“召唤兽”标签发送 2 次点击（第 1 次被吞、第 2 次成功）。
+- `tests/test_reader.py:113` `test_three_swallowed_tab_clicks_raise`：3 次全被吞，
+  抛 `ReadError` 且只发送 3 次点击，消息含「召唤兽」。
+- `tests/test_reader.py:124` `test_tab_retry_honours_the_stop_hotkey_between_attempts`：
+  第一次点击后被吞、停止热键在第二次尝试前触发；guard 拒绝第二次点击，只有 1 次点击。
+- `tests/test_reader.py:138` `test_tab_retry_sends_no_click_after_the_trade_window_closes`：
+  第一次“物品”点击被吞，随后交易窗口关闭；guard 的新鲜截图在重试前发现窗口消失，未发送第 2 次点击。
+- `tests/test_probe_foreground.py:88` `test_switch_view_retries_a_swallowed_click`：
+  假 game 第一次点击被吞、第二次成功；恰好 2 次点击、2 次截图。
+- `tests/test_probe_foreground.py:98` `test_switch_view_gives_up_after_three_swallowed_clicks`：
+  3 次全吞后返回失败，恰好 3 次点击、绝不发第 4 次。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_reader.py tests/test_probe_foreground.py tests/test_probe_regions.py tests/test_input_probe.py -q
+29 passed in 4.84s
+```
+
+```text
+$ python -m pytest tests/test_reader.py tests/test_probe_foreground.py -q -k "swallowed or retry or switch_view" -v
+6 passed, 20 deselected in 1.16s
+```
+
+```text
+$ python -m pytest -q
+376 passed in 18.40s
+```
+
+### 说明
+
+- 未新增依赖；测试全程使用 `ScriptedGame` / `_TabGame` 等假对象，不捕获真实窗口、不发送真实输入。
+- 未改动除视图切换外的任何读取步骤或点击。
+
+
 
 

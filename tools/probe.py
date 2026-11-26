@@ -16,10 +16,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mhxy_trade import layout  # noqa: E402
+from mhxy_trade import layout, ui_state  # noqa: E402
 from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
 from mhxy_trade.layout import CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN  # noqa: E402
-from mhxy_trade.model import Rect  # noqa: E402
+from mhxy_trade.model import Image, Rect  # noqa: E402
 
 # The five static regions are the product's own layout rects, so the probe cannot drift from what the program
 # checks at run time.  layout returns client-area coordinates; the client area is exactly the reference screenshot
@@ -36,6 +36,8 @@ SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
 FOREGROUND_WAIT_S = 10
 CAPTURE_NOT_FOREGROUND_MSG = "游戏窗口在采集前不在最前，未采集；请先点一下游戏窗口再重试。"
+VIEW_ATTEMPTS = 3
+VIEW_CLICK_SETTLE_S = 0.5
 
 
 class ForegroundGateError(RuntimeError):
@@ -61,6 +63,35 @@ def require_foreground(game) -> None:
     """Cheap one-call re-check immediately before a capture; raise the same error if it is covered."""
     if not game.window_ok():
         raise ForegroundGateError(CAPTURE_NOT_FOREGROUND_MSG)
+
+
+def switch_view(game, point: tuple[int, int], target: str, *, attempts: int = VIEW_ATTEMPTS,
+                settle_s: float = VIEW_CLICK_SETTLE_S, view_of=None, sleep=None,
+                on_click=None, click=None) -> tuple[bool, Image | None]:
+    """Click the view tab at ``point`` until a fresh capture shows ``target``.
+
+    The game sometimes swallows one synthetic click (the window was just activated, or the human
+    moved the mouse at that moment); trusting a single click would make this diagnostic report a
+    spurious failure.  View-tab clicks are idempotent, so an unverified click is repeated, up to
+    ``attempts`` in total.  Returns ``(switched, last_frame)``.  ``view_of``, ``sleep``,
+    ``on_click`` and ``click`` are injectable so tests never touch a window.
+    """
+    view_of = ui_state.detect_view if view_of is None else view_of
+    sleep = time.sleep if sleep is None else sleep
+    click = game.click if click is None else click
+    frame: Image | None = None
+    for _ in range(attempts):
+        click(*point)
+        if on_click is not None:
+            on_click()
+        sleep(settle_s)
+        frame = game.capture()
+        try:
+            if view_of(frame) == target:
+                return True, frame
+        except ValueError:
+            continue
+    return False, frame
 
 
 def _abort_not_foreground(lines: list[str], error: Exception) -> int:
@@ -188,17 +219,18 @@ def main(argv=None) -> int:
 
     panel = Rect(LEFT_PANEL.x - ox, LEFT_PANEL.y - oy, LEFT_PANEL.w, LEFT_PANEL.h)
     clicked_summons = False
+
+    def _mark_summons_clicked() -> None:
+        nonlocal clicked_summons
+        clicked_summons = True
+
     try:
         before = panel.crop(game.capture()).copy()
-        game.click(*client_pos("btn_summons"))  # click() itself refuses unless window_ok()
-        clicked_summons = True
-        time.sleep(0.5)
-        mid_frame = game.capture()
+        summons_switched, mid_frame = switch_view(
+            game, client_pos("btn_summons"), "summons", on_click=_mark_summons_clicked)
         save_png(mid_frame, out / "after_click_summons.png")
         changed = not np.array_equal(panel.crop(mid_frame), before)
-        game.click(*client_pos("btn_items"))  # re-checked after the sleep
-        time.sleep(0.5)
-        after_frame = game.capture()
+        items_switched, after_frame = switch_view(game, client_pos("btn_items"), "items")
     except winapi.GameWindowNotReady as e:
         note = "；“召唤兽”标签可能仍处于选中状态，请手动点回“物品”" if clicked_summons else ""
         lines += [f"- (d) 中止：游戏窗口不再可用（{e}），未再发送输入{note}", ""]
@@ -207,7 +239,10 @@ def main(argv=None) -> int:
         return 4
     save_png(after_frame, out / "after_click_items.png")
     restored = np.array_equal(panel.crop(after_frame), before)
-    lines.append(f"- (d) 点“召唤兽”后左侧面板变化: {'是' if changed else '否'}; 点“物品”后恢复原样: {'是' if restored else '否'}")
+    lines.append(f"- (d) 点“召唤兽”后左侧面板变化: {'是' if changed else '否'}"
+                 f"（视图验证{'成功' if summons_switched else '失败'}）; "
+                 f"点“物品”后恢复原样: {'是' if restored else '否'}"
+                 f"（视图验证{'成功' if items_switched else '失败'}）")
     lines.append("  - 请人工查看 probe_out/after_click_summons.png 确认左侧为 3 行文字")
     lines.append("")
     _write_report(lines)

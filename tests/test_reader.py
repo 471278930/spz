@@ -96,6 +96,59 @@ def test_starts_in_summons_view(enrolled, fixture_frame):
     assert game.actions[0] == ("click", *center(tab_rect("items")))
 
 
+def test_swallowed_first_tab_click_is_retried(enrolled, base3, fixture_frame):
+    # The game swallowed the first 召唤兽 click (window just activated / mouse moved).  The reader must
+    # verify the view and click again, then read the summons rows from the actual summons frame.
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    game.swallow_tab_clicks(1)
+    r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [s.name for s in r.items] == ["魔兽要诀", "九眼天珠", "精魄灵石"]
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    summons_clicks = [a for a in game.actions if a == ("click", *center(tab_rect("summons")))]
+    assert len(summons_clicks) == 2  # first click swallowed, retry succeeded; exactly two target clicks
+    assert [a for a in game.actions if a == ("click", *center(tab_rect("items")))]  # round trip sent
+
+
+def test_three_swallowed_tab_clicks_raise(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.swallow_tab_clicks(3)
+    with pytest.raises(ReadError) as excinfo:
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("summons")))] * 3
+    assert "召唤兽" in str(excinfo.value)
+
+
+def test_tab_retry_honours_the_stop_hotkey_between_attempts(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.swallow_tab_clicks(3)
+    clock = FakeClock()
+    # The park move consumed 0.05 s; the first swallowed click consumes another 0.05 s.  The stop
+    # trips at 0.10 s, so the guard must refuse the second attempt before sending it.
+    stop = _ClockStop(clock, after=0.10)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, clock, stop).read()
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("summons")))]
+
+
+def test_tab_retry_sends_no_click_after_the_trade_window_closes(enrolled, fixture_frame):
+    # The first 物品 click is swallowed and the human closes the trade window before the retry.  The
+    # guard's fresh capture (the fourth capture) must see it gone, so no second click is sent.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.start_in("summons")
+    game.swallow_tab_clicks(1)
+    game.close_trade_window_when(lambda g: g.capture_count >= 4)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("items")))]
+
+
 def test_tooltip_that_never_disappears_aborts(enrolled, base3, fixture_frame):
     game = ScriptedGame()
     game.ignore_move_away = True

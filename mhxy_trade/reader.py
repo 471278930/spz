@@ -23,7 +23,7 @@ from dataclasses import replace
 from .config import Config
 from .digits import read_number
 from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect
-from .model import Clock, Game, Image, ItemSlot, TradeReading
+from .model import Clock, Game, Image, ItemSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
 from .templates import TemplateStore
@@ -33,6 +33,13 @@ from .ui_state import detect_view, trade_window_present
 
 class ReadError(Exception):
     """The trade window could not be read safely (lost window, wrong view, tooltip stuck)."""
+
+
+# A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
+# the same instant), so a view-tab switch is clicked again until the captured view changes.  A tab
+# click is idempotent, so retrying is safe; three clicks cover the observed one-click loss.
+VIEW_SWITCH_ATTEMPTS = 3
+_VIEW_LABELS = {"items": "物品", "summons": "召唤兽"}
 
 
 class TradeReader:
@@ -50,10 +57,7 @@ class TradeReader:
     def read(self) -> TradeReading:
         frame = self._capture()
         if self._view_of(frame) == "summons":
-            self._click(tab_rect("items").center())
-            frame = self._capture()
-            if self._view_of(frame) != "items":
-                raise ReadError("点击“物品”后交易窗口没有切回物品视图")
+            self._switch_view("items")
 
         self._move(park_point())
         items_frame = self._capture()
@@ -62,16 +66,13 @@ class TradeReader:
         items = self._read_tooltips(items, items_frame, unknown)
         other_silver = self._read_other_silver(items_frame)
 
-        self._click(tab_rect("summons").center())
-        summons_frame = self._capture()
+        summons_frame = self._switch_view("summons")
         summons = read_summon_rows(summons_frame, self.store)
         for row in summons:
             if row.state == "unknown":
                 unknown[f"summon{row.index}"] = summon_row_rect("other", row.index).crop(summons_frame).copy()
 
-        self._click(tab_rect("items").center())
-        if self._view_of(self._capture()) != "items":
-            raise ReadError("读完召唤兽后交易窗口没有切回物品视图")
+        self._switch_view("items")
 
         return TradeReading(tuple(items), summons, other_silver, unknown)
 
@@ -152,6 +153,22 @@ class TradeReader:
                 return read, tooltip_crop
             if self.clock.now() >= deadline:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
+
+    def _switch_view(self, target: View) -> Image:
+        """Click ``target``'s tab until a fresh capture shows that view (up to 3 clicks).
+
+        A single trusted click is not enough: the game sometimes swallows one synthetic click, which
+        made the summons rows get read out of the items view.  Each attempt goes through ``_click``,
+        so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to every click; the
+        capture after each click proves the switch before anything is read from that view.
+        """
+        for _ in range(VIEW_SWITCH_ATTEMPTS):
+            self._click(tab_rect(target).center())
+            frame = self._capture()
+            if self._view_of(frame) == target:
+                return frame
+        label = _VIEW_LABELS[target]
+        raise ReadError(f"连续 {VIEW_SWITCH_ATTEMPTS} 次点击“{label}”后，交易窗口仍未切换到{label}视图")
 
     # ---- Game helpers ---------------------------------------------------------------------------------------
     def _capture(self) -> Image:

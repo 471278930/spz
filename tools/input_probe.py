@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import layout, ui_state, winapi  # noqa: E402
+from tools.probe import switch_view  # noqa: E402
 
 FOREGROUND_WAIT_S = 90
 REPORT = ROOT / "docs" / "superpowers" / "input-probe-report.md"
@@ -115,17 +116,16 @@ def main() -> int:
     accepted = []
     for name, click in methods:
         try:
-            click(*summons)
-            time.sleep(0.8)
-            mid = game.capture()
+            # The game sometimes swallows one synthetic click; a view-tab click is idempotent, so
+            # verify the view and repeat up to 3 times instead of wrongly rejecting this method.
+            _, mid = switch_view(game, summons, "summons", settle_s=0.8, view_of=_view, click=click)
             v1 = _view(mid)
             changed = v1.startswith("summons")
             lines.append(f"- {name}：点“召唤兽”后视图 = {v1}（{'切换成功' if changed else '没有切换'}）")
             if changed:
                 accepted.append(name)
-                click(*items)
-                time.sleep(0.8)
-                v2 = _view(game.capture())
+                _, back = switch_view(game, items, "items", settle_s=0.8, view_of=_view, click=click)
+                v2 = _view(back)
                 lines.append(f"  - 同方式点回“物品”后视图 = {v2}")
                 if not v2.startswith("items"):
                     lines.append("  - 未能切回“物品”，请手动点回。")

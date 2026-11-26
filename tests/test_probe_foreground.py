@@ -59,6 +59,52 @@ def test_require_foreground_rejects_a_covered_window():
         probe.require_foreground(_ForegroundAfter(ready_after=None))
 
 
+class _TabGame:
+    """A fake game for probe.switch_view: capture() returns the current view string."""
+
+    def __init__(self, swallow: int, switched_to: str = "summons") -> None:
+        self.swallow = swallow
+        self.switched_to = switched_to
+        self.view = "items"
+        self.clicks: list[tuple[int, int]] = []
+        self.captures = 0
+
+    def click(self, x: int, y: int) -> None:
+        self.clicks.append((x, y))
+        if self.swallow > 0:
+            self.swallow -= 1
+            return
+        self.view = self.switched_to
+
+    def capture(self) -> str:
+        self.captures += 1
+        return self.view
+
+
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+def test_switch_view_retries_a_swallowed_click():
+    game = _TabGame(swallow=1)
+    switched, frame = probe.switch_view(
+        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep)
+    assert switched is True
+    assert frame == "summons"
+    assert game.clicks == [(7, 9), (7, 9)]  # first swallowed, exactly one retry
+    assert game.captures == 2
+
+
+def test_switch_view_gives_up_after_three_swallowed_clicks():
+    game = _TabGame(swallow=3)
+    switched, frame = probe.switch_view(
+        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep)
+    assert switched is False
+    assert frame == "items"
+    assert game.clicks == [(7, 9)] * 3  # never a fourth click
+    assert game.captures == 3
+
+
 @pytest.mark.parametrize("extra", [[], ["--no-click"]])
 def test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front(
         monkeypatch, tmp_path, extra):
