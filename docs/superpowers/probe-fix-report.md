@@ -941,3 +941,60 @@ $ python -m pytest tests/test_cli.py tests/test_logbook.py -q
 $ python -m pytest -q
 424 passed in 22.97s
 ```
+
+## Double-confirm window absence
+
+现场问题：一次 fill-mode 运行以 `READ_ERROR：交易窗口已关闭，已停止输入` 中止，但报警截图
+`logs/20261126/230115-a.png` 显示交易窗口仍然打开、物品与对方勾选都在。说明单次 `grab` 截图
+会因撕裂/重绘短暂漏掉交易窗口，读者却据此判定窗口已关闭。同界面的 observe-mode 运行正常。
+
+### 变更（file:line）
+
+- `mhxy_trade/reader.py:217-238` 新增 `TradeReader._confirm_trade_window(frame)`：
+  - 帧里能看到交易窗口 → 原样返回该帧，不额外截图（正常路径行为不变）；
+  - 看不到 → 先 `_check_stop()`，用注入时钟 `sleep(cfg.settle_s)`，再次 `_check_stop()`，
+    然后 `_capture()`（其前后各做一次 `window_ok()`，失败按既有窗口丢失消息关闭）；第二帧
+    能看到窗口则返回第二帧（瞬时缺失被忽略），否则返回 `None`（确认已关闭）。
+  - 说明：`settle_s` 来自配置且使用注入时钟，测试不真实等待。
+- `mhxy_trade/reader.py:212-215` `_guard_input` 的输入前检查改为调用该助手：`None` 才抛既有的
+  `ReadError("交易窗口已关闭，已停止输入")`；第二帧恢复时继续用第二帧做 `detect_view`，随后
+  照常发送 move/click。`stop` 在等待前后都检查，等待期间触发则不发送任何输入。
+- `mhxy_trade/reader.py:165-179` `_switch_view` 的验证截图同样先经过该助手：`None` 抛出同一
+  中文 `ReadError`，不再发送点击；第二帧恢复时按普通验证帧继续（能识别且为目标视图则接受，
+  否则按原逻辑重试）。`_switch_view` 原有的“无法识别视图”重试语义保留。
+- 未改 `TradeRunner._wait_for_window_gone`（等待语义不变）、tooltip/窗口丢失文案、控制流或
+  取消/中止语义；未新增依赖。
+
+### 测试（全部使用 `ScriptedGame` 假对象，不接触真实窗口/输入）
+
+- `tests/fakes.py:94,136-142,240-241` 新增 `ScriptedGame.make_trade_window_absent_on_captures(*indices)`
+  与 `_absent_captures`：指定截图序号返回“交易窗口已关闭”的帧，但窗口实际仍打开，模拟单次
+  `grab` 撕裂/重绘造成的瞬时缺失。
+- `tests/test_reader.py:272` `test_guard_ignores_one_transient_missing_window`：guard 第 1 次截图
+  缺失、复查截图恢复 → 不抛错、move 照常发送、交易读取成功。
+- `tests/test_reader.py:282` `test_guard_raises_when_both_captures_lack_the_window`：两次截图都缺失
+  → 既有 `ReadError`（含「交易窗口已关闭」）、没有任何输入、只发生 3 次截图。
+- `tests/test_reader.py:293` `test_guard_stop_during_the_double_confirm_sends_no_input`：等待期间
+  停止热键触发 → 第二次截图都不再发生、无输入、`ReadError`。
+- `tests/test_reader.py:306` `test_switch_view_ignores_one_transient_missing_window`：点击“召唤兽”后
+  第一次验证截图缺失、复查恢复 → 正常读出行、不会为了确认再点一次。
+- `tests/test_reader.py:318` `test_switch_view_raises_when_both_captures_lack_the_window`：两次验证
+  截图都缺失 → 既有「交易窗口已关闭」`ReadError`，不再发送第二次点击。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_reader.py -q
+24 passed in 6.83s
+```
+
+```text
+$ python -m pytest -q
+429 passed in 25.36s
+```
+
+### 说明
+
+- 只有“截图看不到交易窗口”的两处输入守卫会多截一张；窗口正常时完全不增加截图。
+- 游戏窗口本身丢失时仍在等待前后 `window_ok()` 失败关闭，不会继续发送输入。
+- 未新增依赖；测试全程不接触真实窗口/输入。

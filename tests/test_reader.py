@@ -269,6 +269,67 @@ def test_window_closing_before_summons_click_sends_no_click(enrolled, fixture_fr
     assert [a for a in game.actions if a[0] == "click"] == []
 
 
+def test_guard_ignores_one_transient_missing_window(enrolled, fixture_frame):
+    # The park-move guard's first capture (capture 2) misses the window mid-redraw; the fresh
+    # recheck capture (3) shows it again, so the move is sent and the read continues normally.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2)
+    r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert [a for a in game.actions if a[0] == "move"]
+
+
+def test_guard_raises_when_both_captures_lack_the_window(enrolled, fixture_frame):
+    # Capture 2 (guard) and its recheck (3) both miss the window: it truly is gone, so no input.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2, 3)
+    with pytest.raises(ReadError) as excinfo:
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert "交易窗口已关闭" in str(excinfo.value)
+    assert game.actions == []
+    assert game.capture_count == 3
+
+
+def test_guard_stop_during_the_double_confirm_sends_no_input(enrolled, fixture_frame):
+    # The stop hotkey trips while the guard waits for the recheck capture: no second capture, no move.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2, 3)
+    clock = FakeClock()
+    stop = _ClockStop(clock, after=CFG.settle_s)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, clock, stop).read()
+    assert game.actions == []
+    assert game.capture_count == 2
+
+
+def test_switch_view_ignores_one_transient_missing_window(enrolled, fixture_frame):
+    # The first post-click verification capture (5) misses the window mid-redraw; the recheck (6)
+    # shows the summons view, so the switch is accepted without sending another click.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(5)
+    r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert [a for a in game.actions if a == ("click", *center(tab_rect("summons")))] == [
+        ("click", *center(tab_rect("summons")))]
+
+
+def test_switch_view_raises_when_both_captures_lack_the_window(enrolled, fixture_frame):
+    # Both the verification capture (5) and its recheck (6) lack the window: the existing ReadError
+    # is raised and no further click is sent.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(5, 6)
+    with pytest.raises(ReadError) as excinfo:
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert "交易窗口已关闭" in str(excinfo.value)
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("summons")))]
+
+
 def test_stop_hotkey_aborts_reader_during_tooltip_poll(enrolled, base3, fixture_frame):
     # The global stop hotkey must stop the reader too, even mid-hover-poll, before any further click.
     game = ScriptedGame()

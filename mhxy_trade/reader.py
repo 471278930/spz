@@ -164,15 +164,16 @@ class TradeReader:
         """
         for _ in range(VIEW_SWITCH_ATTEMPTS):
             self._click(tab_rect(target).center())
-            frame = self._capture()
+            frame = self._confirm_trade_window(self._capture())
+            if frame is None:
+                # Two consecutive captures show no trade window: it was closed during the switch
+                # and no further click may be sent.
+                raise ReadError("交易窗口已关闭，已停止输入") from None
             try:
                 view = detect_view(frame)
             except ValueError:
-                # An unrecognizable verification frame is "not the target" for retry purposes, but
-                # only while the trade window is still there in that same frame; otherwise it was
-                # closed during the switch and no further click may be sent.
-                if not trade_window_present(frame):
-                    raise ReadError("交易窗口已关闭，已停止输入") from None
+                # An unrecognizable verification frame is "not the target" for retry purposes; the
+                # trade window itself was already double-confirmed above.
                 continue
             if view == target:
                 return frame
@@ -216,12 +217,34 @@ class TradeReader:
             frame = self.game.capture()
         except (OSError, RuntimeError) as exc:
             raise ReadError("无法截取游戏画面") from exc
-        if not trade_window_present(frame):
+        frame = self._confirm_trade_window(frame)
+        if frame is None:
             raise ReadError("交易窗口已关闭，已停止输入")
         try:
             detect_view(frame)
         except ValueError as exc:
             raise ReadError("无法识别交易窗口当前的视图") from exc
+
+    def _confirm_trade_window(self, frame: Image) -> Image | None:
+        """Double-confirm an apparently absent trade window with one fresh capture.
+
+        A single ``grab`` can transiently miss the window while it is still open (tearing / redraw),
+        which must not be read as "closed".  When ``frame`` shows the window, it is returned as-is.
+        Otherwise wait ``settle_s`` on the injected clock and capture once more: return that frame
+        when it shows the window again (the transient is ignored), or ``None`` when it, too, lacks
+        the window (it truly is gone).  The stop hotkey and the game window are re-checked between
+        the captures, and a lost game window fails closed with ``ReadError``.
+        """
+        if trade_window_present(frame):
+            return frame
+        self._check_stop()
+        self.clock.sleep(self.cfg.settle_s)
+        self._check_stop()
+        try:
+            second = self._capture()
+        except (OSError, RuntimeError) as exc:
+            raise ReadError("无法截取游戏画面") from exc
+        return second if trade_window_present(second) else None
 
     def _require_window(self) -> None:
         if not self.game.window_ok():
