@@ -6,7 +6,7 @@ import numpy as np
 from .assets import load_assets
 from .layout import slot_rect, summon_row_rect
 from .model import Image, ItemSlot, SummonSlot
-from .templates import TemplateStore
+from .templates import TemplateStore, mask_icon
 
 
 def _classify(img: Image, empty: Image, match) -> tuple[str, str | None, str]:
@@ -21,10 +21,13 @@ def _classify(img: Image, empty: Image, match) -> tuple[str, str | None, str]:
 
 
 def read_item_icons(frame: Image, store: TemplateStore) -> tuple[ItemSlot, ...]:
-    empty = load_assets().empty_slot
+    # Blank both dynamic-overlay corners before anything is compared, including the empty-slot
+    # comparison: an empty slot has no badge/lock, so hiding those corners changes neither side.
+    empty = mask_icon(load_assets().empty_slot)
     out = []
     for i in range(3):
-        state, name, note = _classify(slot_rect("other", i).crop(frame), empty, store.match_icon)
+        crop = mask_icon(slot_rect("other", i).crop(frame))
+        state, name, note = _classify(crop, empty, store.match_icon)
         out.append(ItemSlot(index=i, state=state, name=name, note=note))
     return tuple(out)
 

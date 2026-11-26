@@ -25,6 +25,16 @@ def test_hovered_slot_is_unknown_not_wrong_match(tmp_path, fixture_frame):
     assert read_item_icons(fixture_frame(7), store)[0].state == "unknown"
 
 
+def test_read_icons_ignores_a_stack_badge(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("魔兽要诀", crop_slot(fixture_frame(8), 0))
+    frame = fixture_frame(9)
+    # other slot 0 is at (124, 331); draw a badge at the same local spot the game uses.
+    frame[335:347, 131:138] = (255, 0, 0)
+    slots = read_item_icons(frame, store)
+    assert slots[0].state == "known" and slots[0].name == "魔兽要诀"
+
+
 def test_ambiguous_match_is_unknown(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     # icons reject duplicate pixels, so ambiguity is exercised with summon rows

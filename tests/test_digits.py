@@ -174,3 +174,65 @@ def test_every_touching_01_sequence_is_unreadable_or_numerically_correct(tmp_pat
                 assert read.value == int(text)
             checked += 1
     assert checked == 62
+
+
+def _recolour(box, old: tuple[int, int, int], new: tuple[int, int, int]):
+    out = box.copy()
+    out[(out == np.array(old, dtype=np.uint8)).all(axis=2)] = new
+    return out
+
+
+def _single_zero_box(fixture_frame):
+    zero = segment_glyphs(crop_silver(fixture_frame(4), "own"))[2]
+    return paste_glyphs(crop_silver(fixture_frame(1), "own"), [zero])
+
+
+def test_glyph_reads_across_box_background_colours(tmp_path, fixture_frame):
+    # Enrollment used the focused own box (background ~204,200,224); the other side's unfocused
+    # box draws ~184,180,224.  Matching must be by foreground shape, not raw RGB.
+    store = TemplateStore(tmp_path)
+    box = _single_zero_box(fixture_frame)
+    focused = _recolour(box, (184, 180, 224), (204, 200, 224))
+    unfocused = _recolour(box, (184, 180, 224), (168, 164, 208))
+    enroll_sample(focused, store, "silver", "0")
+
+    assert read_number(focused, "silver", store) == NumberRead("number", 0)
+    assert read_number(unfocused, "silver", store) == NumberRead("number", 0)
+
+
+def test_glyph_mask_must_match_exactly_without_tolerance(tmp_path, fixture_frame):
+    # A mask that differs by one boolean is not a match: no nearest-match, no tolerance.
+    store = TemplateStore(tmp_path)
+    box = _single_zero_box(fixture_frame)
+    enroll_sample(box, store, "silver", "0")
+
+    zero = segment_glyphs(box)[0]
+    bg = np.array([184, 180, 224], dtype=np.uint8)
+    fg = (zero != bg).any(axis=2)
+    h, w = fg.shape
+    interior = [(y, x) for y in range(1, h - 1) for x in range(1, w - 1) if fg[y, x]]
+    assert interior
+    y, x = interior[len(interior) // 2]
+    changed = zero.copy()
+    changed[y, x] = bg
+    mutated = paste_glyphs(crop_silver(fixture_frame(1), "own"), [changed])
+
+    assert read_number(mutated, "silver", store) == NumberRead("unreadable", None)
+
+
+def test_all_ten_digit_masks_are_pairwise_distinct():
+    from PIL import Image as PILImage
+    from PIL import ImageDraw, ImageFont
+
+    from mhxy_trade.digits import _foreground
+
+    font = ImageFont.load_default(size=28)
+    masks = []
+    for ch in "0123456789":
+        canvas = PILImage.new("RGB", (80, 60), (184, 180, 224))
+        ImageDraw.Draw(canvas).text((15, 10), ch, fill=(1, 1, 1), font=font)
+        segs = segment_glyphs(np.array(canvas))
+        assert len(segs) == 1, ch
+        masks.append(_foreground(segs[0]))
+    keys = {(mask.shape, mask.tobytes()) for mask in masks}
+    assert len(keys) == 10

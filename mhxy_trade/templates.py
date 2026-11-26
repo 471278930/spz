@@ -7,12 +7,14 @@ Layout under the store root:
   summons/<hash>.png
 New template kinds (glyphs, variants) are added as further sections of the index and further sub-directories.
 Variant signatures are opaque bytes (see tooltip.variant_signature), so they are kept as hex in the index
-rather than in files.
+rather than in files.  Icon templates are stored and matched with the two dynamic-overlay corners (stack badge,
+lock mark) blanked (see ``mask_icon``); every other pixel must still match exactly.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +24,29 @@ from .model import Image
 
 _INDEX = "index.json"
 _VERSION = 1
+
+# Dynamic overlays the game draws on an item slot icon: a stack-count badge at the top-left and,
+# for locked items, a lock mark at the top-right.  Both live inside a fixed 24x24 corner square
+# of the 52x52 slot crop.  They are blanked to a sentinel before an icon is stored or matched, so
+# a stack of 20 enrolled at one moment still matches a stack of 1 at another.  Everything outside
+# these two squares is compared exactly.
+_ICON_OVERLAY_SIZE = 24
+_ICON_SENTINEL = np.array([0, 0, 0], dtype=np.uint8)
+
+
+def mask_icon(img: Image) -> Image:
+    """Copy of a slot crop with both dynamic-overlay corners blanked to a sentinel.
+
+    Only a crop large enough to hold the fixed 24x24 overlay squares is masked; smaller images
+    (synthetic test icons) have no overlay geometry and are returned unchanged.
+    """
+    out = np.ascontiguousarray(img, dtype=np.uint8).copy()
+    h, w = out.shape[:2]
+    if h < _ICON_OVERLAY_SIZE or w < _ICON_OVERLAY_SIZE:
+        return out
+    out[0:_ICON_OVERLAY_SIZE, 0:_ICON_OVERLAY_SIZE] = _ICON_SENTINEL
+    out[0:_ICON_OVERLAY_SIZE, w - _ICON_OVERLAY_SIZE:w] = _ICON_SENTINEL
+    return out
 
 
 class DuplicateIcon(Exception):
@@ -40,15 +65,21 @@ def _file_for(name: str) -> str:
 
 
 class _Section:
-    """One kind of template: name -> image, plus pixel-key -> names for O(1) lookup."""
+    """One kind of template: name -> image, plus pixel-key -> names for O(1) lookup.
 
-    def __init__(self, root: Path, kind: str, files: dict[str, str]):
+    ``transform`` (icons only) is applied to every image before it is remembered, stored or
+    matched, so the on-disk template and every query share the same masked pixels.
+    """
+
+    def __init__(self, root: Path, kind: str, files: dict[str, str],
+                 transform: Callable[[Image], Image] | None = None):
         self.dir = root / kind
         self.files = dict(files)
+        self.transform = transform or (lambda img: img)
         self.images: dict[str, Image] = {}
         self.by_key: dict[tuple, list[str]] = {}
         for name, fname in self.files.items():
-            self._remember(name, load_png(self.dir / fname))
+            self._remember(name, self.transform(load_png(self.dir / fname)))
 
     def _remember(self, name: str, img: Image) -> None:
         self.images[name] = img
@@ -62,7 +93,7 @@ class _Section:
             del self.by_key[key]
 
     def put(self, name: str, img: Image) -> None:
-        img = np.ascontiguousarray(img, dtype=np.uint8).copy()
+        img = self.transform(np.ascontiguousarray(img, dtype=np.uint8).copy())
         if name in self.images:
             self._forget(name)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -72,6 +103,7 @@ class _Section:
         self._remember(name, img)
 
     def match(self, img: Image) -> list[str]:
+        img = self.transform(img)
         key = _pixel_key(img)
         # the hash narrows to candidates; compare shape and bytes for real so a hash collision cannot matter
         return [n for n in self.by_key.get(key, []) if np.array_equal(self.images[n], img)]
@@ -85,7 +117,7 @@ class TemplateStore:
         index = {}
         if index_path.exists():
             index = json.loads(index_path.read_text(encoding="utf-8"))
-        self._icons = _Section(self.root, "icons", index.get("icons", {}))
+        self._icons = _Section(self.root, "icons", index.get("icons", {}), mask_icon)
         self._summons = _Section(self.root, "summons", index.get("summons", {}))
         # glyphs: one section per font, stored under glyphs/<font>/, index key "glyphs": {font: {char: file}}
         self._glyphs = {font: _Section(self.root / "glyphs", font, files)

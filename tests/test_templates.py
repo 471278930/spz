@@ -79,3 +79,27 @@ def test_summon_duplicate_pixels_return_all_names(tmp_path):
     store.add_summon("s1", img)
     store.add_summon("s2", img)
     assert sorted(store.match_summon(img)) == ["s1", "s2"]
+
+
+def _with_stack_badge(icon):
+    """Draw a synthetic stack-count badge in the top-left 24x24 corner (real bbox x7-13, y4-15)."""
+    out = icon.copy()
+    out[4:16, 7:14] = (255, 0, 0)
+    return out
+
+
+def test_icon_enrolled_with_stack_badge_matches_without_it(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("甲", _with_stack_badge(crop_slot(fixture_frame(2), 0)))
+    assert store.match_icon(crop_slot(fixture_frame(3), 0)) == ["甲"]
+
+    # ... and the other way round: enrolled without the badge, matched with it.
+    other = TemplateStore(tmp_path / "reverse")
+    other.add_icon("甲", crop_slot(fixture_frame(2), 0))
+    assert other.match_icon(_with_stack_badge(crop_slot(fixture_frame(3), 0))) == ["甲"]
+
+
+def test_icon_badge_masking_still_rejects_a_different_icon(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_icon("甲", _with_stack_badge(crop_slot(fixture_frame(2), 0)))
+    assert store.match_icon(crop_slot(fixture_frame(8), 0)) == []

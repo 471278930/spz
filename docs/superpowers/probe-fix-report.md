@@ -773,3 +773,82 @@ $ python -m pytest -q
 ### 说明
 
 - 未改控制流、取消/中止语义或 outcome kind；未新增依赖；测试全程不接触真实窗口/输入。
+
+## Shape matching and icon overlays
+
+基于实盘截图 `logs/20261126/222307-a.png`（`reasons` 含 `UNKNOWN_ITEM`、`QTY_UNREADABLE`、
+`OTHER_SILVER_UNREADABLE`）确认的两个问题：录入时对侧格子有堆叠数量角标、交易时没有；录入用的
+己方银色框是聚焦背景 `≈(204,200,224)`，对侧银色框是未聚焦背景 `≈(184,180,224)`。字形逐像素
+RGB 比对因此失配。本次改为“形状精确匹配 + 忽略固定角标区域”。
+
+### 变更（file:line）
+
+- `mhxy_trade/digits.py:217` 新增 `_glyph_mask`：对字形原始裁剪调用既有的 `_foreground`，
+  返回 `(pixel != 背景色).any(axis=2)` 的布尔前景掩码。背景色仍由“框内出现次数最多的颜色”
+  规则选择；掩码在比较时现算，存储的仍是原始裁剪（供人工查看）。
+- `mhxy_trade/digits.py:228` `_match_glyph` 改为比较掩码：先要求掩码形状相同，再要求每个布尔
+  完全相同（`np.array_equal`）。0 个命中或多于 1 个命中都返回 `None`，由原有 `_parse_span`
+  继续走山谷切分/歧义拒绝，最终报 `unreadable`。
+- `mhxy_trade/templates.py:33` 新增 `_ICON_OVERLAY_SIZE=24` 与哨兵值 `(0,0,0)`；
+  `:37` 新增 `mask_icon`：把 52×52 图标裁剪的左上 24×24（堆叠数量角标）和右上 24×24
+  （锁定标记）填成哨兵，其余像素原样保留。小于 24×24 的合成测试图不做处理（没有角标几何）。
+- `mhxy_trade/templates.py:67` `_Section` 接受可选 `transform`，在载入、写入、匹配前统一应用；
+  `:120` 仅 icons 分区传入 `mask_icon`，summons/glyphs 仍为恒等变换（字形继续存原始裁剪）。
+  `add_icon` 的重复像素检查经 `_Section.match` 同样先掩码。
+- `mhxy_trade/recognize.py:23` `read_item_icons` 先对每个格子裁剪和空槽参考图分别调用
+  `mask_icon` 再做空槽比较与模板匹配（空槽两角本来没有角标，掩码对比较结果无影响）。
+
+### 掩码定义与“仍为精确匹配”的理由
+
+- 字形掩码 `M(p) = any(p[c] != B[c])`，其中 `B` 是框内出现次数最多的颜色。聚焦/未聚焦只改变
+  `B` 的具体 RGB 值，不改变“哪些像素是背景”这一布尔集合；因此同一数字在两种框状态下掩码
+  完全相同。
+- 比对条件是“掩码形状相同且逐布尔相同”，没有任何容差、距离或最近邻：差一个布尔即不匹配。
+  多个已知字模同时命中仍是歧义，返回 `unreadable`，规则未放宽。
+- 图标只屏蔽两个固定 24×24 角区；角区之外的每个像素仍按原有 SHA-1 像素键 + `np.array_equal`
+  精确比较，因此不同物品图标不会因角区屏蔽而误配。
+
+### 测试（全部使用 fixture/合成图，无真实窗口或输入）
+
+- `tests/test_digits.py:190`：用 fixture 04 的己方银框取“0”，把背景重染为聚焦色
+  `(204,200,224)` 后录入，再分别以聚焦色和重染的未聚焦色 `(168,164,208)` 读取，均得到 `0`。
+- `tests/test_digits.py:203`：录入“0”后把掩码中一个内部前景像素改为背景（掩码差 1 位），
+  读取必须为 `unreadable`。
+- `tests/test_digits.py:223`：用 Pillow 默认字体逐字渲染 0-9，经 `segment_glyphs` +
+  `_foreground` 得到十个掩码，断言 `(shape, bytes)` 两两不同。
+- `tests/test_templates.py:91`：在真实图标左上角画合成堆叠角标后录入，可与无角标图标互相匹配。
+- `tests/test_templates.py:102`：带角标的已录入图标仍不匹配另一个真实物品图标。
+- `tests/test_recognize.py:28`：在整帧的格子裁剪上画角标，`read_item_icons` 仍识别为已知物品。
+- 原有干净间隙、粘连切分、歧义拒绝、悬停格 unknown、空槽检测等测试全部保持通过。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_digits.py tests/test_templates.py tests/test_recognize.py -q
+36 passed in 2.81s
+```
+
+```text
+$ python -m pytest -q
+412 passed in 22.59s
+```
+
+实盘数据核验（用 `logs/20261126/222307-a.png` 的对侧银色框，先重染成聚焦色录入“0”，再读
+原始未聚焦框）：
+
+```text
+$ python -c "... enroll_sample(focused, store, 'silver', '0'); read_number(box, 'silver', store) ..."
+focused enrol read focused: NumberRead(kind='number', value=0)
+focused enrol read LIVE unfocused: NumberRead(kind='number', value=0)
+```
+
+### 实盘复检步骤
+
+1. 在己方银色框处于聚焦状态时重新录入数字字模（`python -m mhxy_trade enroll digits --font silver
+   --text <数字>`），确保模板来自本次修复后的 `data/glyphs/`。
+2. 对同一物品重新录入图标（`python -m mhxy_trade enroll item <物品名>`），录入时无论对侧显示
+   堆叠数量 n 或锁定标记，均会存入屏蔽角标后的像素。
+3. 让对侧放入同一物品（堆叠数量改为 1，最好无锁定标记），运行
+   `python -m mhxy_trade run --mode observe`。
+4. 查看当天 `logs/<日期>/<时间>-*.json`：不应再出现 `UNKNOWN_ITEM`、`QTY_UNREADABLE`、
+   `OTHER_SILVER_UNREADABLE`；对应 item 应解析出正确名称/数量，对侧银两应为 `0` 或正确数值。

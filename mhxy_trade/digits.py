@@ -6,7 +6,9 @@ Those pixels are not background, so before segmenting we trim a fixed margin (_M
 a caret or digit can occupy lies inside the trimmed interior.
 
 Background = most frequent colour of the interior. Segments = runs of columns that are not entirely background;
-each glyph is cropped to its own bounding box, so templates do not depend on position.
+each glyph is cropped to its own bounding box, so templates do not depend on position.  Matching compares each
+glyph's foreground *mask* (every pixel that is not the background colour), not its raw RGB pixels, so the same
+digit matches whether its box is focused or not; the mask shape and every boolean must be identical.
 """
 from __future__ import annotations
 
@@ -212,8 +214,25 @@ def segments_for_enrollment(box: Image, text: str,
 _MAX_SPLIT_DEPTH = 3
 
 
+def _glyph_mask(glyph: Image) -> np.ndarray:
+    """Boolean foreground mask of a glyph crop: every pixel except the box background colour.
+
+    The background is chosen by the same most-frequent-colour rule used for the whole box
+    (:func:`_foreground`), so the mask is independent of the *exact* background colour: the own
+    silver box and the other side's silver box draw different backgrounds, but the boolean shape
+    of a digit is the same in both.  The raw crop is still what enrollment stores.
+    """
+    return _foreground(glyph)
+
+
 def _match_glyph(seg: Image, known: dict[str, Image]) -> str | None:
-    hits = [ch for ch, glyph in known.items() if glyph.shape == seg.shape and np.array_equal(glyph, seg)]
+    """Exact shape match: identical mask shape and every boolean identical, no tolerance."""
+    seg_mask = _glyph_mask(seg)
+    hits = []
+    for ch, glyph in known.items():
+        mask = _glyph_mask(glyph)
+        if mask.shape == seg_mask.shape and np.array_equal(mask, seg_mask):
+            hits.append(ch)
     return hits[0] if len(hits) == 1 else None
 
 
