@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
 from .assets import load_assets
-from .digits import Font, segment_glyphs
+from .digits import Font, segments_for_enrollment
 from .imaging import save_png
 from .layout import park_point, slot_rect
 from .model import Clock, Game, Image
@@ -37,6 +38,18 @@ class _SystemClock:
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
+
+
+def _stdin_confirm(input_fn: Callable[[str], str]) -> Callable[[str], bool]:
+    """Ask the operator a yes/no question on stdin; anything but y/yes/是 is a refusal."""
+    def confirm(prompt: str) -> bool:
+        try:
+            answer = input_fn(prompt)
+        except (EOFError, OSError):
+            return False
+        return answer.strip().lower() in {"y", "yes", "是"}
+
+    return confirm
 
 
 def _same(a: Image, b: Image) -> bool:
@@ -63,15 +76,25 @@ def enroll_summon(row: Image, store: TemplateStore, book: PriceBook, name: str) 
     store.add_summon(name, row)
 
 
-def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> None:
+def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str,
+                  confirm: Callable[[str], bool] | None = None,
+                  input_fn: Callable[[str], str] | None = None) -> None:
     """Enrol the glyphs in a quantity/silver box.
 
     Segment first: the count must equal ``len(text)`` and every character must be 0-9, so a
-    wrong sample writes nothing at all (``TemplateStore.add_glyph`` saves immediately).
+    wrong sample writes nothing at all (``TemplateStore.add_glyph`` saves immediately).  When
+    zero-gap segmentation found fewer segments than ``text`` has characters (glyphs touch), the
+    valley split is only accepted after ``confirm`` says yes; without a ``confirm`` this asks on
+    stdin, and a refusal writes nothing.  Clean single/gap-segmented samples never prompt.
     """
     if not text or any(ch not in "0123456789" for ch in text):
         raise EnrollError(f"只能录入 0-9 的数字（收到 {text!r}）")
-    segments = segment_glyphs(box, expected=len(text))
+    if confirm is None:
+        confirm = _stdin_confirm(input_fn or input)
+    try:
+        segments = segments_for_enrollment(box, text, confirm)
+    except ValueError as exc:
+        raise EnrollError(str(exc)) from exc
     if not segments:
         raise EnrollError("这个框里现在是空的，没有数字可以录入")
     if len(segments) != len(text):

@@ -10,7 +10,7 @@ from mhxy_trade.pricebook import PriceBook, PriceRow
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from tests.fakes import FakeClock, ScriptedGame
-from tests.helpers import crop_qty, crop_row, crop_silver, crop_slot
+from tests.helpers import crop_qty, crop_row, crop_silver, crop_slot, paste_glyphs
 
 # The Task 7 reference price table.
 BOOK = PriceBook([
@@ -101,30 +101,68 @@ def test_enroll_digits_success(tmp_path, fixture_frame):
     assert set(store.glyphs("qty")) == {"1"}
 
 
-def _touching_box(base, glyphs, *, x: int = 7, y: int = 4):
-    """Paste real glyphs left to right with a single foreground pixel joining each pair."""
-    box = base.copy()
-    for i, glyph in enumerate(glyphs):
-        if i:
-            box[y + glyph.shape[0] // 2, x] = (1, 1, 1)
-            x += 1
-        box[y:y + glyph.shape[0], x:x + glyph.shape[1]] = glyph
-        x += glyph.shape[1]
-    return box
+def _touching_box(base, glyphs):
+    return paste_glyphs(base, glyphs, gap=1, join=True)
 
 
-def test_enroll_digits_splits_touching_10(tmp_path, fixture_frame):
+def test_enroll_digits_splits_touching_10_after_confirmation(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
     zero = segment_glyphs(crop_silver(fixture_frame(2), "other"))[0]
     box = _touching_box(crop_qty(fixture_frame(1), "other", 0), [one, zero])
+    prompts = []
 
-    enroll_digits(box, store, "qty", "10")
+    enroll_digits(box, store, "qty", "10", input_fn=lambda prompt: prompts.append(prompt) or "y")
 
+    assert len(prompts) == 1
+    assert "检测到 1 段" in prompts[0] and "「10」" in prompts[0] and "切分列" in prompts[0]
     glyphs = store.glyphs("qty")
     assert set(glyphs) == {"1", "0"}
     assert np.array_equal(glyphs["1"], one)
     assert np.array_equal(glyphs["0"], zero)
+
+
+def test_enroll_digits_refuses_a_short_box_split_when_declined(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    box = paste_glyphs(crop_qty(fixture_frame(1), "other", 0), [one])
+    with pytest.raises(EnrollError) as exc:
+        enroll_digits(box, store, "qty", "10", input_fn=lambda _prompt: "n")
+    assert "未确认" in str(exc.value)
+    assert store.glyphs("qty") == {}
+
+
+def test_enroll_digits_writes_a_confirmed_short_box_split(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    box = paste_glyphs(crop_qty(fixture_frame(1), "other", 0), [one])
+    prompts = []
+    enroll_digits(box, store, "qty", "10",
+                  input_fn=lambda prompt: prompts.append(prompt) or "y")
+    assert "检测到 1 段" in prompts[0]
+    assert set(store.glyphs("qty")) == {"1", "0"}
+
+
+def test_enroll_digits_clean_10_does_not_prompt(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    zero = segment_glyphs(crop_silver(fixture_frame(2), "other"))[0]
+    box = paste_glyphs(crop_qty(fixture_frame(1), "other", 0), [one, zero],
+                       gap=2, join=False)
+    prompts = []
+    enroll_digits(box, store, "qty", "10",
+                  input_fn=lambda prompt: prompts.append(prompt) or "n")
+    assert prompts == []
+    assert set(store.glyphs("qty")) == {"1", "0"}
+
+
+def test_enroll_digits_clean_100_does_not_prompt(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    prompts = []
+    enroll_digits(crop_silver(fixture_frame(4), "own"), store, "silver", "100",
+                  input_fn=lambda prompt: prompts.append(prompt) or "n")
+    assert prompts == []
+    assert set(store.glyphs("silver")) == {"1", "0"}
 
 
 def _glyph(width: int):

@@ -61,10 +61,10 @@ def one_item_trade(tmp_path, fixture_frame):
         root = tmp_path / f"trade{made['n']}"
         store = TemplateStore(root / "store")
         store.add_icon("精魄灵石", crop_slot(fixture_frame(2), 0))
-        enroll_sample(store, "qty", "1", crop_qty(fixture_frame(2), "other", 0))
+        enroll_sample(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1")
         # Fixture 04's own box has a clean "100"; fixture 03's has the edit-box caret merged into the
         # last glyph, so its segments are not the three digits.
-        enroll_sample(store, "silver", "100", crop_silver(fixture_frame(4), "own"))
+        enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
 
         items, summons = trade_frames(fixture_frame)
         if not other_confirms:

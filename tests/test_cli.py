@@ -9,11 +9,12 @@ import pytest
 from mhxy_trade import cli as cli_module
 from mhxy_trade import winapi
 from mhxy_trade.cli import GameUnavailable, main
+from mhxy_trade.digits import segment_glyphs
 from mhxy_trade.imaging import save_png
-from mhxy_trade.layout import park_point
+from mhxy_trade.layout import park_point, qty_rect
 from mhxy_trade.templates import TemplateStore
 from tests.fakes import FakeClock, ScriptedGame
-from tests.helpers import crop_slot
+from tests.helpers import crop_qty, crop_silver, crop_slot, paste_glyphs
 
 GOOD = ("类别,名称,识别方式,变体,单价\n"
         "物品,材料甲,图标,,1000\n"
@@ -73,7 +74,7 @@ def complete_cfg(tmp_path, no_cap=False):
     return write_config(tmp_path, data_dir, caps=not no_cap)
 
 
-def cli(argv, game=None, clock=None):
+def cli(argv, game=None, clock=None, input_fn=None):
     """Run main() with output captured and a game factory that never touches the live game."""
     out = io.StringIO()
 
@@ -83,7 +84,7 @@ def cli(argv, game=None, clock=None):
         return game
 
     with redirect_stdout(out):
-        rc = main(argv, game_factory=factory, clock=clock or FakeClock())
+        rc = main(argv, game_factory=factory, clock=clock or FakeClock(), input_fn=input_fn)
     return rc, out.getvalue()
 
 
@@ -328,6 +329,37 @@ def test_cli_enroll_digits_parks_and_reads_the_qty_box(tmp_path, fixture_frame):
     assert rc == 0 and "qty" in out
     assert set(TemplateStore(tmp_path / "data").glyphs("qty")) == {"1"}
     assert game.actions[0] == ("move", *park_point())
+
+
+def _touching_qty_frame(fixture_frame):
+    frame = fixture_frame(1).copy()
+    rect = qty_rect("other", 0)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    zero = segment_glyphs(crop_silver(fixture_frame(2), "other"))[0]
+    box = paste_glyphs(crop_qty(fixture_frame(1), "other", 0), [one, zero])
+    frame[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w] = box
+    return frame
+
+
+def test_cli_enroll_digits_confirms_a_touching_split(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    args = ["enroll", "digits", "--config", str(cfg), "--font", "qty",
+            "--text", "10", "--box", "qty:0"]
+
+    declined = ScriptedGame()
+    declined.set_view_frames(items=_touching_qty_frame(fixture_frame))
+    prompts = []
+    rc, out = cli(args, game=declined,
+                  input_fn=lambda prompt: prompts.append(prompt) or "n")
+    assert rc == 2 and "未确认" in out
+    assert prompts and "检测到 1 段" in prompts[0] and "切分列" in prompts[0]
+    assert TemplateStore(tmp_path / "data").glyphs("qty") == {}
+
+    accepted = ScriptedGame()
+    accepted.set_view_frames(items=_touching_qty_frame(fixture_frame))
+    rc, out = cli(args, game=accepted, input_fn=lambda _prompt: "是")
+    assert rc == 0
+    assert set(TemplateStore(tmp_path / "data").glyphs("qty")) == {"1", "0"}
 
 
 def test_cli_enroll_variant_saves_template_and_screenshot(tmp_path, fixture_frame):

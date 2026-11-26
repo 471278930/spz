@@ -41,8 +41,8 @@ def enrolled(tmp_path, fixture_frame):
     f7 = fixture_frame(7)
     store.add_variant("魔兽要诀", "神佑复生",
                       variant_signature(text_mask(f7, find_tooltip(f7, 0))))
-    enroll_sample(store, "qty", "1", crop_qty(fixture_frame(2), "other", 0))
-    enroll_sample(store, "silver", "0", crop_silver(fixture_frame(2), "other"))
+    enroll_sample(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1")
+    enroll_sample(crop_silver(fixture_frame(2), "other"), store, "silver", "0")
     for i, name in enumerate(["大海龟", "树怪", "赌徒"]):
         store.add_summon(name, crop_row(fixture_frame(6), i))
 
@@ -229,7 +229,7 @@ def test_window_lost_aborts(enrolled, fixture_frame):
 def test_scripted_game_renders_typed_silver(tmp_path, fixture_frame):
     # Locks in the fake's type_digits behaviour that Task 10 will rely on.
     store = TemplateStore(tmp_path)
-    enroll_sample(store, "silver", "100", crop_silver(fixture_frame(4), "own"))
+    enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
     game = ScriptedGame(silver_glyphs=store.glyphs("silver"))
     game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
     game.type_digits("100")

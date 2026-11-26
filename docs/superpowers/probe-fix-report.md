@@ -586,43 +586,49 @@ $ python -m pytest -q
 现场问题：`python -m mhxy_trade enroll digits --font qty --text 10 --box qty:0` 报
 「框里有 1 个字形，但文字“10”是 2 个字符」。原因是 `1` 和 `0` 在某一列通过像素相连，
 不存在整列都是底色的间隙，`segment_glyphs` 只返回 1 段。CLI 走的是
-`mhxy_trade/enroll.py:74` 的 `enroll_digits`，不是只被测试使用的 `enroll_sample`，所以两处都改为
-传入 `expected=len(text)`。
+`mhxy_trade/enroll.py:79` 的 `enroll_digits`，不是只被测试使用的 `enroll_sample`；
+现在两处都通过 `segments_for_enrollment` 使用操作者给的字符数（`expected=len(text)`）。
 
 ### 算法
 
-- `mhxy_trade/digits.py:66` `_split_at_valleys(fg_columns, parts)`：在整体墨迹跨度上做区间 DP。
+- `mhxy_trade/digits.py:67` `_split_at_valleys(fg_columns, parts)`：在整体墨迹跨度上做区间 DP。
   切分列本身当作分隔符，不属于任何一侧，因此单像素接触列可以被干净地丢掉。主代价是
   `parts-1` 个切分列的墨迹像素总数；主代价相同时，次代价取各段宽度与平均宽度的平方偏差
   （即向均匀间距靠拢）。每个返回段必须非空且至少含一个前景像素；总列数不足 `2*parts-1` 时返回空。
-- `mhxy_trade/digits.py:159` `segment_glyphs(box, expected=None)`：
+- `mhxy_trade/digits.py:165` `segment_glyphs(box, expected=None)`：
   - `expected is None` 时完全保持原来的“整列都是底色”切分；
   - 先做零间隙切分；若段数已经 `>= expected`，原样返回（干净的 `100` 和“段数不匹配”仍走旧路径，
     不匹配仍由调用方的计数检查拒绝）；
   - 只有零间隙段数少于 `expected`（即有字形粘连）时，才在整体墨迹跨度上调用
     `_split_at_valleys`，每段再裁到自己的外接框；失败则回退到旧段，让计数检查报错。
-- `mhxy_trade/digits.py:247` `enroll_sample` 与 `mhxy_trade/enroll.py:74` `enroll_digits`
-  都传 `expected=len(text)`；计数检查仍在写任何字模之前执行，原子性不变。
-- `mhxy_trade/digits.py:229` `read_number`：仍先做零间隙切分。每段先尝试精确匹配；匹配不到时，
+- `mhxy_trade/digits.py:187` `segments_for_enrollment` 是两处录入的共同入口：
+  干净的零间隙样本原样返回、不提示；只有“零间隙段数少于 `len(text)`”发生粘连切分时才要求人工确认
+  （见下方 “Touching digit confirmation”）。`mhxy_trade/digits.py:284`
+  `enroll_sample(box, store, font, text, confirm=None)` 与 `mhxy_trade/enroll.py:79`
+  `enroll_digits(..., confirm=None, input_fn=None)` 都走这条路径；计数检查仍在写任何字模之前执行，
+  原子性不变。
+- `mhxy_trade/digits.py:266` `read_number`：仍先做零间隙切分。每段先尝试精确匹配；匹配不到时，
   把它当作一个连通墨迹跨度，在“局部墨迹极小列”（`col <= 左右邻列`）处递归二分，每侧裁到自己的
-  外接框后继续解析，最多 3 层（`_MAX_SPLIT_DEPTH = 3`，`digits.py:175`）。只有某一段恰好存在一个
+  外接框后继续解析，最多 3 层（`_MAX_SPLIT_DEPTH = 3`，`digits.py:212`）。只有某一段恰好存在一个
   有效切分时才接受；0 个或 >=2 个有效切分都返回 `unreadable`，绝不猜。所有段都解析成功且拼接结果
   是数字，才返回 `number`。
 
 ### 测试（全部用 fixtures 里的真实字模，不接触真实窗口/输入）
 
-- `tests/test_digits.py:70` `test_enroll_sample_splits_two_touching_glyphs`：把 qty 的 `1` 和
-  silver 的 `0` 粘贴在空白 qty 框内，中间只留 1 列并用 1 个前景像素连接（因此没有整列是底色）。
-  `enroll_sample(..., "10")` 切成 2 段，存下 `1`、`0`，且像素与源字模完全一致。
-- `tests/test_enroll.py:116` `test_enroll_digits_splits_touching_10`：同样构造，走 CLI 实际调用的
-  `enroll_digits(..., "qty", "10")`，验证现场报错路径已修复。
-- `tests/test_digits.py:84` `test_read_number_splits_two_touching_glyphs`：先用 fixture 04 的
+- `tests/test_digits.py:64` `test_enroll_sample_splits_two_touching_glyphs_after_confirmation`：
+  把 qty 的 `1` 和 silver 的 `0` 粘贴在空白 qty 框内，中间只留 1 列并用 1 个前景像素连接（因此没有
+  整列是底色）。`enroll_sample` 在人工确认后切成 2 段，存下 `1`、`0`，且像素与源字模完全一致。
+- `tests/test_enroll.py:108` `test_enroll_digits_splits_touching_10_after_confirmation`：同样构造，
+  走 CLI 实际调用的 `enroll_digits(..., "qty", "10", input_fn=...)`，验证现场报错路径已修复。
+- `tests/test_digits.py:131` `test_read_number_splits_two_touching_glyphs`：先用 fixture 04 的
   分离样本录入 `1`、`0`，再读取 `1` 与 `0` 单像素接触的框，得到 `NumberRead("number", 10)`。
-- `tests/test_digits.py:93` `test_read_number_rejects_a_segment_with_two_valid_splits`：
+- `tests/test_digits.py:140` `test_read_number_rejects_a_segment_with_two_valid_splits`：
   `0 1 0` 单像素粘连，两个接缝都能切出有效解析；结果必须是 `unreadable`。
-- `tests/test_digits.py:104` `test_read_number_rejects_a_touching_span_needing_more_than_three_levels`：
+- `tests/test_digits.py:151` `test_read_number_rejects_a_touching_span_needing_more_than_three_levels`：
   9 个真实字形单像素粘连成一个跨度，无法在 3 层内完整解析（同时也会命中多切分保守拒绝）；
   结果 `unreadable`。
+- `tests/test_digits.py:161` `test_every_touching_01_sequence_is_unreadable_or_numerically_correct`：
+  遍历所有长度 1-5 的 `{0,1}` 序列（62 个）并单像素粘连；每个结果要么 `unreadable`，要么数值正确。
 - 原有的干净间隙测试（`100`、单字形、空白、光标导致的 unreadable、长度不匹配）全部保持通过。
 
 ### 命令与输出
@@ -648,6 +654,75 @@ $ python -m pytest -q
 - 建议用真实 `10` 框补一张截图后，重跑
   `python -m mhxy_trade enroll digits --font qty --text 10 --box qty:0`，再读取一个真实的数量框
   确认 `read_number` 返回 `number, 10`。
-- 按“出现多于一个有效切分即 unreadable”的严格规则，3 个及以上字形全部粘连成一个跨度时会被拒绝
-  （例如 `100` 全部单像素粘连）。这是“绝不猜”的安全取舍；是否需要放宽需现场确认。
+- 读取遵循“恰好一个有效切分才接受”的规则：2 字和 4 字全粘连（如 `10`、`1001`）可能因唯一的平衡
+  切分而成功；3 字和 5 字全粘连（如 `100`、`10010`）会因存在多个有效切分而 `unreadable`。属性测试
+  覆盖了全部 62 个长度 1-5 的 `{0,1}` 序列，未发现错误数字。
 - 未新增依赖；未改 margin 裁剪、背景色选择或 `blank` 语义；所有消息仍为中文。
+
+
+## Touching digit confirmation
+
+### 问题（评审 Medium）
+
+当 `len(text)` 大于框内真实字形数时，`_split_at_valleys` 会强行把跨度切成 `len(text)` 段，计数检查
+因此必然通过。实测：qty 框里只有 `1`，`enroll_digits(..., "10")` 不报错，把 `1` 的残片存成
+`1`（1×1 裁剪）和 `0`（10×2 裁剪），属于静默错录，违反 `mhxy_trade/enroll.py:1-7` 的
+“绝不静默写入字模”约定。
+
+### 修复
+
+- `mhxy_trade/digits.py:187` `segments_for_enrollment(box, text, confirm=None)` 成为两处录入的共同入口：
+  - 先做零间隙切分；只要零间隙段数 `>= len(text)`（干净的单个/带间隙样本）就原样返回，绝不提示；
+  - 只有零间隙段数少于 `len(text)`、且 `_valley_segments` 确实切出 `len(text)` 段时才要求确认；
+  - `confirm is None` → `ValueError("框内字形粘连，无法自动确认位数；请交互运行时确认")`；
+  - `confirm(prompt)` 返回 False → `ValueError("未确认字形粘连切分，没有录入任何字模")`；
+  - 两种情况都在任何 `add_glyph` 之前抛出，store 保持不变；
+  - prompt 含切分前检测到的段数、操作者给的 `text`、切分列（trimmed interior 的绝对列号），
+    并以 `[y/N]: ` 结尾。
+- `mhxy_trade/digits.py:284` `enroll_sample(box, store, font, text, confirm=None)`：参数顺序改为
+  与 `enroll_digits`、`read_number` 一致的 box-first；未确认时抛 `ValueError`。
+- `mhxy_trade/enroll.py:79` `enroll_digits(..., confirm=None, input_fn=None)`：默认 confirm 用
+  `input_fn or input` 打印并读入一行；`y`/`yes`/`是` 为 True，EOF/OSError 或其它答案为 False。
+  被拒时转成 `EnrollError`，CLI 仍以中文「录入失败：…」退出。
+- `mhxy_trade/cli.py:386` `_cmd_enroll_digits` 把 `input_fn` 传入；`cli.py:464`
+  `main(..., input_fn=None)` 允许测试/非交互调用注入 stdin 实现。
+
+### 测试
+
+- `tests/test_digits.py:81` `test_enroll_sample_refuses_a_short_box_without_confirmation`：
+  框里只有 `1`、`text="10"`、`confirm=None` → `ValueError`，store 为空。
+- `tests/test_digits.py:93` `test_enroll_sample_refuses_a_rejected_short_box_split`：
+  `confirm=False` → `ValueError`，store 为空。
+- `tests/test_digits.py:103` `test_enroll_sample_confirmed_short_box_is_the_human_verified_path`：
+  `confirm=True` → 写入（明确记录为人工确认路径）。
+- `tests/test_digits.py:111` / `:122`：干净的 `10` 和 `100` 不调用 confirm；
+  `tests/test_enroll.py:146` / `:159`：`enroll_digits` 同样不提示。
+- `tests/test_enroll.py:125` `test_enroll_digits_refuses_a_short_box_split_when_declined`：
+  `input_fn` 返回 `n` → `EnrollError`，store 为空。
+- `tests/test_enroll.py:135` `test_enroll_digits_writes_a_confirmed_short_box_split`：
+  `input_fn` 返回 `y` → 写入。
+- `tests/test_cli.py:344` `test_cli_enroll_digits_confirms_a_touching_split`：
+  注入 `input_fn` 返回 `n` → 退出码 2、无字模；返回 `是` → 退出码 0、存入 `1`/`0`；
+  prompt 含「检测到 1 段」和「切分列」。
+- 读取行为不变（仍只接受唯一有效切分）。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_digits.py tests/test_enroll.py tests/test_cli.py tests/test_reader.py tests/test_runner.py -q
+133 passed in 17.29s
+```
+
+```text
+$ python -m pytest -q
+404 passed in 20.97s
+```
+
+### 说明与仍需现场确认
+
+- 本次只改了录入确认路径与测试；未新增依赖，未改 margin/背景/blank 语义，未接触真实窗口或输入。
+- 真实 `10` 框的截图仍未提供；qty 字体的 `0` 仍用 silver `0` 像素模拟。现场确认项同上一节：
+  真实接触列是否是最低墨迹列、qty `0` 的列分布、以及
+  `enroll digits --font qty --text 10 --box qty:0` 在真实画面下的切分位置。
+- 人工确认只能防止“操作者把位数说错”；确认框内容会明确显示切分前列数、目标数字和切分列，
+  操作者需要自己核对交易框。

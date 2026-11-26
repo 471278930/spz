@@ -10,6 +10,7 @@ each glyph is cropped to its own bounding box, so templates do not depend on pos
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -135,25 +136,30 @@ def _crop_part(inner: Image, fg: np.ndarray, start: int, end: int) -> Image | No
     return inner[y0:y1, x0:x1].copy()
 
 
-def _valley_segments(box: Image, expected: int) -> list[Image]:
-    """Split the overall ink span into ``expected`` glyphs when zero-gap segmentation is short."""
+def _valley_segments(box: Image, expected: int) -> tuple[list[Image], tuple[int, ...]]:
+    """Split the overall ink span into ``expected`` glyphs when zero-gap segmentation is short.
+
+    Returns the glyph crops and the absolute cut columns (relative to the trimmed interior), or
+    ``([], ())`` when the span cannot be split into exactly ``expected`` non-empty glyphs.
+    """
     inner = _interior(box)
     fg = _foreground(inner)
     ink = np.flatnonzero(fg.any(axis=0))
     if len(ink) == 0:
-        return []
+        return [], ()
     span_start, span_end = int(ink[0]), int(ink[-1]) + 1
     counts = fg[:, span_start:span_end].sum(axis=0)
     ranges = _split_at_valleys(counts, expected)
     if len(ranges) != expected:
-        return []
+        return [], ()
+    cuts = tuple(span_start + end for _, end in ranges[:-1])
     out: list[Image] = []
     for start, end in ranges:
         part = _crop_part(inner, fg, span_start + start, span_start + end)
         if part is None:
-            return []
+            return [], ()
         out.append(part)
-    return out
+    return out, cuts
 
 
 def segment_glyphs(box: Image, expected: int | None = None) -> list[Image]:
@@ -168,8 +174,39 @@ def segment_glyphs(box: Image, expected: int | None = None) -> list[Image]:
     segs = _segments(box)
     if expected is None or expected <= 0 or len(segs) >= expected:
         return segs
-    split = _valley_segments(box, expected)
+    split, _ = _valley_segments(box, expected)
     return split if len(split) == expected else segs
+
+
+def _split_prompt(text: str, zero_gap_count: int, cuts: tuple[int, ...]) -> str:
+    cut_text = "、".join(str(cut) for cut in cuts)
+    return (f"框内字形粘连：检测到 {zero_gap_count} 段，按「{text}」切成 {len(text)} 段"
+            f"（切分列：{cut_text}）。请确认交易框里显示的数字确实是 {text} [y/N]: ")
+
+
+def segments_for_enrollment(box: Image, text: str,
+                            confirm: Callable[[str], bool] | None = None) -> list[Image]:
+    """Segments for enrollment; valley splitting requires explicit human confirmation.
+
+    ``text`` is the operator-provided number.  Zero-gap segmentation is used whenever it already
+    has at least as many segments as ``text`` has characters, so clean single/gap-segmented boxes
+    never prompt.  When glyphs touch (zero-gap produced fewer segments) the span is split, but
+    only after ``confirm`` accepts the described split; if no ``confirm`` is supplied or it
+    returns False, ValueError is raised before anything is written.  Cut columns are absolute
+    indexes in the trimmed interior.
+    """
+    zero_gap = _segments(box)
+    if not text or len(zero_gap) >= len(text) or not zero_gap:
+        return zero_gap
+    split, cuts = _valley_segments(box, len(text))
+    if len(split) != len(text):
+        return zero_gap
+    if cuts:
+        if confirm is None:
+            raise ValueError("框内字形粘连，无法自动确认位数；请交互运行时确认")
+        if not confirm(_split_prompt(text, len(zero_gap), cuts)):
+            raise ValueError("未确认字形粘连切分，没有录入任何字模")
+    return split
 
 
 _MAX_SPLIT_DEPTH = 3
@@ -244,8 +281,9 @@ def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
     return NumberRead("number", int(text))
 
 
-def enroll_sample(store: TemplateStore, font: Font, text: str, box: Image) -> None:
-    segs = segment_glyphs(box, expected=len(text))
+def enroll_sample(box: Image, store: TemplateStore, font: Font, text: str,
+                  confirm: Callable[[str], bool] | None = None) -> None:
+    segs = segments_for_enrollment(box, text, confirm)
     if len(segs) != len(text):
         raise ValueError(f"sample has {len(segs)} glyphs but text {text!r} has {len(text)}")
     for ch, seg in zip(text, segs):

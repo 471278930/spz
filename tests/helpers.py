@@ -30,6 +30,24 @@ def blank(frame: Image) -> Image:
     return out
 
 
+def paste_glyphs(base: Image, glyphs: list[Image], *, gap: int = 1, join: bool = True,
+                 x: int = 7, y: int = 4) -> Image:
+    """Paste real glyph crops left to right; ``join`` puts one foreground pixel in the gap.
+
+    With ``gap=1, join=True`` the glyphs touch through a single pixel, so no column between them
+    is all background.  ``gap=2, join=False`` leaves a clean two-column gap.
+    """
+    box = base.copy()
+    for i, glyph in enumerate(glyphs):
+        if i:
+            x += gap
+            if join:
+                box[y + glyph.shape[0] // 2, x - gap] = (1, 1, 1)
+        box[y:y + glyph.shape[0], x:x + glyph.shape[1]] = glyph
+        x += glyph.shape[1]
+    return box
+
+
 def to_client(rect_in_screenshot_coords: Rect) -> Rect:
     ox, oy = SCREENSHOT_CLIENT_ORIGIN
     r = rect_in_screenshot_coords

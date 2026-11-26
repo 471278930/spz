@@ -383,7 +383,7 @@ def _parse_box(box: str) -> tuple[str, int | None]:
     raise _CliError("--box 只能是 qty:0、qty:1、qty:2 或 silver")
 
 
-def _cmd_enroll_digits(args, *, game_factory, clock, **_kwargs) -> int:
+def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -> int:
     cfg = _load_config(args.config)
     store = _load_store(cfg)
     if args.font not in ("qty", "silver"):
@@ -398,7 +398,7 @@ def _cmd_enroll_digits(args, *, game_factory, clock, **_kwargs) -> int:
         box = qty_rect("other", index).crop(frame).copy()
     else:
         box = silver_rect("own").crop(frame).copy()
-    enroll_digits(box, store, args.font, args.text)
+    enroll_digits(box, store, args.font, args.text, input_fn=input_fn)
     print(f"已录入 {args.font} 字模：{args.text}")
     return 0
 
@@ -463,7 +463,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, game_factory: Callable[[], Game] | None = None,
          hotkey_factory: Callable[[str, threading.Event], object] | None = None,
-         clock: Clock | None = None) -> int:
+         clock: Clock | None = None,
+         input_fn: Callable[[str], str] | None = None) -> int:
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -473,7 +474,7 @@ def main(argv: Sequence[str] | None = None, *, game_factory: Callable[[], Game] 
 
     try:
         return int(args.handler(args, game_factory=game_factory, hotkey_factory=hotkey_factory,
-                                clock=clock))
+                                clock=clock, input_fn=input_fn))
     except _CliError as exc:
         print(str(exc))
         return 2
