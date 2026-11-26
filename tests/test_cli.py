@@ -362,6 +362,38 @@ def test_cli_enroll_digits_confirms_a_touching_split(tmp_path, fixture_frame):
     assert set(TemplateStore(tmp_path / "data").glyphs("qty")) == {"1", "0"}
 
 
+def test_cli_enroll_digits_stops_when_window_leaves_during_poll(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+
+    class LosingWindowGame(ScriptedGame):
+        """window_ok() turns false on the second check after the first captured frame."""
+
+        def __init__(self):
+            super().__init__()
+            self._captured = 0
+            self._checks_after_capture = 0
+
+        def capture(self):
+            image = super().capture()
+            self._captured += 1
+            return image
+
+        def window_ok(self):
+            if self._captured:
+                self._checks_after_capture += 1
+                if self._checks_after_capture >= 2:
+                    return False
+            return super().window_ok()
+
+    game = LosingWindowGame()
+    game.set_view_frames(items=_touching_qty_frame(fixture_frame))
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "qty",
+                   "--text", "10", "--box", "qty:0"], game=game,
+                  input_fn=lambda _prompt: "y")
+    assert rc == 2 and "操作失败" in out
+    assert TemplateStore(tmp_path / "data").glyphs("qty") == {}
+
+
 def test_cli_enroll_variant_saves_template_and_screenshot(tmp_path, fixture_frame):
     cfg = cfg_with_table(tmp_path)
     frame = fixture_frame(7)
@@ -432,7 +464,9 @@ def test_live_enroll_waits_for_foreground_then_proceeds(kind, args, tmp_path, fi
 
     text = out.getvalue()
     assert rc == 0
-    assert game.polls == 3                 # two not-ready polls, then ready
+    # Two not-ready polls, then ready; the digits command checks the window once more right
+    # before its first captured frame (the polling guard).
+    assert game.polls == (4 if kind == "digits" else 3)
     assert clock.now() >= 0.4              # the wait advanced the fake clock by two polls
     assert text.count(winapi.foreground_hint(10)) == 1
     assert base.actions                    # the enroll proceeded after the wait

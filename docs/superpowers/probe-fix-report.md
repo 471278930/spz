@@ -884,3 +884,22 @@ $ python -m pytest tests/test_enroll.py tests/test_digits.py tests/test_cli.py -
 $ python -m pytest -q
 416 passed in 23.16s
 ```
+
+## Enrol polling foreground guard
+
+录入数字时现在会在 `step_timeout_s` 内反复截屏，若期间游戏窗口失去前台或关闭，遮挡后的画面
+不能成为字模。
+
+- `mhxy_trade/cli.py:27` 引入 `GameWindowNotReady`；`mhxy_trade/cli.py:398-405` 的
+  `capture_box()` 在每次 `game.capture()` 之前先检查 `game.window_ok()`，不就绪即抛出
+  `winapi.GameWindowNotReady`（中文消息），由 `main()` 既有的 `RuntimeError` 分支映射为
+  “操作失败”/退出码 2，且不写入任何字模。
+- 测试 `tests/test_cli.py::test_cli_enroll_digits_stops_when_window_leaves_during_poll`：
+  假游戏在第一帧之后的第二次前台检查变为不就绪，录入中止、退出码 2、模板库为空。
+- 同时更新 `test_live_enroll_waits_for_foreground_then_proceeds` 的轮询计数：数字录入新增一次
+  截屏前的前台检查。
+
+```text
+$ python -m pytest tests/test_cli.py -q
+36 passed in 1.37s
+```

@@ -24,8 +24,8 @@ from .pricebook import PriceBook, PriceBookError
 from .reader import TradeReader
 from .runner import TradeRunner
 from .templates import TemplateStore
-from .winapi import (ElevationMismatch, LiveGame, check_input_elevation, find_game_windows,
-                     foreground_hint, wait_for_foreground)
+from .winapi import (ElevationMismatch, GameWindowNotReady, LiveGame, check_input_elevation,
+                     find_game_windows, foreground_hint, wait_for_foreground)
 
 PRICE_FILE = "price.csv"
 MODES = ("observe", "fill", "auto")
@@ -396,6 +396,11 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
 
     def capture_box():
+        # The poll can run for step_timeout_s; the window may lose the foreground or vanish in
+        # the meantime, and an occluded frame must never become a template.
+        if not game.window_ok():
+            raise GameWindowNotReady(
+                "录入过程中游戏窗口离开了最前或已关闭；已停止，没有录入任何字模")
         return rect.crop(game.capture()).copy()
 
     enroll_digits(capture_box, store, args.font, args.text, input_fn=input_fn,
