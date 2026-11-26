@@ -372,13 +372,75 @@ def test_enroll_live_path_refuses_without_input_on_elevation_mismatch(
     assert game.actions == []    # no input
 
 
+@pytest.mark.parametrize("kind,args", [
+    pytest.param("item", ["enroll", "item", "材料甲", "--slot", "0"], id="item"),
+    pytest.param("summon", ["enroll", "summon", "召唤兽甲", "--row", "0"], id="summon"),
+    pytest.param("variant", ["enroll", "variant", "魔兽要诀", "技能甲", "--slot", "0"], id="variant"),
+    pytest.param("digits", ["enroll", "digits", "--font", "qty", "--text", "1",
+                            "--box", "qty:0"], id="digits"),
+])
+def test_live_enroll_waits_for_foreground_then_proceeds(kind, args, tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    base = ScriptedGame()
+    if kind == "item":
+        base.set_view_frames(items=fixture_frame(2))
+    elif kind == "summon":
+        base.set_view_frames(items=fixture_frame(6))
+    elif kind == "variant":
+        frame = fixture_frame(7)
+        TemplateStore(tmp_path / "data").add_icon("魔兽要诀", crop_slot(frame, 0))
+        base.set_view_frames(items=frame)
+    else:  # digits
+        base.set_view_frames(items=fixture_frame(2))
+    game = _ForegroundAfter(base, ready_after=2)
+    clock = FakeClock()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main([*args, "--config", str(cfg)], game_factory=lambda: game, clock=clock)
+
+    text = out.getvalue()
+    assert rc == 0
+    assert game.polls == 3                 # two not-ready polls, then ready
+    assert clock.now() >= 0.4              # the wait advanced the fake clock by two polls
+    assert text.count(winapi.foreground_hint(10)) == 1
+    assert base.actions                    # the enroll proceeded after the wait
+
+
+@pytest.mark.parametrize("kind,args", [
+    pytest.param("item", ["enroll", "item", "材料甲", "--slot", "0"], id="item"),
+    pytest.param("summon", ["enroll", "summon", "召唤兽甲", "--row", "0"], id="summon"),
+    pytest.param("variant", ["enroll", "variant", "魔兽要诀", "技能甲", "--slot", "0"], id="variant"),
+    pytest.param("digits", ["enroll", "digits", "--font", "qty", "--text", "1",
+                            "--box", "qty:0"], id="digits"),
+])
+def test_live_enroll_times_out_without_input(kind, args, tmp_path):
+    cfg = cfg_with_table(tmp_path)
+    base = ScriptedGame()
+    game = _ForegroundAfter(base, ready_after=None)
+    clock = FakeClock()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main([*args, "--config", str(cfg)], game_factory=lambda: game, clock=clock)
+
+    text = out.getvalue()
+    assert rc == 2
+    assert "未执行录入" in text
+    assert _has_chinese(text)
+    assert text.count(winapi.foreground_hint(10)) == 1
+    assert clock.now() >= 10               # the configured timeout was honoured
+    assert base.actions == []              # no input
+    assert base.calls == []                # no capture, no move
+
+
 def test_enroll_from_png_needs_no_game_and_no_elevation_check(
         tmp_path, monkeypatch, fixture_frame):
     cfg = cfg_with_table(tmp_path)
     png = tmp_path / "icon.png"
     save_png(crop_slot(fixture_frame(2), 0), png)
     checked = []
+    waits = []
     monkeypatch.setattr(cli_module, "check_input_elevation", lambda pid: checked.append(pid))
+    monkeypatch.setattr(cli_module, "wait_for_foreground", lambda *a, **k: waits.append(1))
 
     # game=None makes the factory raise: this path must never open the game.
     rc, out = cli(["enroll", "item", "材料甲", "--config", str(cfg),
@@ -386,3 +448,4 @@ def test_enroll_from_png_needs_no_game_and_no_elevation_check(
 
     assert rc == 0 and "材料甲" in out
     assert checked == []
+    assert waits == []                     # never waits for the game foreground

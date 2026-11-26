@@ -27,8 +27,9 @@ def game(monkeypatch):
 ])
 def test_input_refused_when_window_not_ok(monkeypatch, sent, game, action):
     monkeypatch.setattr(LiveGame, "window_ok", lambda self: False)
-    with pytest.raises(GameWindowNotReady):
+    with pytest.raises(GameWindowNotReady) as excinfo:
         action(game)
+    assert str(excinfo.value) == "游戏窗口不可见或不在最前，未发送任何输入"
     assert sent == []
 
 
@@ -63,8 +64,9 @@ def test_click_releases_button_when_window_lost_between_down_and_up(monkeypatch,
     answers = iter([True, True, False])
     monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
     monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    with pytest.raises(GameWindowNotReady):
+    with pytest.raises(GameWindowNotReady) as excinfo:
         game.click(5, 5)
+    assert "离开了最前" in str(excinfo.value) and "未再发送任何输入" in str(excinfo.value)
     assert len(sent) == 3  # move, mouse-down, release mouse-up
     released = sent[-1][0]
     assert released.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP
@@ -79,8 +81,9 @@ def test_client_rect_zero_raises(monkeypatch):
             return 1
 
     monkeypatch.setattr(winapi, "_user32", FakeUser32())
-    with pytest.raises(GameWindowNotReady):
+    with pytest.raises(GameWindowNotReady) as excinfo:
         winapi._client_rect_screen(123)
+    assert str(excinfo.value) == "游戏窗口的客户区为空（0x0）"
 
 
 def test_client_rect_api_failure_raises(monkeypatch):
@@ -92,8 +95,9 @@ def test_client_rect_api_failure_raises(monkeypatch):
             return 0
 
     monkeypatch.setattr(winapi, "_user32", FakeUser32())
-    with pytest.raises(GameWindowNotReady):
+    with pytest.raises(GameWindowNotReady) as excinfo:
         winapi._client_rect_screen(123)
+    assert str(excinfo.value) == "无法读取游戏窗口的客户区位置"
 
 
 class _ForegroundAfter:

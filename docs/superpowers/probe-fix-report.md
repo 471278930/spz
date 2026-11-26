@@ -572,3 +572,10 @@ $ python -m pytest -q
 
 
 
+
+## Enroll foreground wait
+
+- 录入命令（item / summon / variant / digits）现在与 run 一样，在调用任何游戏接口前等待游戏窗口到最前
+  （读取 `cfg.foreground_wait_s`，默认 10 秒），超时则以退出码 2 和中文提示「……未执行录入……」结束，不发送任何输入。
+- `--from-png` 路径不等待、不访问游戏窗口；`run` 的前台等待行为（可由停止热键取消）保持不变。
+- `mhxy_trade/winapi.py` 中面向用户的异常文本（窗口未就绪、客户区、SendInput、鼠标按下/松开等）全部改为中文。

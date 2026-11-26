@@ -212,12 +212,26 @@ def _game_window_pid(game: Game) -> int | None:
     return pid if isinstance(pid, int) else None
 
 
-def _require_input_game(game_factory: Callable[[], Game] | None) -> Game:
-    """Open the game and refuse when UIPI would drop this process's synthetic input."""
+def _require_input_game(game_factory: Callable[[], Game] | None,
+                        cfg: Config | None = None, clock: Clock | None = None) -> Game:
+    """Open the game and refuse when UIPI would drop this process's synthetic input.
+
+    When ``cfg`` is given, also wait up to ``cfg.foreground_wait_s`` for the game window to come
+    to the front (the operator started this from a terminal, so the terminal owns the foreground).
+    The enroll commands use this; ``run`` waits separately so its stop hotkey can cancel the wait.
+    """
     game = _require_game(game_factory)
     pid = _game_window_pid(game)
     if pid is not None:
         check_input_elevation(pid)
+    if cfg is not None:
+        ready = wait_for_foreground(
+            game, cfg.foreground_wait_s, clock,
+            on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s)))
+        if not ready:
+            raise _CliError(
+                f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，未执行录入。"
+                "请点击游戏窗口使其位于最前后再试。")
     return game
 
 
@@ -310,8 +324,8 @@ def _cmd_enroll_item(args, *, game_factory, clock, **_kwargs) -> int:
         icon = _load_png(Path(args.from_png))
     else:
         slot = _slot_index(args.slot, "slot")
-        game = _require_input_game(game_factory)
         clock = clock or _SystemClock()
+        game = _require_input_game(game_factory, cfg, clock)
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
         icon = slot_rect("other", slot).crop(game.capture()).copy()
@@ -330,8 +344,8 @@ def _cmd_enroll_summon(args, *, game_factory, clock, **_kwargs) -> int:
         row = _load_png(Path(args.from_png))
     else:
         index = _slot_index(args.row, "row")
-        game = _require_input_game(game_factory)
         clock = clock or _SystemClock()
+        game = _require_input_game(game_factory, cfg, clock)
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
         row = summon_row_rect("other", index).crop(game.capture()).copy()
@@ -345,8 +359,8 @@ def _cmd_enroll_variant(args, *, game_factory, clock, **_kwargs) -> int:
     book = _load_book(cfg)
     store = _load_store(cfg)
     slot = _slot_index(args.slot, "slot")
-    game = _require_input_game(game_factory)
     clock = clock or _SystemClock()
+    game = _require_input_game(game_factory, cfg, clock)
     out_dir = Path(args.out_dir) if args.out_dir is not None else cfg.data_dir
     lines = cfg.tooltip_lines.get(args.item, (0, -1))
     image_path = enroll_variant(game, store, book, args.item, args.variant, slot, out_dir,
@@ -375,8 +389,8 @@ def _cmd_enroll_digits(args, *, game_factory, clock, **_kwargs) -> int:
     if args.font not in ("qty", "silver"):
         raise _CliError("--font 只能是 qty 或 silver")
     kind, index = _parse_box(args.box)
-    game = _require_input_game(game_factory)
     clock = clock or _SystemClock()
+    game = _require_input_game(game_factory, cfg, clock)
     game.move_to(*park_point())
     _pause(clock, cfg.settle_s)
     frame = game.capture()

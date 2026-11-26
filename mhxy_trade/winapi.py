@@ -170,10 +170,10 @@ def _client_rect_screen(hwnd: int) -> Rect:
     rc = wintypes.RECT()
     pt = wintypes.POINT(0, 0)
     if not _user32.GetClientRect(hwnd, ctypes.byref(rc)) or not _user32.ClientToScreen(hwnd, ctypes.byref(pt)):
-        raise GameWindowNotReady("cannot read the window client rect")
+        raise GameWindowNotReady("无法读取游戏窗口的客户区位置")
     w, h = rc.right - rc.left, rc.bottom - rc.top
     if w <= 0 or h <= 0:
-        raise GameWindowNotReady(f"window client area is empty ({w}x{h})")
+        raise GameWindowNotReady(f"游戏窗口的客户区为空（{w}x{h}）")
     return Rect(pt.x, pt.y, w, h)
 
 
@@ -222,7 +222,7 @@ def _capture_printwindow(win: GameWindow) -> Image:
     old = gdi32.SelectObject(mem_dc, bmp)
     try:
         if not _user32.PrintWindow(win.hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
-            raise OSError("PrintWindow failed")
+            raise OSError("PrintWindow 截图失败")
 
         class BITMAPINFOHEADER(ctypes.Structure):
             _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
@@ -234,7 +234,7 @@ def _capture_printwindow(win: GameWindow) -> Image:
         bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
         buf = ctypes.create_string_buffer(w * h * 4)
         if not gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
-            raise OSError("GetDIBits failed")
+            raise OSError("GetDIBits 读取截图数据失败")
         bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
         return np.ascontiguousarray(bgra[:, :, 2::-1])
     finally:
@@ -249,7 +249,7 @@ def capture_client(win: GameWindow, method: Literal["grab", "printwindow"]) -> I
         return _capture_grab(win)
     if method == "printwindow":
         return _capture_printwindow(win)
-    raise ValueError(f"unknown capture method: {method!r}")
+    raise ValueError(f"未知的截图方式：{method!r}")
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -274,7 +274,7 @@ class _INPUT(ctypes.Structure):
 def _send(*inputs: _INPUT) -> None:
     arr = (_INPUT * len(inputs))(*inputs)
     if _user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)) != len(inputs):
-        raise OSError("SendInput failed")
+        raise OSError("发送模拟输入失败（SendInput）")
 
 
 def _mouse(flags: int, dx: int = 0, dy: int = 0) -> _INPUT:
@@ -297,7 +297,7 @@ class LiveGame:
     @staticmethod
     def validate_digits(text: str) -> None:
         if not text or any(ch not in "0123456789" for ch in text):
-            raise ValueError(f"only digits 0-9 are allowed, got {text!r}")
+            raise ValueError(f"只允许 0-9 的数字，收到 {text!r}")
 
     def _client(self) -> Rect:
         return _client_rect_screen(self.win.hwnd)
@@ -313,7 +313,7 @@ class LiveGame:
 
     def _require_ready(self) -> None:
         if not self.window_ok():
-            raise GameWindowNotReady("game window is not visible/foreground; no input sent")
+            raise GameWindowNotReady("游戏窗口不可见或不在最前，未发送任何输入")
 
     def _abs_move(self, x: int, y: int) -> _INPUT:
         c = self._client()
@@ -341,8 +341,8 @@ class LiveGame:
             # Never leave the left button held: release it first, then fail closed.
             _send(_mouse(_MOUSEEVENTF_LEFTUP))
             raise GameWindowNotReady(
-                "game window left the foreground between mouse-down and mouse-up; "
-                "the button was released and no further input was sent")
+                "游戏窗口在按下与松开鼠标左键之间离开了最前；"
+                "左键已松开，未再发送任何输入")
         _send(_mouse(_MOUSEEVENTF_LEFTUP))
 
     def type_digits(self, text: str) -> None:
