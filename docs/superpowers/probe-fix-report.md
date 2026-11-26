@@ -170,3 +170,48 @@ $ python -m pytest -q
 
 - 除上述两项外未改行为：所有输入守卫仍在每次 click / type / move 前检查 `window_ok()`。
 - 现场复验步骤与上文相同（重跑 `tools/probe.py`，再执行 Task 13）。
+
+## Probe region fix
+
+现场探测两次失败（`docs/superpowers/probe-report.md`）：四个按钮在原点 `(0, 0)` 处逐字节一致（差异 0），
+但 `tools/probe.py` 手写的 `title_band` 矩形 `Rect(107, 70, 500, 20)` 右边到达交易框右缘（x≈602–614），
+那里是半透明边缘、透出动态游戏场景，即使交易窗口完整存在也会有约 12 像素差异，导致闸门误判失败。
+生产代码早已使用更安全的 `layout._TITLE_BAND = (110, 71, 493, 19)`（`layout.title_band_rect()`），
+刻意避开会露出场景的圆角。
+
+### 变更
+
+- `tools/probe.py:19` 引入 `from mhxy_trade import layout`。
+- `tools/probe.py:24-33` 删除手写的五个 `Rect`，`REGIONS` 改为直接调用生产布局：
+  `layout.title_band_rect()`、`layout.tab_rect("items")`、`layout.tab_rect("summons")`、
+  `layout.trade_button_rect()`、`layout.cancel_button_rect()`；报告标签保持不变
+  （title_band / btn_items / btn_summons / btn_trade / btn_cancel）。
+  `layout` 返回客户区坐标；客户区即参考截图（`SCREENSHOT_CLIENT_ORIGIN == (0, 0)`），故也等于截图坐标。
+- `tools/probe.py:74-75` 中文说明改为「静态区域正好是程序运行时使用的五个区域……」，
+  并明确排除对方姓名/等级文字、游戏场景和交易框半透明边缘。
+- 未改动 layout、ui_state、assets 或任何运行时行为。
+- 导入 `tools.probe` 不会在导入期接触窗口：`mhxy_trade.winapi` 仅在 `main()` 内导入；已用
+  `python -c "import tools.probe, sys; print('winapi loaded:', 'mhxy_trade.winapi' in sys.modules)"`
+  验证输出 `winapi loaded: False`，因此 `REGIONS` 可安全留在模块级。
+
+### 覆盖测试
+
+- 新增 `tests/test_probe_regions.py:7` `test_probe_regions_are_the_layout_regions`：
+  断言 `tools.probe.REGIONS` 精确等于由上述五个 `layout` 调用构成的字典，防止 probe 再次与生产漂移。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_probe_regions.py -q
+1 passed in 0.03s
+```
+
+```text
+$ python -m pytest -q
+348 passed in 17.32s
+```
+
+### 用户需要现场复验
+
+- 重跑 `python tools/probe.py`（保持交易窗口打开、游戏窗口在最前）。预期四个按钮仍为差异 0、原点 `(0, 0)`，
+  且 `title_band` 现在应为差异 0 并精确匹配，`(c) grab 静态区域差异为 0: 是`；闸门通过后继续点击阶段验证。

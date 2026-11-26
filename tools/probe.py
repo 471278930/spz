@@ -16,18 +16,20 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from mhxy_trade import layout  # noqa: E402
 from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
 from mhxy_trade.layout import CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN  # noqa: E402
 from mhxy_trade.model import Rect  # noqa: E402
 
-# Seed rectangles in screenshot coordinates (reference screenshot 01).  The client area is exactly
-# the screenshot, so these are also the client-area coordinates (SCREENSHOT_CLIENT_ORIGIN is (0, 0)).
+# The five static regions are the product's own layout rects, so the probe cannot drift from what the program
+# checks at run time.  layout returns client-area coordinates; the client area is exactly the reference screenshot
+# (SCREENSHOT_CLIENT_ORIGIN is (0, 0)), so they are also screenshot coordinates.
 REGIONS = {
-    "title_band": Rect(107, 70, 500, 20),
-    "btn_items": Rect(384, 107, 68, 20),
-    "btn_summons": Rect(478, 107, 68, 20),
-    "btn_trade": Rect(384, 391, 68, 20),
-    "btn_cancel": Rect(478, 391, 68, 20),
+    "title_band": layout.title_band_rect(),
+    "btn_items": layout.tab_rect("items"),
+    "btn_summons": layout.tab_rect("summons"),
+    "btn_trade": layout.trade_button_rect(),
+    "btn_cancel": layout.cancel_button_rect(),
 }
 LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switching 物品 -> 召唤兽
 SEARCH_RADIUS = 12
@@ -69,8 +71,8 @@ def main(argv=None) -> int:
                  + ("" if (win.client.w, win.client.h) == CLIENT_SIZE
                     else f"  **不是 {CLIENT_SIZE[0]}x{CLIENT_SIZE[1]}，需报告用户**"))
     lines.append(f"- (e) DPI 缩放: {scale}%" + ("" if scale == 100 else "  **必须为 100%**"))
-    lines.append("- 静态区域只取交易框标题栏和四个按钮（物品/召唤兽/交易/取消）；"
-                 "对方姓名、等级文字和游戏场景是动态的，已排除。")
+    lines.append("- 静态区域正好是程序运行时使用的五个区域：交易框标题栏和四个按钮（物品/召唤兽/交易/取消）；"
+                 "对方姓名、等级文字、游戏场景和交易框半透明边缘是动态的，已排除。")
 
     out = Path(args.out)
     out.mkdir(exist_ok=True)
