@@ -24,7 +24,7 @@ import win32gui
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mhxy_trade import imaging, layout, ui_state, winapi  # noqa: E402
+from mhxy_trade import layout, ui_state, winapi  # noqa: E402
 
 FOREGROUND_WAIT_S = 90
 REPORT = ROOT / "docs" / "superpowers" / "input-probe-report.md"

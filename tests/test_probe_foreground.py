@@ -148,8 +148,10 @@ def test_every_comparison_capture_is_preceded_by_a_foreground_check(monkeypatch,
 def test_main_refuses_before_capture_when_input_would_be_blocked(monkeypatch, tmp_path, capsys):
     fake_win = GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE))
     captures = []
+    seen = []
 
     def refuse(pid):
+        seen.append(pid)
         raise winapi.ElevationMismatch(winapi.ELEVATION_MISMATCH_MESSAGE)
 
     monkeypatch.setattr(winapi, "find_game_windows", lambda: [fake_win])
@@ -162,6 +164,7 @@ def test_main_refuses_before_capture_when_input_would_be_blocked(monkeypatch, tm
     rc = probe.main(["--out", str(tmp_path)])
 
     assert rc == 2
+    assert seen == [fake_win.pid]      # the check was given the selected window's pid
     assert captures == []              # no capture before the refusal
     assert reports == []               # nothing compared or reported
     out = capsys.readouterr().out

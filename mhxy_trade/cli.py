@@ -212,6 +212,15 @@ def _game_window_pid(game: Game) -> int | None:
     return pid if isinstance(pid, int) else None
 
 
+def _require_input_game(game_factory: Callable[[], Game] | None) -> Game:
+    """Open the game and refuse when UIPI would drop this process's synthetic input."""
+    game = _require_game(game_factory)
+    pid = _game_window_pid(game)
+    if pid is not None:
+        check_input_elevation(pid)
+    return game
+
+
 def _pause(clock: Clock, seconds: float) -> None:
     if seconds > 0:
         clock.sleep(seconds)
@@ -248,10 +257,7 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
             f"不能开始运行：请先运行 check-table --config {args.config} 并补齐缺失的模板。"
         )
 
-    game = _require_game(game_factory)
-    pid = _game_window_pid(game)
-    if pid is not None:
-        check_input_elevation(pid)  # elevated game + non-elevated helper: UIPI drops all input
+    game = _require_input_game(game_factory)  # elevated game + non-elevated helper: UIPI drops all input
     clock = clock or _SystemClock()
     stop = threading.Event()
     hotkey = None
@@ -304,7 +310,7 @@ def _cmd_enroll_item(args, *, game_factory, clock, **_kwargs) -> int:
         icon = _load_png(Path(args.from_png))
     else:
         slot = _slot_index(args.slot, "slot")
-        game = _require_game(game_factory)
+        game = _require_input_game(game_factory)
         clock = clock or _SystemClock()
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
@@ -324,7 +330,7 @@ def _cmd_enroll_summon(args, *, game_factory, clock, **_kwargs) -> int:
         row = _load_png(Path(args.from_png))
     else:
         index = _slot_index(args.row, "row")
-        game = _require_game(game_factory)
+        game = _require_input_game(game_factory)
         clock = clock or _SystemClock()
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
@@ -339,7 +345,7 @@ def _cmd_enroll_variant(args, *, game_factory, clock, **_kwargs) -> int:
     book = _load_book(cfg)
     store = _load_store(cfg)
     slot = _slot_index(args.slot, "slot")
-    game = _require_game(game_factory)
+    game = _require_input_game(game_factory)
     clock = clock or _SystemClock()
     out_dir = Path(args.out_dir) if args.out_dir is not None else cfg.data_dir
     lines = cfg.tooltip_lines.get(args.item, (0, -1))
@@ -369,7 +375,7 @@ def _cmd_enroll_digits(args, *, game_factory, clock, **_kwargs) -> int:
     if args.font not in ("qty", "silver"):
         raise _CliError("--font 只能是 qty 或 silver")
     kind, index = _parse_box(args.box)
-    game = _require_game(game_factory)
+    game = _require_input_game(game_factory)
     clock = clock or _SystemClock()
     game.move_to(*park_point())
     _pause(clock, cfg.settle_s)

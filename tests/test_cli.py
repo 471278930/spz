@@ -196,8 +196,7 @@ def test_run_refuses_without_capture_or_input_on_elevation_mismatch(tmp_path, mo
     text = out.getvalue()
     assert rc == 2
     assert seen == [4242]
-    assert "游戏以管理员身份运行" in text
-    assert "请右键以管理员身份重新打开终端，再运行本程序" in text
+    assert text.strip() == winapi.ELEVATION_MISMATCH_MESSAGE  # exact text, no added prefix
     assert game.calls == []      # no capture, no window_ok, no input
     assert game.actions == []
 
@@ -345,3 +344,45 @@ def test_cli_enroll_variant_saves_template_and_screenshot(tmp_path, fixture_fram
     store = TemplateStore(tmp_path / "data")
     assert store.variants("魔兽要诀") == ["技能甲"]
     assert image_path.exists()
+
+
+@pytest.mark.parametrize("args", [
+    ["enroll", "item", "材料甲", "--slot", "0"],
+    ["enroll", "summon", "召唤兽甲", "--row", "0"],
+    ["enroll", "variant", "魔兽要诀", "技能甲", "--slot", "0"],
+    ["enroll", "digits", "--font", "qty", "--text", "1", "--box", "qty:0"],
+])
+def test_enroll_live_path_refuses_without_input_on_elevation_mismatch(
+        tmp_path, monkeypatch, args):
+    game = ScriptedGame()
+    game.win = SimpleNamespace(pid=4242)
+    seen = []
+
+    def refuse(pid):
+        seen.append(pid)
+        raise winapi.ElevationMismatch(winapi.ELEVATION_MISMATCH_MESSAGE)
+
+    monkeypatch.setattr(cli_module, "check_input_elevation", refuse)
+    rc, out = cli([*args, "--config", str(cfg_with_table(tmp_path))], game=game)
+
+    assert rc == 2
+    assert seen == [4242]
+    assert out.strip() == winapi.ELEVATION_MISMATCH_MESSAGE
+    assert game.calls == []      # no move/capture/window_ok
+    assert game.actions == []    # no input
+
+
+def test_enroll_from_png_needs_no_game_and_no_elevation_check(
+        tmp_path, monkeypatch, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    png = tmp_path / "icon.png"
+    save_png(crop_slot(fixture_frame(2), 0), png)
+    checked = []
+    monkeypatch.setattr(cli_module, "check_input_elevation", lambda pid: checked.append(pid))
+
+    # game=None makes the factory raise: this path must never open the game.
+    rc, out = cli(["enroll", "item", "材料甲", "--config", str(cfg),
+                   "--from-png", str(png)])
+
+    assert rc == 0 and "材料甲" in out
+    assert checked == []

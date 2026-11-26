@@ -391,4 +391,50 @@ $ python -m pytest -q
 365 passed in 17.55s
 ```
 
+## Elevation reach for enroll
+
+评审指出：`run` 已检查权限，但四个 `enroll` 子命令仍会直接 `move_to()` / `capture()`，在这台
+机器上同样会被 UIPI 静默拦截。本次把检查推广到所有会访问游戏窗口的 enroll 路径，并收紧两处断言。
+
+### 变更
+
+- `mhxy_trade/cli.py:215-221` 新增 `_require_input_game(game_factory)`：先 `_require_game`，
+  再取窗口 pid 调 `check_input_elevation`；pid 未知（测试替身）时跳过。`ElevationMismatch`
+  继续由 `main()` 映射为退出码 2 并原样打印中文消息。
+- `mhxy_trade/cli.py:260` `run` 改用该助手（行为不变）。
+- `mhxy_trade/cli.py:313,333,348,378` `enroll item` / `summon` / `variant` / `digits`
+  的实时游戏路径改用该助手，在 `move_to` / `capture` 之前完成检查。
+- `enroll item` / `summon` 的 `--from-png` 分支不调用 `_require_game`，也不做权限检查：
+  完全不访问游戏（`mhxy_trade/cli.py:307-312,327-332` 未变）。
+- `tools/input_probe.py:27` 删除未使用的 `imaging` 导入。
+- `tests/test_cli.py:182` 的 `run` 权限拒绝测试改为精确断言
+  `text.strip() == winapi.ELEVATION_MISMATCH_MESSAGE`，钉死「无 `操作失败：` 前缀」。
+- `tests/test_probe_foreground.py:148` 的 `refuse(pid)` 现在记录入参，断言
+  `seen == [fake_win.pid]`，确认检查拿到的是选中窗口的 pid。
+
+### 新增测试
+
+- `tests/test_cli.py:355` `test_enroll_live_path_refuses_without_input_on_elevation_mismatch`
+  （4 例：item/summon/variant/digits）：检查抛错时退出码 2、消息精确等于
+  `ELEVATION_MISMATCH_MESSAGE`、`game.calls == []`（无 move/capture/window_ok）、
+  `game.actions == []`（无输入）。
+- `tests/test_cli.py:375` `test_enroll_from_png_needs_no_game_and_no_elevation_check`：
+  `--from-png` 路径退出 0，`check_input_elevation` 未被调用；`game=None` 使游戏工厂一旦被
+  访问就抛错，从而证明完全没有游戏访问。
+- 变异验证：临时让 `_require_input_game` 跳过 `check_input_elevation`，上述 4 例全部失败；
+  恢复后 `git diff` 只包含本次预期改动。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_cli.py tests/test_probe_foreground.py tests/test_probe_regions.py tests/test_input_probe.py -q
+37 passed in 0.88s
+```
+
+```text
+$ python -m pytest -q
+370 passed in 17.61s
+```
+
+
 
