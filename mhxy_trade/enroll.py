@@ -71,7 +71,7 @@ def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str) -> No
     """
     if not text or any(ch not in "0123456789" for ch in text):
         raise EnrollError(f"只能录入 0-9 的数字（收到 {text!r}）")
-    segments = segment_glyphs(box)
+    segments = segment_glyphs(box, expected=len(text))
     if not segments:
         raise EnrollError("这个框里现在是空的，没有数字可以录入")
     if len(segments) != len(text):

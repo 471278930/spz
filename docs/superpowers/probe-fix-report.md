@@ -579,3 +579,75 @@ $ python -m pytest -q
   （读取 `cfg.foreground_wait_s`，默认 10 秒），超时则以退出码 2 和中文提示「……未执行录入……」结束，不发送任何输入。
 - `--from-png` 路径不等待、不访问游戏窗口；`run` 的前台等待行为（可由停止热键取消）保持不变。
 - `mhxy_trade/winapi.py` 中面向用户的异常文本（窗口未就绪、客户区、SendInput、鼠标按下/松开等）全部改为中文。
+
+
+## Touching digit splitting
+
+现场问题：`python -m mhxy_trade enroll digits --font qty --text 10 --box qty:0` 报
+「框里有 1 个字形，但文字“10”是 2 个字符」。原因是 `1` 和 `0` 在某一列通过像素相连，
+不存在整列都是底色的间隙，`segment_glyphs` 只返回 1 段。CLI 走的是
+`mhxy_trade/enroll.py:74` 的 `enroll_digits`，不是只被测试使用的 `enroll_sample`，所以两处都改为
+传入 `expected=len(text)`。
+
+### 算法
+
+- `mhxy_trade/digits.py:66` `_split_at_valleys(fg_columns, parts)`：在整体墨迹跨度上做区间 DP。
+  切分列本身当作分隔符，不属于任何一侧，因此单像素接触列可以被干净地丢掉。主代价是
+  `parts-1` 个切分列的墨迹像素总数；主代价相同时，次代价取各段宽度与平均宽度的平方偏差
+  （即向均匀间距靠拢）。每个返回段必须非空且至少含一个前景像素；总列数不足 `2*parts-1` 时返回空。
+- `mhxy_trade/digits.py:159` `segment_glyphs(box, expected=None)`：
+  - `expected is None` 时完全保持原来的“整列都是底色”切分；
+  - 先做零间隙切分；若段数已经 `>= expected`，原样返回（干净的 `100` 和“段数不匹配”仍走旧路径，
+    不匹配仍由调用方的计数检查拒绝）；
+  - 只有零间隙段数少于 `expected`（即有字形粘连）时，才在整体墨迹跨度上调用
+    `_split_at_valleys`，每段再裁到自己的外接框；失败则回退到旧段，让计数检查报错。
+- `mhxy_trade/digits.py:247` `enroll_sample` 与 `mhxy_trade/enroll.py:74` `enroll_digits`
+  都传 `expected=len(text)`；计数检查仍在写任何字模之前执行，原子性不变。
+- `mhxy_trade/digits.py:229` `read_number`：仍先做零间隙切分。每段先尝试精确匹配；匹配不到时，
+  把它当作一个连通墨迹跨度，在“局部墨迹极小列”（`col <= 左右邻列`）处递归二分，每侧裁到自己的
+  外接框后继续解析，最多 3 层（`_MAX_SPLIT_DEPTH = 3`，`digits.py:175`）。只有某一段恰好存在一个
+  有效切分时才接受；0 个或 >=2 个有效切分都返回 `unreadable`，绝不猜。所有段都解析成功且拼接结果
+  是数字，才返回 `number`。
+
+### 测试（全部用 fixtures 里的真实字模，不接触真实窗口/输入）
+
+- `tests/test_digits.py:70` `test_enroll_sample_splits_two_touching_glyphs`：把 qty 的 `1` 和
+  silver 的 `0` 粘贴在空白 qty 框内，中间只留 1 列并用 1 个前景像素连接（因此没有整列是底色）。
+  `enroll_sample(..., "10")` 切成 2 段，存下 `1`、`0`，且像素与源字模完全一致。
+- `tests/test_enroll.py:116` `test_enroll_digits_splits_touching_10`：同样构造，走 CLI 实际调用的
+  `enroll_digits(..., "qty", "10")`，验证现场报错路径已修复。
+- `tests/test_digits.py:84` `test_read_number_splits_two_touching_glyphs`：先用 fixture 04 的
+  分离样本录入 `1`、`0`，再读取 `1` 与 `0` 单像素接触的框，得到 `NumberRead("number", 10)`。
+- `tests/test_digits.py:93` `test_read_number_rejects_a_segment_with_two_valid_splits`：
+  `0 1 0` 单像素粘连，两个接缝都能切出有效解析；结果必须是 `unreadable`。
+- `tests/test_digits.py:104` `test_read_number_rejects_a_touching_span_needing_more_than_three_levels`：
+  9 个真实字形单像素粘连成一个跨度，无法在 3 层内完整解析（同时也会命中多切分保守拒绝）；
+  结果 `unreadable`。
+- 原有的干净间隙测试（`100`、单字形、空白、光标导致的 unreadable、长度不匹配）全部保持通过。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_digits.py tests/test_enroll.py tests/test_reader.py tests/test_runner.py -q
+88 passed in 15.18s
+```
+
+```text
+$ python -m pytest -q
+393 passed in 20.18s
+```
+
+### 仍需现场确认
+
+- 没有拿到真实 `10` 框的截图（已请求但未提供）。上面所有“粘连”都是把 fixture 里的真实字模粘贴成
+  单像素接触来验证的；真实游戏里两字的接触列、`1`/`0` 的列墨迹分布、以及 `0` 的内部空洞是否比接触列
+  更低，都还没有实测。若接触列不是局部极小列，`read_number` 仍会保守地返回 `unreadable`；
+  `enroll_digits` 则依赖 `_split_at_valleys` 选中的低墨迹列，真实字体下可能切偏。
+- fixtures 里没有 qty 字体的 `0`（qty 框只出现过 `1`）。测试里的 qty “10” 用的是 silver 字体的
+  `0` 像素，字号/轮廓可能与真实 qty `0` 不同；需要真实截图确认 qty `0` 的宽度和列分布。
+- 建议用真实 `10` 框补一张截图后，重跑
+  `python -m mhxy_trade enroll digits --font qty --text 10 --box qty:0`，再读取一个真实的数量框
+  确认 `read_number` 返回 `number, 10`。
+- 按“出现多于一个有效切分即 unreadable”的严格规则，3 个及以上字形全部粘连成一个跨度时会被拒绝
+  （例如 `100` 全部单像素粘连）。这是“绝不猜”的安全取舍；是否需要放宽需现场确认。
+- 未新增依赖；未改 margin 裁剪、背景色选择或 `blank` 语义；所有消息仍为中文。

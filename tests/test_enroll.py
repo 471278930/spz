@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from mhxy_trade.assets import load_assets
+from mhxy_trade.digits import segment_glyphs
 from mhxy_trade.enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon,
                                enroll_variant)
 from mhxy_trade.pricebook import PriceBook, PriceRow
@@ -98,6 +99,32 @@ def test_enroll_digits_success(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     enroll_digits(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1")
     assert set(store.glyphs("qty")) == {"1"}
+
+
+def _touching_box(base, glyphs, *, x: int = 7, y: int = 4):
+    """Paste real glyphs left to right with a single foreground pixel joining each pair."""
+    box = base.copy()
+    for i, glyph in enumerate(glyphs):
+        if i:
+            box[y + glyph.shape[0] // 2, x] = (1, 1, 1)
+            x += 1
+        box[y:y + glyph.shape[0], x:x + glyph.shape[1]] = glyph
+        x += glyph.shape[1]
+    return box
+
+
+def test_enroll_digits_splits_touching_10(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    zero = segment_glyphs(crop_silver(fixture_frame(2), "other"))[0]
+    box = _touching_box(crop_qty(fixture_frame(1), "other", 0), [one, zero])
+
+    enroll_digits(box, store, "qty", "10")
+
+    glyphs = store.glyphs("qty")
+    assert set(glyphs) == {"1", "0"}
+    assert np.array_equal(glyphs["1"], one)
+    assert np.array_equal(glyphs["0"], zero)
 
 
 def _glyph(width: int):

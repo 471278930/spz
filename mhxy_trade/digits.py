@@ -63,8 +63,167 @@ def _segments(box: Image) -> list[Image]:
     return out
 
 
-def segment_glyphs(box: Image) -> list[Image]:
-    return _segments(box)
+def _split_at_valleys(fg_columns: np.ndarray, parts: int) -> list[tuple[int, int]]:
+    """Partition an ink span into ``parts`` ranges, cutting at the lowest-ink columns.
+
+    ``fg_columns`` is the foreground-pixel count of every column in the overall ink span.  The
+    cut column is treated as a separator and belongs to neither side, so two glyphs that touch
+    through a single anti-aliased pixel can be separated cleanly.  Primary cost is the total ink
+    on the cut columns; ties are broken towards equal part widths (even spacing).  Every part
+    must be non-empty and contain at least one foreground pixel.
+    """
+    counts = np.asarray(fg_columns, dtype=np.int64)
+    n = int(counts.shape[0])
+    if parts <= 0 or n < 2 * parts - 1:
+        return []
+    if parts == 1:
+        return [(0, n)] if bool(counts.any()) else []
+    ink_prefix = np.concatenate(([0], np.cumsum(counts > 0)))
+    ideal_width = n / parts
+
+    def has_ink(start: int, end: int) -> bool:
+        return bool(ink_prefix[end] - ink_prefix[start])
+
+    best: dict[tuple[int, int], tuple[float, float, tuple[int, ...]] | None] = {}
+
+    def solve(start: int, left: int) -> tuple[float, float, tuple[int, ...]] | None:
+        """Best (cut ink, spacing error, cuts) for counts[start:] split into ``left`` parts."""
+        key = (start, left)
+        if key in best:
+            return best[key]
+        if left == 1:
+            result = (0.0, (n - start - ideal_width) ** 2, ()) if has_ink(start, n) else None
+            best[key] = result
+            return result
+        result = None
+        # A cut at `cut` removes that column; both sides must still hold `left` parts total.
+        for cut in range(start + 1, n):
+            if not has_ink(start, cut):
+                continue
+            rest = solve(cut + 1, left - 1)
+            if rest is None:
+                continue
+            candidate = (float(counts[cut]) + rest[0],
+                         (cut - start - ideal_width) ** 2 + rest[1],
+                         (cut,) + rest[2])
+            if result is None or candidate[:2] < result[:2]:
+                result = candidate
+        best[key] = result
+        return result
+
+    solved = solve(0, parts)
+    if solved is None:
+        return []
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for cut in solved[2]:
+        ranges.append((start, cut))
+        start = cut + 1
+    ranges.append((start, n))
+    return ranges
+
+
+def _crop_part(inner: Image, fg: np.ndarray, start: int, end: int) -> Image | None:
+    """Crop columns [start, end) to their own foreground bounding box (or None when empty)."""
+    part = fg[:, start:end]
+    rows = np.flatnonzero(part.any(axis=1))
+    cols = np.flatnonzero(part.any(axis=0))
+    if len(rows) == 0 or len(cols) == 0:
+        return None
+    x0, x1 = start + int(cols[0]), start + int(cols[-1]) + 1
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    return inner[y0:y1, x0:x1].copy()
+
+
+def _valley_segments(box: Image, expected: int) -> list[Image]:
+    """Split the overall ink span into ``expected`` glyphs when zero-gap segmentation is short."""
+    inner = _interior(box)
+    fg = _foreground(inner)
+    ink = np.flatnonzero(fg.any(axis=0))
+    if len(ink) == 0:
+        return []
+    span_start, span_end = int(ink[0]), int(ink[-1]) + 1
+    counts = fg[:, span_start:span_end].sum(axis=0)
+    ranges = _split_at_valleys(counts, expected)
+    if len(ranges) != expected:
+        return []
+    out: list[Image] = []
+    for start, end in ranges:
+        part = _crop_part(inner, fg, span_start + start, span_start + end)
+        if part is None:
+            return []
+        out.append(part)
+    return out
+
+
+def segment_glyphs(box: Image, expected: int | None = None) -> list[Image]:
+    """Return one cropped image per glyph.
+
+    Without ``expected`` this is exactly the old all-background-column split.  ``expected`` is the
+    operator-provided character count; it is only used when zero-gap segmentation found too few
+    glyphs, which is the case when two glyphs touch.  If zero-gap segmentation already found
+    ``expected`` or more glyphs, its result is returned unchanged, so clean gaps and count
+    mismatches keep their previous behaviour.
+    """
+    segs = _segments(box)
+    if expected is None or expected <= 0 or len(segs) >= expected:
+        return segs
+    split = _valley_segments(box, expected)
+    return split if len(split) == expected else segs
+
+
+_MAX_SPLIT_DEPTH = 3
+
+
+def _match_glyph(seg: Image, known: dict[str, Image]) -> str | None:
+    hits = [ch for ch, glyph in known.items() if glyph.shape == seg.shape and np.array_equal(glyph, seg)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _valley_candidates(counts: np.ndarray) -> list[int]:
+    """Interior columns that are local ink minima, i.e. candidate glyph boundaries."""
+    if counts.shape[0] < 3:
+        return []
+    inner = counts[1:-1]
+    mask = (inner <= counts[:-2]) & (inner <= counts[2:])
+    return [int(i) + 1 for i in np.flatnonzero(mask)]
+
+
+def _parse_span(seg: Image, known: dict[str, Image], depth: int,
+                cache: dict[tuple, str | None]) -> str | None:
+    """Parse one connected ink span, splitting at valleys, or None when absent/ambiguous.
+
+    A span is accepted only when it is one known glyph or when exactly one valley split yields
+    two halves that each parse unambiguously.  Two or more valid split positions are ambiguous
+    and therefore unreadable; the parser never guesses.  ``depth`` limits nested splits.
+    """
+    key = (seg.shape, seg.tobytes(), depth)
+    if key in cache:
+        return cache[key]
+    hit = _match_glyph(seg, known)
+    if hit is not None or depth <= 0:
+        cache[key] = hit
+        return hit
+
+    fg = _foreground(seg)
+    counts = fg.sum(axis=0)
+    width = int(counts.shape[0])
+    valid: list[str] = []
+    for cut in _valley_candidates(counts):
+        left = _crop_part(seg, fg, 0, cut)
+        right = _crop_part(seg, fg, cut + 1, width)
+        if left is None or right is None:
+            continue
+        left_text = _parse_span(left, known, depth - 1, cache)
+        if left_text is None:
+            continue
+        right_text = _parse_span(right, known, depth - 1, cache)
+        if right_text is None:
+            continue
+        valid.append(left_text + right_text)
+    result = valid[0] if len(valid) == 1 else None
+    cache[key] = result
+    return result
 
 
 def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
@@ -72,12 +231,13 @@ def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
     if not segs:
         return NumberRead("blank", None)
     known = store.glyphs(font)
+    cache: dict[tuple, str | None] = {}
     digits = []
     for seg in segs:
-        hits = [ch for ch, g in known.items() if g.shape == seg.shape and np.array_equal(g, seg)]
-        if len(hits) != 1:
+        parsed = _parse_span(seg, known, _MAX_SPLIT_DEPTH, cache)
+        if parsed is None:
             return NumberRead("unreadable", None)
-        digits.append(hits[0])
+        digits.append(parsed)
     text = "".join(digits)
     if not text.isdigit():
         return NumberRead("unreadable", None)
@@ -85,7 +245,7 @@ def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
 
 
 def enroll_sample(store: TemplateStore, font: Font, text: str, box: Image) -> None:
-    segs = _segments(box)
+    segs = segment_glyphs(box, expected=len(text))
     if len(segs) != len(text):
         raise ValueError(f"sample has {len(segs)} glyphs but text {text!r} has {len(text)}")
     for ch, seg in zip(text, segs):
