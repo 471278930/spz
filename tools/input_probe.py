@@ -38,24 +38,39 @@ def _view(frame) -> str:
         return f"unknown({exc})"
 
 
+def _require_foreground(game: winapi.LiveGame) -> None:
+    """Refuse to touch the cursor or post messages once the game window left the foreground."""
+    if not game.window_ok():
+        raise winapi.GameWindowNotReady("游戏窗口已不在最前或已关闭，未发送输入")
+
+
 def _click_sendinput(game: winapi.LiveGame, x: int, y: int) -> str:
     game.click(x, y)
     return "ok"
 
 
-def _click_setcursor(hwnd: int, client: winapi.Rect, x: int, y: int) -> str:
+def _click_setcursor(game: winapi.LiveGame, client: winapi.Rect, x: int, y: int) -> str:
+    _require_foreground(game)
     win32api.SetCursorPos((client.x + x, client.y + y))
     time.sleep(0.1)
+    _require_foreground(game)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(0.05)
+    if not game.window_ok():
+        # Never leave the left button held; release it first, then fail closed.
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        raise winapi.GameWindowNotReady("游戏窗口已不在最前或已关闭，未发送输入")
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     return "ok"
 
 
-def _click_postmessage(hwnd: int, client: winapi.Rect, x: int, y: int) -> str:
+def _click_postmessage(game: winapi.LiveGame, hwnd: int, client: winapi.Rect,
+                       x: int, y: int) -> str:
+    _require_foreground(game)
     lp = win32api.MAKELONG(x, y)
     win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lp)
     time.sleep(0.05)
+    _require_foreground(game)
     win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
     time.sleep(0.05)
     win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lp)
@@ -110,8 +125,8 @@ def main() -> int:
 
     methods = [
         ("SendInput（当前实现）", lambda x, y: _click_sendinput(game, x, y)),
-        ("SetCursorPos+mouse_event", lambda x, y: _click_setcursor(win.hwnd, client, x, y)),
-        ("PostMessage", lambda x, y: _click_postmessage(win.hwnd, client, x, y)),
+        ("SetCursorPos+mouse_event", lambda x, y: _click_setcursor(game, client, x, y)),
+        ("PostMessage", lambda x, y: _click_postmessage(game, win.hwnd, client, x, y)),
     ]
     accepted = []
     for name, click in methods:

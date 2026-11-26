@@ -90,6 +90,7 @@ class ScriptedGame:
         self._close_after_idle: int | None = None  # one-shot: close after this many idle captures
         self._close_when: Callable[["ScriptedGame"], bool] | None = None
         self._swallow_tab_clicks = 0          # the next N view-tab clicks are ignored by the game
+        self._unknown_view_captures: set[int] = set()  # these captures are unrecognizable but present
         self.trades_presented = 1            # how many distinct trade windows have been shown
 
     # ---- test setup -----------------------------------------------------------------------------------------
@@ -118,6 +119,14 @@ class ScriptedGame:
         react.  Modelled on the observed one-click loss when the window was just activated.
         """
         self._swallow_tab_clicks = n
+
+    def make_view_unknown_on_captures(self, *indices: int) -> None:
+        """Those capture numbers return an unrecognizable frame with the trade window still present.
+
+        Models a transient verification capture in which no view can be detected (e.g. mid-switch);
+        the title band still matches, so this is *not* a closed window.
+        """
+        self._unknown_view_captures = set(indices)
 
     def lose_window(self) -> None:
         """The game window is gone from now on (window_ok() returns False)."""
@@ -224,6 +233,8 @@ class ScriptedGame:
                 raise RuntimeError(f"no frame set for the {self._view!r} view")
             out = frame.copy()
         self._maybe_draw_cursor(out)
+        if not self._gone and self.capture_count in self._unknown_view_captures:
+            return popup_overlay(out)
         return out
 
     def move_to(self, x: int, y: int) -> None:

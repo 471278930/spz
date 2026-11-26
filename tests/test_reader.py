@@ -149,6 +149,40 @@ def test_tab_retry_sends_no_click_after_the_trade_window_closes(enrolled, fixtur
         ("click", *center(tab_rect("items")))]
 
 
+def test_unrecognizable_verification_frame_is_retried(enrolled, fixture_frame):
+    # The first post-click verification capture cannot be recognized while the trade window is still
+    # present (mid-switch).  That is "not the target", not a reason to abort: click again and read.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_view_unknown_on_captures(5)  # capture 5 is the first 召唤兽 verification
+    r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert [a for a in game.actions if a == ("click", *center(tab_rect("summons")))] == [
+        ("click", *center(tab_rect("summons")))] * 2
+
+
+def test_unrecognizable_verification_on_all_attempts_raises(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_view_unknown_on_captures(5, 7, 9)  # every 召唤兽 verification capture
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("summons")))] * 3
+
+
+def test_unrecognizable_verification_with_closed_window_raises_without_another_click(
+        enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.close_trade_window_when(lambda g: g.capture_count >= 5)  # first verification is gone
+    with pytest.raises(ReadError) as excinfo:
+        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in game.actions if a[0] == "click"] == [
+        ("click", *center(tab_rect("summons")))]
+    assert "交易窗口已关闭" in str(excinfo.value)
+
+
 def test_tooltip_that_never_disappears_aborts(enrolled, base3, fixture_frame):
     game = ScriptedGame()
     game.ignore_move_away = True

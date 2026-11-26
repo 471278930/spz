@@ -165,7 +165,16 @@ class TradeReader:
         for _ in range(VIEW_SWITCH_ATTEMPTS):
             self._click(tab_rect(target).center())
             frame = self._capture()
-            if self._view_of(frame) == target:
+            try:
+                view = detect_view(frame)
+            except ValueError:
+                # An unrecognizable verification frame is "not the target" for retry purposes, but
+                # only while the trade window is still there in that same frame; otherwise it was
+                # closed during the switch and no further click may be sent.
+                if not trade_window_present(frame):
+                    raise ReadError("交易窗口已关闭，已停止输入") from None
+                continue
+            if view == target:
                 return frame
         label = _VIEW_LABELS[target]
         raise ReadError(f"连续 {VIEW_SWITCH_ATTEMPTS} 次点击“{label}”后，交易窗口仍未切换到{label}视图")

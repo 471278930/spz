@@ -504,6 +504,71 @@ $ python -m pytest -q
 - 未新增依赖；测试全程使用 `ScriptedGame` / `_TabGame` 等假对象，不捕获真实窗口、不发送真实输入。
 - 未改动除视图切换外的任何读取步骤或点击。
 
+## View-switch verification retry
+
+评审指出一个命名风险：读者在验证截图无法识别视图时直接中止，没有像 probe 那样把它当成
+“不是目标视图”继续重试。两种输入路径因此不一致。另修复 `tools/input_probe.py` 中两个绕过
+`LiveGame.click` 的点击助手不检查前台的问题——新增的重试最多会连点 3 次，若窗口已经离开前台，
+不能继续发送。
+
+### 变更（file:line）
+
+- `mhxy_trade/reader.py:165-177` `_switch_view` 的每次验证直接调用 `detect_view(frame)`：
+  - `ValueError`（无法识别视图）视为“不是目标视图”，在**同一帧**仍能匹配交易窗口标题栏
+    （`trade_window_present(frame)` 为真）时 `continue` 重试；
+  - 若同一帧里交易窗口已不存在，抛出既有的中文窗口关闭 `ReadError("交易窗口已关闭，已停止输入")`，
+    不再发送点击；
+  - `detect_view` 正常返回但视图不等于目标时，仍按原逻辑重试；
+  - `_guard_input` 完全未改：它在点击前自己的 `detect_view` 失败仍按原样抛
+    `ReadError("无法识别交易窗口当前的视图")`。
+- `tools/input_probe.py:41-43` 新增 `_require_foreground(game)`：`game.window_ok()` 为假时抛
+  `winapi.GameWindowNotReady("游戏窗口已不在最前或已关闭，未发送输入")`，由既有异常处理打印
+  原中文提示「游戏窗口已不在最前或已关闭，停止。」并终止。
+- `tools/input_probe.py:52-76` `_click_setcursor` 与 `_click_postmessage` 改为接收 `game`，
+  在发送任何光标移动/消息前后检查前台；`_click_setcursor` 若在按下与抬起之间窗口离开前台，
+  会先抬起左键再失败关闭（与 `LiveGame.click` 一致）。
+- `tools/input_probe.py:126-130` 两个方法列表项传入 `game`；仍然只点击“召唤兽/物品”两个视图标签。
+
+### 测试（假对象，不发送任何输入）
+
+- `tests/fakes.py:93,123-129,236-238` 新增
+  `ScriptedGame.make_view_unknown_on_captures(*indices)`：指定的截图序号返回“标题栏仍在、
+  但无法识别视图”的帧（内部用 `popup_overlay`），区别于窗口已关闭。
+- `tests/test_reader.py:152` `test_unrecognizable_verification_frame_is_retried`：
+  第一次召唤兽验证截图无法识别但窗口仍在 → 继续重试，第二次成功；召唤兽读取正确，
+  恰好向召唤兽标签发送 2 次点击。
+- `tests/test_reader.py:164` `test_unrecognizable_verification_on_all_attempts_raises`：
+  3 次验证截图全部无法识别且窗口仍在 → `ReadError`，恰好 3 次点击，无第 4 次。
+- `tests/test_reader.py:174`
+  `test_unrecognizable_verification_with_closed_window_raises_without_another_click`：
+  第一次验证截图里交易窗口已关闭 → 立即 `ReadError`（含「交易窗口已关闭」），只有 1 次点击。
+- `tests/test_input_probe.py:32` `test_click_helpers_require_the_window_to_stay_in_front`：
+  AST 断言 `_click_setcursor` / `_click_postmessage` 都调用 `_require_foreground`，
+  且该守卫调用 `game.window_ok()`；无需导入 pywin32 脚本即可固定该行为。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_reader.py tests/test_input_probe.py tests/test_probe_foreground.py -q
+32 passed in 5.49s
+```
+
+```text
+$ python -m pytest tests/test_reader.py tests/test_input_probe.py -q -k "unrecognizable or require_the_window" -v
+4 passed, 18 deselected in 0.82s
+```
+
+```text
+$ python -m pytest -q
+380 passed in 19.65s
+```
+
+### 说明
+
+- 未新增依赖；测试不接触真实窗口、不发送真实输入。
+- 除上述验证重试与前台检查外未改行为。
+
+
 
 
 
