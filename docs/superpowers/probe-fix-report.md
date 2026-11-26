@@ -726,3 +726,50 @@ $ python -m pytest -q
   `enroll digits --font qty --text 10 --box qty:0` 在真实画面下的切分位置。
 - 人工确认只能防止“操作者把位数说错”；确认框内容会明确显示切分前列数、目标数字和切分列，
   操作者需要自己核对交易框。
+
+
+## Read-error detail
+
+现场问题：一次实时 observe 运行只记录了 `{"kind":"rejected","reasons":["READ_ERROR"], ...}`，
+没有说明是哪一步读取失败，操作者无法诊断。`TradeReader` 抛出的 `ReadError` 本来都带中文步骤说明，
+但 runner 在 R5 分支把异常消息丢弃了。
+
+### 变更（file:line）
+
+- `mhxy_trade/runner.py:79-81` `run_once` 的 `except ReadError as exc` 把异常传给 `_handle_read_error(exc)`。
+- `mhxy_trade/runner.py:189-209` `_handle_read_error(exc)` 统一构造
+  `reasons = ("READ_ERROR", str(exc))`（`"READ_ERROR"` 仍在首位），空消息时使用中文回退
+  「读取交易窗口失败（未提供详细原因）」；五个返回分支全部沿用该 `reasons`。控制流、取消/中止语义与
+  outcome kind 均未改变。
+- `mhxy_trade/reader.py:214` `_guard_input` 的窗口检查消息改为
+  「发送输入前游戏窗口丢失、被遮挡或交易窗口已关闭」。
+- `mhxy_trade/reader.py:228` `_require_window` 的窗口检查消息改为
+  「读取过程中游戏窗口丢失、被遮挡或交易窗口已关闭」。
+- 其余 `ReadError` 消息经核对均已点名失败步骤：悬停提示未消失（含物品名）、交易窗口已关闭、
+  连续 3 次点击后视图未切换（含目标视图名）、已按下停止热键、无法截取游戏画面、无法识别当前视图。
+
+### 测试
+
+- `tests/test_runner.py:107` `_FailingReader` 默认抛出 `ReadError("测试原因")`，可自定义消息。
+- `test_read_error_cancels_when_window_present`：断言 `reasons == ("READ_ERROR", "测试原因")`，
+  取消点击仍发生，并断言 logbook 收到完全相同的 reasons。
+- `test_read_error_aborts_when_window_lost`：窗口丢失时 `aborted`、无点击、reasons 含详细消息。
+- 新增 `test_read_error_in_observe_mode_reports_detail_without_clicking`：observe 模式
+  `rejected`、无点击、reasons 与 logbook 一致。
+- 新增 `test_read_error_empty_message_uses_a_chinese_fallback`：空消息时第二项为中文回退。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_runner.py tests/test_reader.py -q -k "read_error or read_errors or swallowed or retry or switch_view or unrecognizable or window_lost"
+13 passed, 45 deselected in 3.22s
+```
+
+```text
+$ python -m pytest -q
+406 passed in 22.32s
+```
+
+### 说明
+
+- 未改控制流、取消/中止语义或 outcome kind；未新增依赖；测试全程不接触真实窗口/输入。

@@ -77,8 +77,8 @@ class TradeRunner:
         # 2. Read the trade and decide.  A read failure may still leave a live window to cancel.
         try:
             reading = self.reader.read()
-        except ReadError:
-            return self._handle_read_error()
+        except ReadError as exc:
+            return self._handle_read_error(exc)
 
         # 2a. The own side must be untouched: the human may type an amount or tick 确认 during the
         # wait.  Typing into a non-blank box would append, and clicking a ticked box would untick it
@@ -186,26 +186,30 @@ class TradeRunner:
                 return self._finish("cancelled", ("CONFIRM_TIMEOUT",), None, None)
             self.clock.sleep(self._poll())
 
-    def _handle_read_error(self) -> TradeOutcome:
+    def _handle_read_error(self, exc: ReadError) -> TradeOutcome:
         """R5: cancel a still-live window after a read failure; otherwise abort without clicking.
 
-        Observe mode never clicks 取消, so it reports the failure without touching the window.
+        Observe mode never clicks 取消, so it reports the failure without touching the window.  The
+        exception's Chinese step message is kept next to the machine reason so the operator can tell
+        which read step failed.
         """
+        detail = str(exc) or "读取交易窗口失败（未提供详细原因）"
+        reasons = ("READ_ERROR", detail)
         if self.stop.is_set() or not self.game.window_ok():
-            return self._finish("aborted", ("READ_ERROR",), None, None)
+            return self._finish("aborted", reasons, None, None)
         frame = self._capture()
         if not trade_window_present(frame):
-            return self._finish("aborted", ("READ_ERROR",), None, None)
+            return self._finish("aborted", reasons, None, None)
         if self.cfg.mode == "observe":
-            return self._finish("rejected", ("READ_ERROR",), None, None)
+            return self._finish("rejected", reasons, None, None)
         if self._view_of(frame) is None:
             # A popup can leave the title band visible; never click 取消 on an unknown screen.  Keep
             # the popup as the alarm evidence in the log.
             self.stop.set()
-            return self._finish("aborted", ("READ_ERROR",), None, None, frame=frame)
+            return self._finish("aborted", reasons, None, None, frame=frame)
         if not self._click(cancel_button_rect()):
             return self._input_failure(None)
-        return self._finish("rejected", ("READ_ERROR",), None, None)
+        return self._finish("rejected", reasons, None, None)
 
     def _verify_silver(self, total: int, reading: TradeReading) -> TradeOutcome | None:
         """Poll the own silver box until it reads ``total``; cancel (reject) on timeout."""

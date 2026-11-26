@@ -211,7 +211,7 @@ class TradeReader:
         """
         self._check_stop()
         if not self.game.window_ok():
-            raise ReadError("游戏窗口丢失、被遮挡或交易窗口已关闭")
+            raise ReadError("发送输入前游戏窗口丢失、被遮挡或交易窗口已关闭")
         try:
             frame = self.game.capture()
         except (OSError, RuntimeError) as exc:
@@ -225,7 +225,7 @@ class TradeReader:
 
     def _require_window(self) -> None:
         if not self.game.window_ok():
-            raise ReadError("游戏窗口丢失、被遮挡或交易窗口已关闭")
+            raise ReadError("读取过程中游戏窗口丢失、被遮挡或交易窗口已关闭")
 
     def _view_of(self, frame: Image) -> str:
         try:

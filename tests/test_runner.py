@@ -107,14 +107,15 @@ def two_trades(one_item_trade, fixture_frame):
 class _FailingReader:
     """A reader that always raises ReadError, optionally taking the game window with it."""
 
-    def __init__(self, game, *, lose_window=False):
+    def __init__(self, game, *, lose_window=False, message="测试原因"):
         self.game = game
         self.lose_window = lose_window
+        self.message = message
 
     def read(self):
         if self.lose_window:
             self.game.lose_window()
-        raise ReadError("simulated read failure")
+        raise ReadError(self.message)
 
 
 class _VanishingReader:
@@ -235,16 +236,35 @@ def test_window_not_ok_prevents_all_input(one_item_trade):
 def test_read_error_cancels_when_window_present(one_item_trade):
     s = one_item_trade()
     out = s.runner(mode="auto", reader=_FailingReader(s.game)).run_once()
-    assert out.kind == "rejected" and "READ_ERROR" in out.reasons
+    assert out.kind == "rejected" and out.reasons == ("READ_ERROR", "测试原因")
     assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
     assert s.logbook.records[-1][0] == out
+    assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
 
 
 def test_read_error_aborts_when_window_lost(one_item_trade):
     s = one_item_trade()
     out = s.runner(mode="auto", reader=_FailingReader(s.game, lose_window=True)).run_once()
-    assert out.kind == "aborted" and "READ_ERROR" in out.reasons
+    assert out.kind == "aborted" and out.reasons == ("READ_ERROR", "测试原因")
     assert all(a[0] != "click" for a in s.game.actions)
+    assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
+
+
+def test_read_error_in_observe_mode_reports_detail_without_clicking(one_item_trade):
+    s = one_item_trade()
+    out = s.runner(mode="observe", reader=_FailingReader(s.game)).run_once()
+    assert out.kind == "rejected" and out.reasons == ("READ_ERROR", "测试原因")
+    assert all(a[0] != "click" for a in s.game.actions)
+    assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
+
+
+def test_read_error_empty_message_uses_a_chinese_fallback(one_item_trade):
+    s = one_item_trade()
+    out = s.runner(mode="auto", reader=_FailingReader(s.game, message="")).run_once()
+    assert out.kind == "rejected" and out.reasons[0] == "READ_ERROR"
+    detail = out.reasons[1]
+    assert detail and any("一" <= ch <= "鿿" for ch in detail)
+    assert s.logbook.records[-1][0].reasons == out.reasons
 
 
 def test_run_forever_handles_two_trades_in_a_row(two_trades):
