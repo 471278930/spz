@@ -134,8 +134,8 @@ def test_enroll_digits_refuses_a_short_box_split_when_declined(tmp_path, fixture
 
 def test_enroll_digits_writes_a_confirmed_short_box_split(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
-    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
-    box = paste_glyphs(crop_qty(fixture_frame(1), "other", 0), [one])
+    # One wide glyph that valley-splits into two plausible (>=2 px wide, >=5 px tall) parts.
+    box = _number_box(8)
     prompts = []
     enroll_digits(box, store, "qty", "10",
                   input_fn=lambda prompt: prompts.append(prompt) or "y")
@@ -166,7 +166,7 @@ def test_enroll_digits_clean_100_does_not_prompt(tmp_path, fixture_frame):
 
 
 def _glyph(width: int):
-    return np.full((3, width, 3), 255, np.uint8)
+    return np.full((6, width, 3), 255, np.uint8)
 
 
 def _number_box(*widths: int):
@@ -174,7 +174,7 @@ def _number_box(*widths: int):
     box = np.zeros((22, 52, 3), np.uint8)
     x = 7
     for width in widths:
-        box[8:11, x:x + width] = 255
+        box[8:14, x:x + width] = 255
         x += width + 2
     return box
 
@@ -209,6 +209,65 @@ def test_enroll_digits_refuses_identical_segments_for_different_chars(tmp_path):
     store = TemplateStore(tmp_path)
     with pytest.raises(EnrollError):
         enroll_digits(_number_box(2, 2), store, "qty", "12")
+    assert store.glyphs("qty") == {}
+
+
+def _with_caret(box, *, x: int = 12, top: int = 7, bottom: int = 16):
+    """Copy of `box` with a 1-px-tall caret column after the glyphs (a separate segment)."""
+    out = box.copy()
+    out[top:bottom, x:x + 1] = 255
+    return out
+
+
+def test_enroll_digits_uses_the_first_caret_free_capture(tmp_path):
+    store = TemplateStore(tmp_path)
+    clean = _number_box(4)
+    caret = _with_caret(clean)
+    frames = [caret, clean, clean]
+    clock = FakeClock()
+    prompts = []
+
+    def capture():
+        return frames.pop(0) if frames else clean
+
+    enroll_digits(capture, store, "qty", "1",
+                  input_fn=lambda prompt: prompts.append(prompt) or "n",
+                  clock=clock, settle_s=0.1, step_timeout_s=1)
+
+    assert prompts == []                      # the clean capture never prompts
+    assert np.array_equal(store.glyphs("qty")["1"], segment_glyphs(clean)[0])
+    assert clock.now() > 0                    # it really polled after a settle wait
+
+
+def test_enroll_digits_only_caret_frames_never_store_the_caret(tmp_path):
+    store = TemplateStore(tmp_path)
+    caret = _with_caret(_number_box(4))
+    prompts = []
+    with pytest.raises(EnrollError):
+        enroll_digits(lambda: caret, store, "qty", "1",
+                      input_fn=lambda prompt: prompts.append(prompt) or "n",
+                      clock=FakeClock(), settle_s=0.1, step_timeout_s=0.3)
+    assert store.glyphs("qty") == {}
+
+
+def test_enroll_digits_rejects_a_tiny_segment_and_writes_nothing(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_glyph("qty", "9", np.full((6, 3, 3), 255, np.uint8))
+    box = _number_box(4)
+    box[10, 14] = 255                          # a 1x1 noise/caret sliver, a separate segment
+    with pytest.raises(EnrollError) as exc:
+        enroll_digits(box, store, "qty", "11")
+    assert "第 2 个" in str(exc.value)
+    assert set(store.glyphs("qty")) == {"9"}   # the pre-existing glyph was not touched
+
+
+def test_enroll_digits_leading_zero_split_hint(tmp_path):
+    store = TemplateStore(tmp_path)
+    prompts = []
+    with pytest.raises(EnrollError):
+        enroll_digits(_number_box(6), store, "qty", "01",
+                      input_fn=lambda prompt: prompts.append(prompt) or "n")
+    assert prompts and "隐藏" in prompts[0] and "0" in prompts[0]
     assert store.glyphs("qty") == {}
 
 

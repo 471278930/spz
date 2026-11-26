@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 
 from .assets import load_assets
-from .digits import Font, segments_for_enrollment
+from .digits import (Font, confirmed_valley_segments, implausible_glyph_index, segment_count,
+                     segments_for_enrollment, valley_split_count)
 from .imaging import save_png
 from .layout import park_point, slot_rect
 from .model import Clock, Game, Image
@@ -76,27 +77,83 @@ def enroll_summon(row: Image, store: TemplateStore, book: PriceBook, name: str) 
     store.add_summon(name, row)
 
 
-def enroll_digits(box: Image, store: TemplateStore, font: Font, text: str,
+def _poll_capture(capture: Callable[[], Image], text: str, clock: Clock,
+                  settle_s: float, step_timeout_s: float) -> tuple[Image, Image | None]:
+    """Poll box captures and return ``(last capture, first valley-split fallback)``.
+
+    A capture whose zero-gap segment count equals ``len(text)`` is caret-free and unmerged, so it
+    is accepted at once (the first such capture wins) without prompting.  Captures where glyphs
+    touch (fewer segments than characters) but a valley split yields exactly ``len(text)`` parts
+    are remembered as ``fallback`` for the confirmation flow.  Extra ink (a caret or noise, i.e.
+    more segments than characters) is never merged away by a fallback: such a "split" would
+    compress the caret into a digit.  Polling uses only the injected clock and stops once
+    ``step_timeout_s`` has elapsed; a non-positive ``settle_s`` still advances a fake clock by a
+    minimal amount so the loop cannot spin forever.
+    """
+    pause = settle_s if settle_s > 0 else 0.001
+    deadline = clock.now() + step_timeout_s
+    fallback: Image | None = None
+    while True:
+        box = capture()
+        count = segment_count(box)
+        if count == len(text):
+            return box, None
+        if (fallback is None and count < len(text)
+                and valley_split_count(box, len(text)) == len(text)):
+            fallback = box
+        if clock.now() >= deadline:
+            return box, fallback
+        clock.sleep(pause)
+
+
+def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: Font, text: str,
                   confirm: Callable[[str], bool] | None = None,
-                  input_fn: Callable[[str], str] | None = None) -> None:
+                  input_fn: Callable[[str], str] | None = None, *,
+                  clock: Clock | None = None, settle_s: float = 0.0,
+                  step_timeout_s: float = 5.0) -> None:
     """Enrol the glyphs in a quantity/silver box.
+
+    ``box`` may be a crop or a ``capture`` callable that returns a fresh crop.  A blinking text
+    caret makes some captures show one extra segment (or a merged last glyph); with a callable we
+    poll every ``settle_s`` of injected-clock time, up to ``step_timeout_s``, and use the first
+    capture whose zero-gap segment count equals ``len(text)``.  Only when no capture is clean but
+    valley splitting would yield ``len(text)`` parts do we fall back to the confirmation gate.
 
     Segment first: the count must equal ``len(text)`` and every character must be 0-9, so a
     wrong sample writes nothing at all (``TemplateStore.add_glyph`` saves immediately).  When
     zero-gap segmentation found fewer segments than ``text`` has characters (glyphs touch), the
     valley split is only accepted after ``confirm`` says yes; without a ``confirm`` this asks on
-    stdin, and a refusal writes nothing.  Clean single/gap-segmented samples never prompt.
+    stdin, and a refusal writes nothing.  Clean single/gap-segmented samples never prompt.  A
+    segment too small to be a digit (a caret sliver or noise) is refused by position.
     """
     if not text or any(ch not in "0123456789" for ch in text):
         raise EnrollError(f"只能录入 0-9 的数字（收到 {text!r}）")
     if confirm is None:
         confirm = _stdin_confirm(input_fn or input)
     try:
-        segments = segments_for_enrollment(box, text, confirm)
+        if callable(box):
+            last, fallback = _poll_capture(box, text, clock or _SystemClock(),
+                                           settle_s, step_timeout_s)
+            if segment_count(last) == len(text):
+                segments = segments_for_enrollment(last, text, confirm)
+            elif fallback is not None:
+                segments = confirmed_valley_segments(
+                    fallback, text, segment_count(fallback), confirm)
+            else:
+                segments = segments_for_enrollment(last, text, confirm)
+        else:
+            segments = segments_for_enrollment(box, text, confirm)
     except ValueError as exc:
         raise EnrollError(str(exc)) from exc
     if not segments:
         raise EnrollError("这个框里现在是空的，没有数字可以录入")
+    implausible = implausible_glyph_index(segments)
+    if implausible is not None:
+        height, width = segments[implausible].shape[:2]
+        raise EnrollError(
+            f"第 {implausible + 1} 个字形只有 {width}×{height} 像素，太小，可能是输入光标"
+            "或噪点，不是数字；没有录入任何字模"
+        )
     if len(segments) != len(text):
         raise EnrollError(
             f"框里有 {len(segments)} 个字形，但文字“{text}”是 {len(text)} 个字符；"

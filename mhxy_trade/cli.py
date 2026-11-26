@@ -393,12 +393,13 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     game = _require_input_game(game_factory, cfg, clock)
     game.move_to(*park_point())
     _pause(clock, cfg.settle_s)
-    frame = game.capture()
-    if kind == "qty":
-        box = qty_rect("other", index).crop(frame).copy()
-    else:
-        box = silver_rect("own").crop(frame).copy()
-    enroll_digits(box, store, args.font, args.text, input_fn=input_fn)
+    rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
+
+    def capture_box():
+        return rect.crop(game.capture()).copy()
+
+    enroll_digits(capture_box, store, args.font, args.text, input_fn=input_fn,
+                  clock=clock, settle_s=cfg.settle_s, step_timeout_s=cfg.step_timeout_s)
     print(f"已录入 {args.font} 字模：{args.text}")
     return 0
 

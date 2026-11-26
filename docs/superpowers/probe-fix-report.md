@@ -852,3 +852,35 @@ focused enrol read LIVE unfocused: NumberRead(kind='number', value=0)
    `python -m mhxy_trade run --mode observe`。
 4. 查看当天 `logs/<日期>/<时间>-*.json`：不应再出现 `UNKNOWN_ITEM`、`QTY_UNREADABLE`、
    `OTHER_SILVER_UNREADABLE`；对应 item 应解析出正确名称/数量，对侧银两应为 `0` 或正确数值。
+
+## Caret-tolerant silver enrolment
+
+实盘发现银色框是文本输入框：框中文字后有一条闪烁的输入光标，且用户输入的前导 `0` 不会被显示
+（输入 `01234` 游戏只显示 `1234`）。原有 `enroll digits` 只截一帧，可能把光标录成字模（现有
+字模里 `0` 就是 1×1 的切条），导致对侧银色框明明显示 `0` 却读成 `unreadable`。
+
+- **轮询取无光标帧**：`mhxy_trade/enroll.py:80` 新增 `_poll_capture()`，按注入时钟每隔
+  `settle_s` 截取一次，直到 `step_timeout_s`；优先采用零间隙段数恰好等于 `len(text)` 的第一帧
+  （无光标、无粘连）。只有零间隙段数偏少、且谷底切分正好得到 `len(text)` 段时，才回退到原有的
+  人工确认流程（`mhxy_trade/digits.py:198` `confirmed_valley_segments()`）。
+- **拒绝不可信字形**：`mhxy_trade/digits.py:228` `implausible_glyph_index()` 检查每个已切分
+  字形，宽 < 2 或高 < 5 即视为光标切条/噪点；`enroll_digits`（`mhxy_trade/enroll.py:150`）
+  按位置报中文 `EnrollError`，不写入任何字模。单这一条即可拦住现有的 1×1 `0`。
+- **前导 0 提示**：`mhxy_trade/digits.py:188` `_split_prompt()` 在零间隙段数少于文字长度且文字
+  以 `0` 开头时，附加“游戏输入框可能隐藏了开头的 0”的中文提示，引导操作者回答 `n`。
+- **CLI 接入**：`mhxy_trade/cli.py:386-402` 改为传入一个每次调用都重新截取并裁剪银色/数量框的
+  `capture_box()`，由 `enroll_digits` 轮询；原有停放、settle 与前台检查不变。
+
+其余行为保持不变：确认门、长度/重复字符/像素冲突检查、先检查后写入的原子性、按形状匹配。
+
+测试（`tests/test_enroll.py:222-271`，全部为合成帧，无真实窗口/输入）：
+
+```text
+$ python -m pytest tests/test_enroll.py tests/test_digits.py tests/test_cli.py -q
+84 passed in 4.53s
+```
+
+```text
+$ python -m pytest -q
+416 passed in 23.16s
+```

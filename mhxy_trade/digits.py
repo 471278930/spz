@@ -26,6 +26,11 @@ Font = Literal["qty", "silver"]
 _MARGIN_X = 5
 _MARGIN_Y = 1
 
+# A real digit is much larger than this.  Anything narrower/shorter is a text caret sliver or
+# noise, never a glyph; storing it would poison every later read.
+_MIN_GLYPH_WIDTH = 2
+_MIN_GLYPH_HEIGHT = 5
+
 
 @dataclass(frozen=True)
 class NumberRead:
@@ -182,8 +187,55 @@ def segment_glyphs(box: Image, expected: int | None = None) -> list[Image]:
 
 def _split_prompt(text: str, zero_gap_count: int, cuts: tuple[int, ...]) -> str:
     cut_text = "、".join(str(cut) for cut in cuts)
+    hint = ""
+    if text.startswith("0") and zero_gap_count < len(text):
+        hint = (f"提示：游戏输入框可能隐藏了开头的 0，框里显示的数字可能比「{text}」少一位；"
+                "如果框里实际显示的不是这个数字，请回答 n。")
     return (f"框内字形粘连：检测到 {zero_gap_count} 段，按「{text}」切成 {len(text)} 段"
-            f"（切分列：{cut_text}）。请确认交易框里显示的数字确实是 {text} [y/N]: ")
+            f"（切分列：{cut_text}）。{hint}请确认交易框里显示的数字确实是 {text} [y/N]: ")
+
+
+def confirmed_valley_segments(box: Image, text: str, zero_gap_count: int,
+                              confirm: Callable[[str], bool] | None) -> list[Image]:
+    """Split ``box`` into ``len(text)`` glyphs, asking ``confirm`` before trusting the split.
+
+    Returns ``[]`` when the ink span cannot be split into exactly ``len(text)`` non-empty parts.
+    When cuts are needed but no ``confirm`` is available, or it refuses, a ``ValueError`` is
+    raised so nothing is written.  ``zero_gap_count`` is only used for the prompt/hint text.
+    """
+    split, cuts = _valley_segments(box, len(text))
+    if len(split) != len(text):
+        return []
+    if cuts:
+        if confirm is None:
+            raise ValueError("框内字形粘连，无法自动确认位数；请交互运行时确认")
+        if not confirm(_split_prompt(text, zero_gap_count, cuts)):
+            raise ValueError("未确认字形粘连切分，没有录入任何字模")
+    return split
+
+
+def segment_count(box: Image) -> int:
+    """Number of zero-gap foreground segments, i.e. the split :func:`read_number` sees."""
+    return len(_segments(box))
+
+
+def valley_split_count(box: Image, expected: int) -> int:
+    """How many glyphs valley-splitting would yield, or 0 when it cannot split exactly."""
+    split, _ = _valley_segments(box, expected)
+    return len(split)
+
+
+def implausible_glyph_index(segments: list[Image]) -> int | None:
+    """Position of the first segment too small to be a digit, or None when all look real.
+
+    A blinking caret can be captured as a very narrow/tall sliver and a stray pixel as a 1x1
+    crop; both would otherwise be stored as (and later matched instead of) a digit.
+    """
+    for i, segment in enumerate(segments):
+        height, width = segment.shape[:2]
+        if width < _MIN_GLYPH_WIDTH or height < _MIN_GLYPH_HEIGHT:
+            return i
+    return None
 
 
 def segments_for_enrollment(box: Image, text: str,
@@ -200,15 +252,8 @@ def segments_for_enrollment(box: Image, text: str,
     zero_gap = _segments(box)
     if not text or len(zero_gap) >= len(text) or not zero_gap:
         return zero_gap
-    split, cuts = _valley_segments(box, len(text))
-    if len(split) != len(text):
-        return zero_gap
-    if cuts:
-        if confirm is None:
-            raise ValueError("框内字形粘连，无法自动确认位数；请交互运行时确认")
-        if not confirm(_split_prompt(text, len(zero_gap), cuts)):
-            raise ValueError("未确认字形粘连切分，没有录入任何字模")
-    return split
+    split = confirmed_valley_segments(box, text, len(zero_gap), confirm)
+    return split if len(split) == len(text) else zero_gap
 
 
 _MAX_SPLIT_DEPTH = 3
