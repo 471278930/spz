@@ -348,3 +348,47 @@ python tools/input_probe.py
 探测会真实切换「召唤兽 / 物品」视图；若忘记用管理员终端启动，程序会打印「游戏以管理员身份
 运行……」并退出 2，不会再静默空点。
 
+## Probe gate test strength
+
+补齐评审指出的测试强度缺口：`tests/test_probe_foreground.py` 中 stubbed 的
+`wait_for_foreground` 此前没有记录/断言，且主流程测试都在初始闸门失败处返回，从未进入
+METHODS 采集循环，因此两个变异（删除初始 `ensure_foreground`、删除每次采集前的
+`require_foreground`）都能存活。
+
+### 变更（仅测试）
+
+- `tests/test_probe_foreground.py:19` 新增 `_record(log, entry, value)` 动作日志助手。
+- `tests/test_probe_foreground.py:62`（原主测试，`--no-click` 与普通两条参数化）：
+  `wait_for_foreground`、`LiveGame.window_ok`、`capture_client`、`LiveGame.click` 全部写入
+  同一个有序列动作日志；断言 `log == ["wait"]`（初始闸门恰好等待一次、且在所有采集/输入之前）、
+  退出码 2、只写一条「未采集」记录且不含「静态区域差异」。
+- `tests/test_probe_foreground.py:91` 新增
+  `test_main_aborts_when_the_window_leaves_after_the_initial_gate`：初始闸门成功（等待返回
+  True）后 `window_ok()` 变为 False；断言 `log == ["wait", "window_ok"]`、退出码 2、
+  没有任何 capture/click 元组。
+- `tests/test_probe_foreground.py:119` 新增
+  `test_every_comparison_capture_is_preceded_by_a_foreground_check`：闸门成功后 METHODS 循环
+  正常采集；断言精确序列
+  `["wait", "window_ok", ("capture", "grab"), "window_ok", ("capture", "printwindow")]`，
+  即每次 `capture_client` 前都先调用一次 `require_foreground`（`window_ok()`）。
+- 未改生产代码（`tools/probe.py` 与上一提交一致）；未新增依赖；测试不触碰真实窗口/输入。
+
+### 变异验证
+
+临时删除 `tools/probe.py` 的初始 `ensure_foreground` 调用：4 个测试失败（初始等待变成
+`window_ok`，日志首项错误）。恢复后临时删除 METHODS 循环里的 `require_foreground`：2 个测试
+失败（采集前不再有 `window_ok`）。两次变异后都已恢复，`git diff -- tools/probe.py` 为空。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_probe_foreground.py tests/test_probe_regions.py -q
+9 passed in 0.20s
+```
+
+```text
+$ python -m pytest -q
+365 passed in 17.55s
+```
+
+
