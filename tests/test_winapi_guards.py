@@ -155,3 +155,34 @@ def test_wait_for_foreground_honours_the_stop_predicate():
     assert clock.now() == pytest.approx(0.2)  # cancelled after one 0.2 s wait, not the full 10 s
     assert waits == [1]
     assert game.polls == 1                    # cancelled before a second window_ok poll
+
+
+# ---- elevation --------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("game_elevated, our_elevated, refused", [
+    (True, False, True),    # the live finding: elevated game, non-elevated helper
+    (False, False, False),  # both not elevated
+    (True, True, False),    # both elevated
+    (None, False, False),   # game unknown: do not block
+    (False, None, False),   # our side unknown: do not block
+    (True, None, False),    # our side unknown: do not block
+])
+def test_check_input_elevation(monkeypatch, game_elevated, our_elevated, refused):
+    seen = []
+
+    def fake_token_elevated(pid):
+        seen.append(pid)
+        return game_elevated
+
+    monkeypatch.setattr(winapi, "token_elevated", fake_token_elevated)
+    monkeypatch.setattr(winapi, "current_process_elevated", lambda: our_elevated)
+
+    if refused:
+        with pytest.raises(winapi.ElevationMismatch) as excinfo:
+            winapi.check_input_elevation(4242)
+        message = str(excinfo.value)
+        assert "游戏以管理员身份运行" in message
+        assert "请右键以管理员身份重新打开终端，再运行本程序" in message
+        assert seen == [4242]
+    else:
+        winapi.check_input_elevation(4242)
+        assert seen == [4242]

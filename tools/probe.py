@@ -99,6 +99,13 @@ def main(argv=None) -> int:
         _write_report(lines + ["- 多个候选窗口，未继续", ""])
         return 2
     win = wins[0]
+    # Synthetic input is silently dropped by UIPI when the elevated game meets a non-elevated
+    # helper, so refuse before any capture/click rather than reporting a misleading result.
+    try:
+        winapi.check_input_elevation(win.pid)
+    except winapi.ElevationMismatch as e:
+        print(str(e))
+        return 2
     scale = winapi.dpi_scale_percent(win.hwnd)
     lines.append(f"- (b) 客户区尺寸: {win.client.w}x{win.client.h}"
                  + ("" if (win.client.w, win.client.h) == CLIENT_SIZE

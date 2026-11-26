@@ -21,6 +21,11 @@ PW_RENDERFULLCONTENT = 0x2
 
 _user32 = ctypes.windll.user32
 _kernel32 = ctypes.windll.kernel32
+_advapi32 = ctypes.windll.advapi32
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION_CLASS = 20
 
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
@@ -77,6 +82,88 @@ def _process_image_name(pid: int) -> str:
 
 class GameWindowNotReady(RuntimeError):
     """The game window is gone, hidden, minimized, not in front, or has no usable client area."""
+
+
+class ElevationMismatch(RuntimeError):
+    """The game runs elevated but this process does not, so Windows UIPI drops synthetic input."""
+
+
+ELEVATION_MISMATCH_MESSAGE = (
+    "游戏以管理员身份运行，而本程序不是以管理员身份运行；Windows UIPI 会拦截普通权限进程的"
+    "模拟鼠标键盘，点击和输入不会有任何效果。请右键以管理员身份重新打开终端，再运行本程序。"
+)
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+
+# Explicit signatures keep 64-bit handles from being truncated to a C int (the ctypes default).
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_kernel32.GetCurrentProcess.argtypes = []
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_advapi32.OpenProcessToken.restype = wintypes.BOOL
+_advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                       ctypes.POINTER(wintypes.HANDLE)]
+_advapi32.GetTokenInformation.restype = wintypes.BOOL
+_advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                          wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+
+
+def _token_elevated(process: int) -> bool | None:
+    """Read TokenElevation from an already-open process handle; None when it cannot be read."""
+    token = wintypes.HANDLE()
+    if not _advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+        return None
+    try:
+        info = _TOKEN_ELEVATION()
+        size = wintypes.DWORD()
+        if not _advapi32.GetTokenInformation(token, _TOKEN_ELEVATION_CLASS, ctypes.byref(info),
+                                              ctypes.sizeof(info), ctypes.byref(size)):
+            return None
+        return bool(info.TokenIsElevated)
+    finally:
+        _kernel32.CloseHandle(token)
+
+
+def token_elevated(pid: int) -> bool | None:
+    """True if process ``pid`` runs elevated, False if not, None if it cannot be determined."""
+    try:
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    except (OSError, AttributeError):
+        return None
+    if not handle:
+        return None  # access denied or the process is gone
+    try:
+        return _token_elevated(handle)
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def current_process_elevated() -> bool | None:
+    """True if this process runs elevated, False if not, None if it cannot be determined.
+
+    ``GetCurrentProcess`` returns a pseudo-handle that must not be closed.
+    """
+    try:
+        return _token_elevated(_kernel32.GetCurrentProcess())
+    except (OSError, AttributeError):
+        return None
+
+
+def check_input_elevation(game_pid: int) -> None:
+    """Refuse to run when the game is elevated and this process is not (Windows UIPI drops input).
+
+    Returns normally when both sides match, or when either elevation cannot be determined; the
+    per-input window guards still protect that case.
+    """
+    if not token_elevated(game_pid):
+        return  # not elevated, or unknown: do not block
+    if current_process_elevated() is False:
+        raise ElevationMismatch(ELEVATION_MISMATCH_MESSAGE)
 
 
 def _client_rect_screen(hwnd: int) -> Rect:

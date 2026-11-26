@@ -278,3 +278,73 @@ python tools/probe.py --no-click
 若 10 秒内没有点到游戏窗口，则打印「游戏窗口在 10 秒内没有来到最前，未采集；请先点一下游戏
 窗口再重试。」、退出码 2，且不会写出任何差异结果。成功进入采集后，四个按钮与 `title_band`
 应仍为差异 0、原点 `(0, 0)`。
+
+## Elevation check
+
+现场确认：游戏客户端进程令牌 `TokenElevation = 1`（以管理员身份运行），而本程序不是。
+Windows UIPI 因此拦截所有模拟输入：`PostMessage` 返回错误 5（拒绝访问），`SendInput` /
+`SetCursorPos` 静默失效。此前用户看到的点击没有任何效果。程序现在会在采集/点击前检测权限，
+不匹配时用中文说明并拒绝运行，而不是静默失败。
+
+### 变更（file:line）
+
+- `mhxy_trade/winapi.py:87-92` 新增 `ElevationMismatch(RuntimeError)` 与
+  `ELEVATION_MISMATCH_MESSAGE`（含「游戏以管理员身份运行」「请右键以管理员身份重新打开终端，
+  再运行本程序」）。
+- `mhxy_trade/winapi.py:94-166` 新增 `token_elevated(pid)`、`current_process_elevated()`、
+  `_token_elevated()` 与 `check_input_elevation(game_pid)`：ctypes 调用
+  `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `OpenProcessToken(TOKEN_QUERY)` →
+  `GetTokenInformation(TokenElevation)`；显式设置 64 位安全的 argtypes/restype，进程与令牌句柄
+  都会关闭（当前进程伪句柄不关闭）。无法判断时返回 None 且不拦截；只有「游戏已提权且本进程
+  未提权」才抛 `ElevationMismatch`。
+- `tools/probe.py:101-108` 选中唯一窗口后、任何采集/点击之前调用
+  `check_input_elevation(win.pid)`；不匹配时打印中文、退出码 2，不写差异结果。
+- `tools/input_probe.py:69-75` 同样在任何采集/点击之前检查；不匹配时打印中文并退出 2。
+- `tools/input_probe.py:46,97` 修复 `win32api.SetCursorPos(x, y)` →
+  `SetCursorPos((x, y))`（pywin32 只接受一个元组）。
+- `mhxy_trade/cli.py:27-28,209-212,252-254,463-465` `run` 命令取到游戏窗口后立即检查；
+  `ElevationMismatch` 单独映射为退出码 2 并原样打印中文消息（不加「操作失败：」前缀）。
+- 文档 `docs/superpowers/specs/2026-11-25-mhxy-auto-trade-design.md`：第 3 节约束与 6.6 操作
+  各加一行「本程序必须以管理员身份运行；游戏客户端以管理员权限运行，普通权限进程的模拟输入
+  会被 Windows UIPI 拦截。**[已验证]**」。
+- `config.example.toml` 未改。
+
+### 覆盖测试
+
+- `tests/test_winapi_guards.py::test_check_input_elevation`（6 例，monkeypatch 两个令牌函数）：
+  游戏已提权 + 本进程未提权 → `ElevationMismatch` 且消息含两段必需中文；双方都未提权、
+  双方都提权、游戏未知、本进程未知 → 不抛。
+- `tests/test_cli.py::test_run_refuses_without_capture_or_input_on_elevation_mismatch`：
+  用 `ScriptedGame`（附 `.win.pid`）+ `game_factory`，检查抛错时退出码 2、中文消息、
+  `game.calls == []`（无 capture/window_ok）、`game.actions == []`（无输入）。
+- `tests/test_probe_foreground.py::test_main_refuses_before_capture_when_input_would_be_blocked`：
+  `find_game_windows` / `check_input_elevation` 替身，退出码 2、`capture_client` 未被调用、
+  未写报告。既有 probe 测试补了 `check_input_elevation` 的 no-op 替身，测试全程不查询真实
+  进程/窗口/输入。
+- `tests/test_input_probe.py`：`py_compile` 通过；AST 断言两处 `SetCursorPos` 都只传一个
+  两元素元组。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_winapi_guards.py tests/test_cli.py tests/test_probe_foreground.py tests/test_probe_regions.py tests/test_input_probe.py -q
+49 passed in 0.72s
+```
+
+```text
+$ python -m pytest -q
+363 passed in 17.22s
+```
+
+### 用户需要现场复验
+
+游戏客户端以管理员身份运行，所以请**右键终端 → 以管理员身份运行**，再执行：
+
+```text
+python tools/input_probe.py
+```
+
+预期不再出现「点击没有反应」而程序照常跑：权限检查通过后，按提示在 90 秒内点一下游戏窗口，
+探测会真实切换「召唤兽 / 物品」视图；若忘记用管理员终端启动，程序会打印「游戏以管理员身份
+运行……」并退出 2，不会再静默空点。
+

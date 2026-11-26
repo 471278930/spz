@@ -24,7 +24,8 @@ from .pricebook import PriceBook, PriceBookError
 from .reader import TradeReader
 from .runner import TradeRunner
 from .templates import TemplateStore
-from .winapi import LiveGame, find_game_windows, foreground_hint, wait_for_foreground
+from .winapi import (ElevationMismatch, LiveGame, check_input_elevation, find_game_windows,
+                     foreground_hint, wait_for_foreground)
 
 PRICE_FILE = "price.csv"
 MODES = ("observe", "fill", "auto")
@@ -205,6 +206,12 @@ def _require_game(game_factory: Callable[[], Game] | None) -> Game:
     return game
 
 
+def _game_window_pid(game: Game) -> int | None:
+    """The pid behind ``game``, or None for test doubles that carry no real window."""
+    pid = getattr(getattr(game, "win", None), "pid", None)
+    return pid if isinstance(pid, int) else None
+
+
 def _pause(clock: Clock, seconds: float) -> None:
     if seconds > 0:
         clock.sleep(seconds)
@@ -242,6 +249,9 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
         )
 
     game = _require_game(game_factory)
+    pid = _game_window_pid(game)
+    if pid is not None:
+        check_input_elevation(pid)  # elevated game + non-elevated helper: UIPI drops all input
     clock = clock or _SystemClock()
     stop = threading.Event()
     hotkey = None
@@ -449,6 +459,9 @@ def main(argv: Sequence[str] | None = None, *, game_factory: Callable[[], Game] 
         return 2
     except EnrollError as exc:
         print(f"录入失败：{exc}")
+        return 2
+    except ElevationMismatch as exc:
+        print(str(exc))
         return 2
     except (OSError, RuntimeError) as exc:
         print(f"操作失败：{exc}")

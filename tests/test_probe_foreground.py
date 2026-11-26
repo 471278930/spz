@@ -58,6 +58,7 @@ def test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front(
     fake_win = GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE))
     captures = []
     monkeypatch.setattr(winapi, "find_game_windows", lambda: [fake_win])
+    monkeypatch.setattr(winapi, "check_input_elevation", lambda pid: None)
     monkeypatch.setattr(winapi, "dpi_scale_percent", lambda hwnd=None: 100)
     monkeypatch.setattr(winapi, "wait_for_foreground", lambda *a, **k: False)
     monkeypatch.setattr(winapi, "capture_client", lambda win, method: captures.append(method))
@@ -72,3 +73,27 @@ def test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front(
     text = "\n".join(reports[0])
     assert "未采集" in text
     assert "静态区域差异" not in text
+
+
+def test_main_refuses_before_capture_when_input_would_be_blocked(monkeypatch, tmp_path, capsys):
+    fake_win = GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE))
+    captures = []
+
+    def refuse(pid):
+        raise winapi.ElevationMismatch(winapi.ELEVATION_MISMATCH_MESSAGE)
+
+    monkeypatch.setattr(winapi, "find_game_windows", lambda: [fake_win])
+    monkeypatch.setattr(winapi, "check_input_elevation", refuse)
+    monkeypatch.setattr(winapi, "dpi_scale_percent", lambda hwnd=None: 100)
+    monkeypatch.setattr(winapi, "capture_client", lambda win, method: captures.append(method))
+    reports = []
+    monkeypatch.setattr(probe, "_write_report", reports.append)
+
+    rc = probe.main(["--out", str(tmp_path)])
+
+    assert rc == 2
+    assert captures == []              # no capture before the refusal
+    assert reports == []               # nothing compared or reported
+    out = capsys.readouterr().out
+    assert "游戏以管理员身份运行" in out
+    assert "请右键以管理员身份重新打开终端，再运行本程序" in out

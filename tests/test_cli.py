@@ -1,10 +1,13 @@
 """The operator-facing command line: exit codes, Chinese messages, and check-table."""
 import io
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from mhxy_trade import cli as cli_module
+from mhxy_trade import winapi
 from mhxy_trade.cli import GameUnavailable, main
 from mhxy_trade.imaging import save_png
 from mhxy_trade.layout import park_point
@@ -174,6 +177,29 @@ def test_run_refuses_when_no_game_window(tmp_path):
         rc = main(["run", "--config", str(complete_cfg(tmp_path))],
                   game_factory=factory, clock=FakeClock())
     assert rc == 2 and "游戏窗口" in out.getvalue()
+
+
+def test_run_refuses_without_capture_or_input_on_elevation_mismatch(tmp_path, monkeypatch):
+    game = ScriptedGame()
+    game.win = SimpleNamespace(pid=4242)
+    seen = []
+
+    def refuse(pid):
+        seen.append(pid)
+        raise winapi.ElevationMismatch(winapi.ELEVATION_MISMATCH_MESSAGE)
+
+    monkeypatch.setattr(cli_module, "check_input_elevation", refuse)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(complete_cfg(tmp_path))],
+                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=FakeClock())
+    text = out.getvalue()
+    assert rc == 2
+    assert seen == [4242]
+    assert "游戏以管理员身份运行" in text
+    assert "请右键以管理员身份重新打开终端，再运行本程序" in text
+    assert game.calls == []      # no capture, no window_ok, no input
+    assert game.actions == []
 
 
 class _ImmediateStop:
