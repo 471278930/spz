@@ -143,6 +143,22 @@ class _ClockStop:
         self._set = True
 
 
+class _ForegroundAfter:
+    """Wraps a ScriptedGame: window_ok() turns True only after `ready_after` polls (None: never)."""
+
+    def __init__(self, game, ready_after):
+        self._game = game
+        self._ready_after = ready_after
+        self.polls = 0
+
+    def window_ok(self):
+        self.polls += 1
+        return self._ready_after is not None and self.polls > self._ready_after
+
+    def __getattr__(self, name):
+        return getattr(self._game, name)
+
+
 def test_observe_mode_only_moves_and_clicks_tabs(one_item_trade):
     s = one_item_trade(); out = s.runner(mode="observe").run_once()
     assert out.kind == "observed" and out.total == 100 and not any(a[0] == "type" for a in s.game.actions)
@@ -290,6 +306,38 @@ def test_run_forever_idle_path_advances_the_clock(one_item_trade, fixture_frame)
     s.logbook = StubLogbook(s.stop)
     assert s.run_until_stopped() == []
     assert s.clock.now() > 0
+
+
+# ---- Finding 2: a trade window is ready only in the foreground ------------------------------------------------
+def test_wait_for_window_waits_while_not_foreground(one_item_trade):
+    # The operator is in the terminal: the trade window is already on screen, but window_ok() is
+    # false for the first polls.  _wait_for_window must not return True until the game is in front.
+    s = one_item_trade()
+    runner = s.runner(mode="auto")
+    runner.game = _ForegroundAfter(s.game, ready_after=3)
+    assert runner._wait_for_window() is True
+    assert runner.game.polls >= 4        # it recounted every not-ready poll before returning
+    assert s.clock.now() > 0
+    assert s.game.actions == []          # only polls/captures, never an input
+
+
+def test_wait_for_window_stops_without_foreground(one_item_trade):
+    s = one_item_trade()
+    s.stop = _ClockStop(s.clock, after=0.2)
+    runner = s.runner(mode="auto")
+    runner.game = _ForegroundAfter(s.game, ready_after=None)
+    assert runner._wait_for_window() is False
+    assert s.clock.now() >= 0.2
+    assert s.game.actions == []
+
+
+def test_run_forever_aborts_without_input_when_foreground_never_arrives(one_item_trade):
+    s = one_item_trade()
+    s.stop = _ClockStop(s.clock, after=0.2)
+    runner = s.runner(mode="auto")
+    runner.game = _ForegroundAfter(s.game, ready_after=None)
+    runner.run_forever()
+    assert s.logbook.records == [] and s.game.actions == []
 
 
 def test_unknown_screen_logs_the_popup_frame_not_the_decision_frame(one_item_trade):

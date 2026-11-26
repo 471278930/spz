@@ -24,6 +24,7 @@ _KEYS = {
     "step_timeout_s",
     "settle_s",
     "finalize_timeout_s",
+    "foreground_wait_s",
     "stop_hotkey",
     "data_dir",
     "log_dir",
@@ -44,6 +45,8 @@ class Config:
     step_timeout_s: float = 5
     settle_s: float = 0.3  # wait for the UI to settle after every action
     finalize_timeout_s: float = 30
+    # How long `run` waits for the game window to become the foreground window before giving up.
+    foreground_wait_s: float = 10
     stop_hotkey: str = "ctrl+alt+f12"
     data_dir: Path = Path("data")
     log_dir: Path = Path("logs")
@@ -68,7 +71,8 @@ class Config:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
                 raise ConfigError(f"配置项 {name} 必须是正整数或留空（当前 {value!r}）")
-        for name in ("wait_confirm_s", "step_timeout_s", "settle_s", "finalize_timeout_s"):
+        for name in ("wait_confirm_s", "step_timeout_s", "settle_s", "finalize_timeout_s",
+                     "foreground_wait_s"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise ConfigError(f"配置项 {name} 必须是非负数（当前 {value!r}）")
@@ -123,6 +127,7 @@ class Config:
             step_timeout_s=_float_or_default(data, "step_timeout_s", 5),
             settle_s=_float_or_default(data, "settle_s", 0.3),
             finalize_timeout_s=_float_or_default(data, "finalize_timeout_s", 30),
+            foreground_wait_s=_float_or_default(data, "foreground_wait_s", 10),
             stop_hotkey=_str_or_default(data, "stop_hotkey", "ctrl+alt+f12"),
             data_dir=Path(_str_or_default(data, "data_dir", "data")),
             log_dir=Path(_str_or_default(data, "log_dir", "logs")),

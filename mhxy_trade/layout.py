@@ -2,7 +2,7 @@
 
 Every number below was measured pixel by pixel on the reference screenshots (docs/reference/screenshots), in
 *screenshot* coordinates; the public functions subtract SCREENSHOT_CLIENT_ORIGIN and return *client-area*
-coordinates (what Game.capture() returns, 1024x768). If the origin estimate ever turns out wrong, change that one
+coordinates (what Game.capture() returns, CLIENT_SIZE). If the origin ever turns out wrong, change that one
 constant, rerun tools/make_assets.py and commit the regenerated mhxy_trade/assets/*.png.
 
 Measurements (screenshots 01 and 06, exact box edges, border pixels included):
@@ -18,11 +18,10 @@ from __future__ import annotations
 
 from .model import Rect, Side, View
 
-CLIENT_SIZE = (1024, 768)
-
-# Where the client area's top-left corner sits inside the reference screenshots (1036x831 minus 1024x768).
-# ESTIMATE until the live probe confirms it (Task 13); the only copy in the code base.
-SCREENSHOT_CLIENT_ORIGIN = (6, 63)
+# Verified by the live probe (docs/superpowers/probe-report.md): the client area is exactly the
+# reference screenshots (1036x831), so its top-left corner is the top-left of every screenshot.
+CLIENT_SIZE = (1036, 831)
+SCREENSHOT_CLIENT_ORIGIN = (0, 0)
 
 # ---- seeds, screenshot coordinates ------------------------------------------------------------------------------
 _DIALOG = (106, 70, 501, 359)

@@ -8,14 +8,14 @@ from conftest import FIXTURE_CLIENT_ORIGIN
 from mhxy_trade import layout
 from mhxy_trade.assets import ASSET_NAMES, load_assets
 from mhxy_trade.imaging import load_png
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, park_point, qty_rect, silver_rect,
-                               slot_rect, summon_row_rect, tab_rect, title_band_rect, tooltip_search_rect,
-                               trade_button_rect, view_probe_rect)
+from mhxy_trade.layout import (CLIENT_SIZE, cancel_button_rect, checkbox_rect, dialog_rect, park_point, qty_rect,
+                               silver_rect, slot_rect, summon_row_rect, tab_rect, title_band_rect,
+                               tooltip_search_rect, trade_button_rect, view_probe_rect)
 from mhxy_trade.model import Rect
 
 from helpers import center, close_to, crop_row, crop_slot, to_client
 
-CLIENT_W, CLIENT_H = 1024, 768
+CLIENT_W, CLIENT_H = CLIENT_SIZE
 # tooltip rectangles measured on screenshots 07, 08, 09 (screenshot coordinates, 1px border colour 248,252,248)
 OBSERVED_TOOLTIPS = [Rect(6, 128, 314, 170), Rect(53, 126, 314, 170), Rect(129, 149, 314, 170)]
 
@@ -42,6 +42,12 @@ def _every_rect():
 
 def test_origin_has_a_single_source():
     assert FIXTURE_CLIENT_ORIGIN is layout.SCREENSHOT_CLIENT_ORIGIN
+
+
+def test_verified_client_geometry():
+    # The live probe proved the client area equals the reference screenshots exactly.
+    assert layout.CLIENT_SIZE == (1036, 831)
+    assert layout.SCREENSHOT_CLIENT_ORIGIN == (0, 0)
 
 
 def test_to_client_subtracts_the_origin():

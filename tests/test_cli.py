@@ -199,6 +199,53 @@ def test_run_starts_and_stops_cleanly(tmp_path):
     assert rc == 0 and "开始运行" in out.getvalue() and "停止" in out.getvalue()
 
 
+class _ForegroundAfter:
+    """Wraps a game: window_ok() turns True only after `ready_after` polls (None: never)."""
+
+    def __init__(self, game, ready_after):
+        self._game = game
+        self._ready_after = ready_after
+        self.polls = 0
+
+    def window_ok(self):
+        self.polls += 1
+        return self._ready_after is not None and self.polls > self._ready_after
+
+    def __getattr__(self, name):
+        return getattr(self._game, name)
+
+
+def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
+    base = ScriptedGame()
+    game = _ForegroundAfter(base, ready_after=2)
+    clock = FakeClock()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(complete_cfg(tmp_path))],
+                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=clock)
+    text = out.getvalue()
+    assert rc == 0
+    assert game.polls == 3               # waited through two not-ready polls, then ran
+    assert clock.now() == pytest.approx(0.4)
+    assert text.count("请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。") == 1
+    assert base.actions == []            # no input while the game was not in front
+
+
+def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):
+    base = ScriptedGame()
+    game = _ForegroundAfter(base, ready_after=None)
+    clock = FakeClock()
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(complete_cfg(tmp_path))],
+                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=clock)
+    text = out.getvalue()
+    assert rc == 2 and "没有来到最前" in text
+    assert text.count("请在") == 1
+    assert clock.now() >= 10             # the configured timeout was honoured
+    assert base.actions == []
+
+
 # ---- enroll -----------------------------------------------------------------------------------------------
 def test_cli_enroll_item_from_png(tmp_path, fixture_frame):
     cfg = cfg_with_table(tmp_path)

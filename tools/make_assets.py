@@ -25,7 +25,7 @@ SOURCE_FIXTURES = (1, 2, 6)
 
 
 def load_fixture_frame(n: int) -> Image:
-    """Client-area crop (1024x768) of reference screenshot n."""
+    """Client-area crop (layout.CLIENT_SIZE) of reference screenshot n."""
     matches = sorted(FIXTURES.glob(f"{n:02d}-*.png"))
     if not matches:
         raise FileNotFoundError(f"no reference screenshot {n:02d} in {FIXTURES}")

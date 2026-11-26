@@ -20,6 +20,8 @@ step_timeout_s = 5
 settle_s = 0.3
 # 点“交易”后等待窗口关闭的最长秒数。
 finalize_timeout_s = 30
+# 启动 run 后等待游戏窗口来到最前的秒数。程序会提示你在该时间内点击游戏窗口。
+foreground_wait_s = 10
 # 全局停止热键：任何时候按下都会立即停止所有自动操作。
 stop_hotkey = "ctrl+alt+f12"
 

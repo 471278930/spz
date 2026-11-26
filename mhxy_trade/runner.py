@@ -285,12 +285,18 @@ class TradeRunner:
 
     # ---- run_forever helpers --------------------------------------------------------------------------------
     def _wait_for_window(self) -> bool:
-        """Block until a trade window is visible; False once stop is set."""
+        """Block until a foreground trade window is visible; False once stop is set.
+
+        A trade window only counts as ready when the game window is also in the foreground: while
+        the operator is in the terminal a trade that arrives must wait, not start a pass that would
+        immediately abort for a lost foreground.  The foreground is re-checked after the (possibly
+        slow) capture so a window that left the front meanwhile keeps waiting.
+        """
         while not self.stop.is_set():
             if not self.game.window_ok():
                 self.clock.sleep(self._poll())
                 continue
-            if trade_window_present(self._capture()):
+            if trade_window_present(self._capture()) and self.game.window_ok():
                 return True
             self.clock.sleep(self._poll())
         return False

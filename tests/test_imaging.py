@@ -1,11 +1,13 @@
 import numpy as np
 
 from mhxy_trade.imaging import paste
+from mhxy_trade.layout import CLIENT_SIZE
 from mhxy_trade.model import Rect
 
 
 def test_fixture_frame_is_client_size(fixture_frame):
-    assert fixture_frame(1).shape == (768, 1024, 3)
+    w, h = CLIENT_SIZE
+    assert fixture_frame(1).shape == (h, w, 3)
 
 
 def test_fixture_raw_is_full_screenshot(fixture_raw):

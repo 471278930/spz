@@ -79,6 +79,7 @@ def test_defaults_when_keys_omitted(tmp_path):
         step_timeout_s=5,
         settle_s=0.3,
         finalize_timeout_s=30,
+        foreground_wait_s=10,
         stop_hotkey="ctrl+alt+f12",
         data_dir=Path("data"),
         log_dir=Path("logs"),
@@ -97,6 +98,7 @@ wait_confirm_s = 10.5
 step_timeout_s = 2
 settle_s = 0.1
 finalize_timeout_s = 12
+foreground_wait_s = 7
 stop_hotkey = "ctrl+f9"
 data_dir = "d:/data"
 log_dir = "d:/logs"
@@ -112,6 +114,7 @@ log_dir = "d:/logs"
     assert cfg.step_timeout_s == 2.0 and isinstance(cfg.step_timeout_s, float)
     assert cfg.settle_s == 0.1
     assert cfg.finalize_timeout_s == 12.0
+    assert cfg.foreground_wait_s == 7.0 and isinstance(cfg.foreground_wait_s, float)
     assert cfg.stop_hotkey == "ctrl+f9"
     assert cfg.data_dir == Path("d:/data") and cfg.log_dir == Path("d:/logs")
     assert cfg.tooltip_lines == {"魔兽要诀": (0, -1), "九眼天珠": (1,)}
@@ -125,6 +128,8 @@ log_dir = "d:/logs"
     ("max_silver_digits = 0", "max_silver_digits"),
     ('wait_confirm_s = "60"', "wait_confirm_s"),
     ("settle_s = -0.1", "settle_s"),
+    ("foreground_wait_s = -1", "foreground_wait_s"),
+    ('foreground_wait_s = "10"', "foreground_wait_s"),
     ("stop_hotkey = 3", "stop_hotkey"),
     ("data_dir = 3", "data_dir"),
 ])

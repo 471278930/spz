@@ -1,8 +1,10 @@
 import pytest
 
 from mhxy_trade import winapi
+from mhxy_trade.layout import CLIENT_SIZE
 from mhxy_trade.winapi import GameWindow, GameWindowNotReady, LiveGame
 from mhxy_trade.model import Rect
+from tests.fakes import FakeClock
 
 
 @pytest.fixture
@@ -14,8 +16,8 @@ def sent(monkeypatch):
 
 @pytest.fixture
 def game(monkeypatch):
-    monkeypatch.setattr(winapi, "_client_rect_screen", lambda hwnd: Rect(0, 0, 1024, 768))
-    return LiveGame(GameWindow(1, "t", "c", 2, Rect(0, 0, 1024, 768)), "grab")
+    monkeypatch.setattr(winapi, "_client_rect_screen", lambda hwnd: Rect(0, 0, *CLIENT_SIZE))
+    return LiveGame(GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE)), "grab")
 
 
 @pytest.mark.parametrize("action", [
@@ -92,3 +94,46 @@ def test_client_rect_api_failure_raises(monkeypatch):
     monkeypatch.setattr(winapi, "_user32", FakeUser32())
     with pytest.raises(GameWindowNotReady):
         winapi._client_rect_screen(123)
+
+
+class _ForegroundAfter:
+    """A game whose window_ok() turns True only after `ready_after` polls (None: never)."""
+
+    def __init__(self, ready_after: int | None) -> None:
+        self.ready_after = ready_after
+        self.polls = 0
+
+    def window_ok(self) -> bool:
+        self.polls += 1
+        return self.ready_after is not None and self.polls > self.ready_after
+
+
+def test_wait_for_foreground_returns_at_once_when_already_ready():
+    game = _ForegroundAfter(ready_after=0)
+    clock = FakeClock()
+    waits = []
+    assert winapi.wait_for_foreground(game, 10, clock, on_wait=lambda: waits.append(1)) is True
+    assert game.polls == 1 and clock.now() == 0
+    assert waits == []  # no instruction when the game is already in front
+
+
+def test_wait_for_foreground_polls_until_ready_and_instructs_once():
+    game = _ForegroundAfter(ready_after=2)
+    clock = FakeClock()
+    waits = []
+    assert winapi.wait_for_foreground(game, 10, clock,
+                                      on_wait=lambda: waits.append(clock.now())) is True
+    assert game.polls == 3
+    assert clock.now() == pytest.approx(0.4)
+    assert waits == [0.0]  # the instruction is shown once, before the first 0.2 s wait
+
+
+def test_wait_for_foreground_times_out():
+    game = _ForegroundAfter(ready_after=None)
+    clock = FakeClock()
+    waits = []
+    assert winapi.wait_for_foreground(game, 0.5, clock, on_wait=lambda: waits.append(1)) is False
+    assert clock.now() == pytest.approx(0.6)
+    assert waits == [1]
+    assert winapi.foreground_hint(10) == (
+        "请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。")

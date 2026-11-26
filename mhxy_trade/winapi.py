@@ -8,12 +8,12 @@ import ctypes
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Literal
+from typing import Callable, Literal, Protocol
 
 import numpy as np
 from PIL import ImageGrab
 
-from .model import Image, Rect
+from .model import Clock, Image, Rect
 
 GAME_EXES = ("mhtab.exe", "mhmain.exe")
 PW_CLIENTONLY = 0x1
@@ -267,3 +267,41 @@ class LiveGame:
             time.sleep(0.03)
             _send(_key(vk, True))
             time.sleep(0.03)
+
+
+_FOREGROUND_POLL_S = 0.2
+
+
+class _ForegroundCheckable(Protocol):
+    def window_ok(self) -> bool: ...
+
+
+def foreground_hint(timeout_s: float) -> str:
+    """The Chinese instruction shown once while waiting for the game to come to the front."""
+    return f"请在 {timeout_s:g} 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。"
+
+
+def wait_for_foreground(win: _ForegroundCheckable, timeout_s: float, clock: Clock | None = None,
+                        on_wait: Callable[[], None] | None = None) -> bool:
+    """Wait until ``win.window_ok()`` is true, polling every 0.2 s, up to ``timeout_s``.
+
+    The caller starts the CLI from a terminal, so the terminal owns the foreground and the game is
+    not ready for input until the operator clicks it.  ``on_wait`` is called once, the first time the
+    window is not ready, so the instruction is printed a single time; it is not called when the
+    window is already in front.  ``clock`` is the injected clock (``now``/``sleep``); without one,
+    real time is used.  Returns True when ready, False on timeout.
+    """
+    now = clock.now if clock is not None else time.monotonic
+    sleep = clock.sleep if clock is not None else time.sleep
+    deadline = now() + timeout_s
+    told = False
+    while True:
+        if win.window_ok():
+            return True
+        if not told:
+            if on_wait is not None:
+                on_wait()
+            told = True
+        if now() >= deadline:
+            return False
+        sleep(_FOREGROUND_POLL_S)

@@ -17,10 +17,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
+from mhxy_trade.layout import CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN  # noqa: E402
 from mhxy_trade.model import Rect  # noqa: E402
 
-PROVISIONAL_ORIGIN = (6, 63)
-# Seed rectangles in screenshot coordinates (reference screenshot 01).
+# Seed rectangles in screenshot coordinates (reference screenshot 01).  The client area is exactly
+# the screenshot, so these are also the client-area coordinates (SCREENSHOT_CLIENT_ORIGIN is (0, 0)).
 REGIONS = {
     "title_band": Rect(107, 70, 500, 20),
     "btn_items": Rect(384, 107, 68, 20),
@@ -31,6 +32,7 @@ REGIONS = {
 LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switching 物品 -> 召唤兽
 SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
+FOREGROUND_WAIT_S = 10
 
 
 def main(argv=None) -> int:
@@ -64,13 +66,16 @@ def main(argv=None) -> int:
     win = wins[0]
     scale = winapi.dpi_scale_percent(win.hwnd)
     lines.append(f"- (b) 客户区尺寸: {win.client.w}x{win.client.h}"
-                 + ("" if (win.client.w, win.client.h) == (1024, 768) else "  **不是 1024x768，需报告用户**"))
+                 + ("" if (win.client.w, win.client.h) == CLIENT_SIZE
+                    else f"  **不是 {CLIENT_SIZE[0]}x{CLIENT_SIZE[1]}，需报告用户**"))
     lines.append(f"- (e) DPI 缩放: {scale}%" + ("" if scale == 100 else "  **必须为 100%**"))
+    lines.append("- 静态区域只取交易框标题栏和四个按钮（物品/召唤兽/交易/取消）；"
+                 "对方姓名、等级文字和游戏场景是动态的，已排除。")
 
     out = Path(args.out)
     out.mkdir(exist_ok=True)
     ref = load_png(sorted((ROOT / "docs" / "reference" / "screenshots").glob("01-*.png"))[0])
-    ox, oy = PROVISIONAL_ORIGIN
+    ox, oy = SCREENSHOT_CLIENT_ORIGIN
 
     gate_ok = False
     best_method = None
@@ -102,7 +107,7 @@ def main(argv=None) -> int:
         lines.append(f"  - (c) {method} 静态区域差异为 0: {'是' if consistent else '否'}"
                      + (f"; 截图原点 = {next(iter(offsets))}" if consistent else ""))
         if consistent and not gate_ok:
-            gate_ok, best_method, real_origin = True, method, next(iter(offsets))
+            gate_ok, best_method = True, method
     if not gate_ok:
         lines += ["- **闸门失败：没有任何截图方式的静态区域差异为 0。停止，向用户报告。**", ""]
         _write_report(lines)
@@ -115,17 +120,19 @@ def main(argv=None) -> int:
         return 0
 
     game = winapi.LiveGame(win, best_method)
-    if not game.window_ok():
-        lines += ["- (d) 窗口不是前台窗口或已最小化，跳过点击。请把游戏窗口切到最前。", ""]
+    if not winapi.wait_for_foreground(
+            game, FOREGROUND_WAIT_S,
+            on_wait=lambda: print(winapi.foreground_hint(FOREGROUND_WAIT_S))):
+        lines += [f"- (d) 游戏窗口在 {FOREGROUND_WAIT_S:g} 秒内没有来到最前，已跳过点击。", ""]
         _write_report(lines)
         print("游戏窗口不在最前，无法点击。")
         return 4
 
     def client_pos(name: str):
         r = REGIONS[name]
-        return Rect(r.x - real_origin[0], r.y - real_origin[1], r.w, r.h).center()
+        return Rect(r.x - ox, r.y - oy, r.w, r.h).center()
 
-    panel = Rect(LEFT_PANEL.x - real_origin[0], LEFT_PANEL.y - real_origin[1], LEFT_PANEL.w, LEFT_PANEL.h)
+    panel = Rect(LEFT_PANEL.x - ox, LEFT_PANEL.y - oy, LEFT_PANEL.w, LEFT_PANEL.h)
     clicked_summons = False
     try:
         before = panel.crop(game.capture()).copy()
