@@ -30,6 +30,90 @@ from .winapi import (ElevationMismatch, GameWindowNotReady, LiveGame, check_inpu
 PRICE_FILE = "price.csv"
 MODES = ("observe", "fill", "auto")
 
+# Operator-facing Chinese for the outcome kinds and machine reason names.  The reason map covers
+# every name the decision and the runner currently emit; anything else is shown verbatim.
+_KIND_ZH = {
+    "completed": "成交",
+    "observed": "观察",
+    "filled": "已填价",
+    "rejected": "拒绝",
+    "cancelled": "已取消",
+    "aborted": "中止",
+}
+_REASON_ZH = {
+    # decision.Reason
+    "UNKNOWN_ITEM": "未知物品",
+    "UNKNOWN_SUMMON": "未知召唤兽",
+    "NOT_IN_TABLE": "不在价格表",
+    "VARIANT_NOT_LISTED": "变体未列价",
+    "QTY_UNREADABLE": "数量无法识别",
+    "OTHER_SILVER_UNREADABLE": "对方银两无法识别",
+    "OTHER_PAYS": "对方付银两",
+    "EMPTY_TRADE": "空交易",
+    "ZERO_TOTAL": "总价为零",
+    "OVER_CAP": "超过上限",
+    "DIGITS_OVERFLOW": "位数超限",
+    # runner.TradeRunner
+    "STOPPED": "已停止",
+    "WINDOW_LOST": "游戏窗口丢失",
+    "NO_WINDOW": "交易窗口不存在",
+    "NO_TOTAL": "没有总价",
+    "UNKNOWN_VIEW": "未知视图",
+    "CONFIRM_TIMEOUT": "等待确认超时",
+    "READ_ERROR": "读取失败",
+    "SILVER_MISMATCH": "银两校验不一致",
+    "CHECKBOX_NOT_CHECKED": "确认框未勾选",
+    "INPUT_BLOCKED": "输入被阻止",
+    "UNKNOWN_SCREEN": "未知画面",
+    "FINALIZE_TIMEOUT": "成交确认超时",
+    "OWN_SILVER_NOT_BLANK": "己方银两框非空",
+    "OWN_SILVER_UNREADABLE": "己方银两无法识别",
+    "OWN_CONFIRM_CHECKED": "己方确认框已勾选",
+    "OWN_CONFIRM_UNKNOWN": "己方确认框无法识别",
+}
+
+
+def format_outcome(outcome, reading) -> str:
+    """One Chinese summary line for the console: kind, total, items, summons, reasons, silver.
+
+    ``reading`` may be None (a trade that never got read); missing fields never raise.
+    """
+    parts = [f"本笔结果：{_KIND_ZH.get(outcome.kind, outcome.kind)}"]
+    total = getattr(outcome, "total", None)
+    parts.append(f"总价 {total if total is not None else '无'}")
+    if reading is not None:
+        for slot in reading.items:
+            if slot.state == "empty":
+                continue
+            name = slot.name or "未知物品"
+            if slot.qty is None:
+                parts.append(name)
+            else:
+                parts.append(f"{name}×{slot.qty}")
+        for slot in reading.summons:
+            if slot.state == "empty":
+                continue
+            parts.append(slot.name or "未知召唤兽")
+    reasons = getattr(outcome, "reasons", ()) or ()
+    if reasons:
+        translated = "、".join(_REASON_ZH.get(reason, reason) for reason in reasons)
+        parts.append(f"原因：{translated}")
+    other_silver = getattr(reading, "other_silver", None) if reading is not None else None
+    parts.append(f"对方银两 {other_silver if other_silver is not None else '未知'}")
+    return "｜".join(parts)
+
+
+class _SummaryLogbook:
+    """Proxy around the real Logbook: save the record, then print the operator summary line."""
+
+    def __init__(self, inner: Logbook) -> None:
+        self._inner = inner
+
+    def record(self, outcome, reading, frame):
+        result = self._inner.record(outcome, reading, frame)
+        print(format_outcome(outcome, reading))
+        return result
+
 
 class GameUnavailable(Exception):
     """No single game window to attach to (none open, or more than one)."""
@@ -295,7 +379,8 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
                 "请点击游戏窗口使其位于最前后再试。")
         if ready:
             reader = TradeReader(game, store, book, cfg, clock, stop)
-            runner = TradeRunner(game, reader, book, store, cfg, Logbook(cfg.log_dir), stop, clock)
+            runner = TradeRunner(game, reader, book, store, cfg,
+                                 _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock)
             runner.run_forever()
     except KeyboardInterrupt:
         print("收到 Ctrl+C，已停止。")

@@ -1,5 +1,6 @@
 """The operator-facing command line: exit codes, Chinese messages, and check-table."""
 import io
+import json
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 
@@ -8,12 +9,14 @@ import pytest
 
 from mhxy_trade import cli as cli_module
 from mhxy_trade import winapi
-from mhxy_trade.cli import GameUnavailable, main
-from mhxy_trade.digits import segment_glyphs
+from mhxy_trade.cli import GameUnavailable, format_outcome, main
+from mhxy_trade.digits import enroll_sample, segment_glyphs
 from mhxy_trade.imaging import save_png
 from mhxy_trade.layout import park_point, qty_rect
+from mhxy_trade.model import ItemSlot, SummonSlot, TradeReading
+from mhxy_trade.runner import TradeOutcome
 from mhxy_trade.templates import TemplateStore
-from tests.fakes import FakeClock, ScriptedGame
+from tests.fakes import FakeClock, ScriptedGame, trade_frames
 from tests.helpers import crop_qty, crop_silver, crop_slot, paste_glyphs
 
 GOOD = ("类别,名称,识别方式,变体,单价\n"
@@ -300,6 +303,101 @@ def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):
     assert text.count("请在") == 1
     assert clock.now() >= 10             # the configured timeout was honoured
     assert base.actions == []
+
+
+# ---- per-trade console summary -----------------------------------------------------------------------------
+def test_format_outcome_lists_items_summons_total_and_silver():
+    reading = TradeReading(
+        items=(ItemSlot(0, "known", "飞行符", None, 1), ItemSlot(1, "empty")),
+        summons=(SummonSlot(0, "known", "超级神狗"), SummonSlot(1, "empty")),
+        other_silver=0,
+    )
+    line = format_outcome(TradeOutcome("observed", (), 500), reading)
+
+    assert line == "本笔结果：观察｜总价 500｜飞行符×1｜超级神狗｜对方银两 0"
+
+
+def test_format_outcome_translates_known_reasons():
+    line = format_outcome(
+        TradeOutcome("rejected", ("UNKNOWN_ITEM", "QTY_UNREADABLE"), None),
+        TradeReading(items=(ItemSlot(0, "unknown"),), summons=(), other_silver=None),
+    )
+
+    assert "本笔结果：拒绝" in line
+    assert "原因：未知物品、数量无法识别" in line
+    assert "总价 无" in line
+
+
+def test_format_outcome_keeps_unknown_reasons_verbatim():
+    line = format_outcome(TradeOutcome("rejected", ("CUSTOM_CODE",), None), None)
+    assert "原因：CUSTOM_CODE" in line
+
+
+def test_format_outcome_without_reading_says_none_and_unknown():
+    line = format_outcome(TradeOutcome("aborted", ("STOPPED",), None), None)
+    assert line == "本笔结果：中止｜总价 无｜原因：已停止｜对方银两 未知"
+
+
+def test_format_outcome_names_unknown_slots():
+    line = format_outcome(
+        TradeOutcome("rejected", ("UNKNOWN_ITEM", "UNKNOWN_SUMMON"), 300),
+        TradeReading(items=(ItemSlot(0, "unknown"),), summons=(SummonSlot(0, "unknown"),),
+                     other_silver=None),
+    )
+    assert "未知物品" in line and "未知召唤兽" in line
+    assert "对方银两 未知" in line
+
+
+def test_format_outcome_translates_completed():
+    line = format_outcome(
+        TradeOutcome("completed", (), 500),
+        TradeReading(items=(ItemSlot(0, "known", "飞行符", None, 1),), summons=(),
+                     other_silver=0),
+    )
+    assert line.startswith("本笔结果：成交｜总价 500")
+
+
+def _one_item_cfg(tmp_path, fixture_frame):
+    """A config/data dir with one readable trade (精魄灵石 × 1 worth 100) and all glyphs."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "price.csv").write_text(
+        "类别,名称,识别方式,变体,单价\n物品,精魄灵石,图标,,100\n", encoding="utf-8")
+    store = TemplateStore(data_dir)
+    store.add_icon("精魄灵石", crop_slot(fixture_frame(2), 0))
+    enroll_sample(crop_qty(fixture_frame(2), "other", 0), store, "qty", "1")
+    # Fixture 04's own box shows a clean "100" (fixture 03's last glyph has the caret merged in).
+    enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
+    for font in ("qty", "silver"):
+        for digit in range(10):
+            if str(digit) not in store.glyphs(font):
+                store.add_glyph(font, str(digit), _glyph(digit))
+    return write_config(tmp_path, data_dir)
+
+
+def test_run_prints_one_summary_line_and_still_writes_the_log(
+        tmp_path, fixture_frame, monkeypatch):
+    cfg = _one_item_cfg(tmp_path, fixture_frame)
+    items, summons = trade_frames(fixture_frame)
+    game = ScriptedGame()
+    game.set_view_frames(items=items, summons=summons)
+    # Stop after the single trade's pass so the test does not spin waiting for another window.
+    monkeypatch.setattr(cli_module.TradeRunner, "run_forever", lambda self: self.run_once())
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(cfg)], game_factory=lambda: game,
+                  hotkey_factory=_NoopHotkey, clock=FakeClock())
+    text = out.getvalue()
+
+    summaries = [line for line in text.splitlines() if line.startswith("本笔结果：")]
+    assert rc == 0
+    assert len(summaries) == 1
+    assert "观察" in summaries[0] and "总价 100" in summaries[0]
+
+    logs = list((tmp_path / "logs").rglob("*.json"))
+    assert len(logs) == 1
+    assert json.loads(logs[0].read_text(encoding="utf-8"))["kind"] == "observed"
 
 
 # ---- enroll -----------------------------------------------------------------------------------------------

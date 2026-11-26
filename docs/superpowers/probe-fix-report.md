@@ -903,3 +903,41 @@ $ python -m pytest -q
 $ python -m pytest tests/test_cli.py -q
 36 passed in 1.37s
 ```
+
+## Per-trade console summary
+
+现场问题：observe 运行时控制台只打印启动行，每笔交易的结果只写进 JSON 日志，操作者以为程序没有动作。
+现在每写入一条交易记录，就在 stdout 追加一行中文摘要。
+
+### 变更（file:line）
+
+- `mhxy_trade/cli.py:33-103` 新增 `_KIND_ZH` / `_REASON_ZH` 中文对照表与
+  `format_outcome(outcome, reading) -> str`：类型译为成交/观察/已填价/拒绝/已取消/中止；总价缺失显示「无」；
+  物品显示 `名称×数量`（空格跳过、无名显示「未知物品」）；召唤兽显示名称（未知显示「未知召唤兽」）；
+  原因译为中文、未知原因原样保留，格式为 `｜原因：...`；对方银两缺失显示「未知」。
+  字段缺失时不抛异常（`getattr` + None 判断）。
+- `mhxy_trade/cli.py:106-115` 新增 `_SummaryLogbook` 代理：先调用真实 `Logbook.record`，再打印摘要。
+- `mhxy_trade/cli.py:382-383` `run` 命令改用 `_SummaryLogbook(Logbook(cfg.log_dir))`；
+  `runner.Logbook` Protocol 未变，注入 stub logbook 的测试不受影响；`Logbook` 本体未改。
+
+### 测试
+
+- `tests/test_cli.py:309-357`：`format_outcome` 覆盖 observed（物品/召唤兽/总价/对方银两）、
+  rejected 两个已知原因的中文翻译、未知原因原样保留、aborted 无 reading（无/未知）、
+  未知物品/召唤兽、completed。
+- `tests/test_cli.py:360-410` `test_run_prints_one_summary_line_and_still_writes_the_log`：
+  用 `ScriptedGame` 呈现一笔真实可读交易（精魄灵石×1、总价 100），断言 stdout 恰好一行
+  `本笔结果：` 且含「观察」「总价 100」，并断言 tmp `logs/` 下真实 `Logbook` 写出了
+  `kind == "observed"` 的 JSON。全程不接触真实窗口/输入。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_cli.py tests/test_logbook.py -q
+52 passed in 2.59s
+```
+
+```text
+$ python -m pytest -q
+424 passed in 22.97s
+```
