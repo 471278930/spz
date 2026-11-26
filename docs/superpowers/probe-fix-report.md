@@ -215,3 +215,66 @@ $ python -m pytest -q
 
 - 重跑 `python tools/probe.py`（保持交易窗口打开、游戏窗口在最前）。预期四个按钮仍为差异 0、原点 `(0, 0)`，
   且 `title_band` 现在应为差异 0 并精确匹配，`(c) grab 静态区域差异为 0: 是`；闸门通过后继续点击阶段验证。
+
+## Probe foreground-before-capture
+
+现场问题：`python tools/probe.py --no-click` 采到整帧 248 灰色。游戏窗口 hwnd 0xae16d8 可见、
+未最小化（rect 99,155–1135,986），但被 VS Code 覆盖——`grab` 抓的是屏幕像素而不是窗口表面。
+原 probe 只在点击阶段前调用 `wait_for_foreground`，因此 `--no-click`（以及任何超时路径）
+会在窗口被遮挡时照常截图并报告巨大差异。
+
+### 变更（file:line）
+
+- `tools/probe.py:38` 新增 `CAPTURE_NOT_FOREGROUND_MSG`：「游戏窗口在采集前不在最前，未采集；
+  请先点一下游戏窗口再重试。」
+- `tools/probe.py:41-42` 新增 `ForegroundGateError`。
+- `tools/probe.py:45-57` 新增 `ensure_foreground(game, timeout_s=FOREGROUND_WAIT_S, clock=None)`：
+  复用点击阶段同一个 `winapi.wait_for_foreground`（中文提示 `foreground_hint` 只打印一次）；
+  超时抛出 `ForegroundGateError`，消息为「游戏窗口在 {timeout} 秒内没有来到最前，未采集；
+  请先点一下游戏窗口再重试。」时钟可注入，测试无需真实等待。
+- `tools/probe.py:60-63` 新增 `require_foreground(game)`：每次采集前一次 `window_ok()` 复查；
+  窗口已不在最前则抛出同样的错误，不再计算/报告差异。
+- `tools/probe.py:66-70` 新增 `_abort_not_foreground(lines, error)`：把原因写入报告（不做任何
+  比较），打印中文原因，返回退出码 2。
+- `tools/probe.py:110-116` 第一次采集之前（点击与 `--no-click` 两条路径都会经过）调用
+  `ensure_foreground(probe_game)`；超时直接返回 2，不创建输出目录、不截图。
+- `tools/probe.py:126-129` `METHODS` 循环内每次 `capture_client` 前调用 `require_foreground`。
+- `tools/probe.py:169-176` 原有点击阶段的前台等待保持不变；正常运行时首次等待已满足，
+  不会额外延迟，行为与之前一致。
+
+### 覆盖测试
+
+- 新增 `tests/test_probe_foreground.py`
+  - `test_ensure_foreground_raises_when_window_never_comes_to_front`：假游戏 + `FakeClock`，
+    0.5 秒超时后抛 `ForegroundGateError`，时钟前进到 0.6，中文提示只打印一次。
+  - `test_ensure_foreground_returns_once_the_window_is_in_front`：第 3 次轮询就绪，时钟 0.4。
+  - `test_require_foreground_rejects_a_covered_window`：采集前复查拒绝被遮挡窗口。
+  - `test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front`（参数化
+    普通点击与 `--no-click` 两条路径）：`find_game_windows`、`dpi_scale_percent`、
+    `wait_for_foreground`、`capture_client` 全部替身；断言退出码 2、`capture_client` 调用次数为 0、
+    报告只有一条带原因的记录且不含「静态区域差异」。全程不接触真实窗口/输入。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_probe_foreground.py tests/test_probe_regions.py tests/test_winapi_guards.py -q
+19 passed in 0.11s
+```
+
+```text
+$ python -m pytest -q
+353 passed in 17.18s
+```
+
+### 用户需要现场复验
+
+请在游戏窗口可见、且先用鼠标点一下游戏窗口让它到最前后，按原命令重跑：
+
+```text
+python tools/probe.py --no-click
+```
+
+预期：先看到「请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。」；
+若 10 秒内没有点到游戏窗口，则打印「游戏窗口在 10 秒内没有来到最前，未采集；请先点一下游戏
+窗口再重试。」、退出码 2，且不会写出任何差异结果。成功进入采集后，四个按钮与 `title_band`
+应仍为差异 0、原点 `(0, 0)`。

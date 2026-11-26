@@ -35,6 +35,39 @@ LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switchin
 SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
 FOREGROUND_WAIT_S = 10
+CAPTURE_NOT_FOREGROUND_MSG = "游戏窗口在采集前不在最前，未采集；请先点一下游戏窗口再重试。"
+
+
+class ForegroundGateError(RuntimeError):
+    """The game window is not in front, so a capture would grab whatever window covers it."""
+
+
+def ensure_foreground(game, timeout_s: float = FOREGROUND_WAIT_S, clock=None) -> None:
+    """Wait for ``game.window_ok()`` to be true, or raise ForegroundGateError.
+
+    This is the click phase's own wait (``winapi.wait_for_foreground``), so the Chinese instruction
+    is printed once.  ``clock`` is injectable for tests, which must not wait in real time.
+    """
+    from mhxy_trade import winapi
+
+    if not winapi.wait_for_foreground(
+            game, timeout_s, clock,
+            on_wait=lambda: print(winapi.foreground_hint(timeout_s))):
+        raise ForegroundGateError(
+            f"游戏窗口在 {timeout_s:g} 秒内没有来到最前，未采集；请先点一下游戏窗口再重试。")
+
+
+def require_foreground(game) -> None:
+    """Cheap one-call re-check immediately before a capture; raise the same error if it is covered."""
+    if not game.window_ok():
+        raise ForegroundGateError(CAPTURE_NOT_FOREGROUND_MSG)
+
+
+def _abort_not_foreground(lines: list[str], error: Exception) -> int:
+    lines += [f"- (d) {error}", ""]
+    _write_report(lines)
+    print(f"未采集：{error}")
+    return 2
 
 
 def main(argv=None) -> int:
@@ -74,6 +107,14 @@ def main(argv=None) -> int:
     lines.append("- 静态区域正好是程序运行时使用的五个区域：交易框标题栏和四个按钮（物品/召唤兽/交易/取消）；"
                  "对方姓名、等级文字、游戏场景和交易框半透明边缘是动态的，已排除。")
 
+    # grab captures the screen, not the window surface: if another window covers the game, every
+    # capture is garbage.  Gate both click and --no-click runs on the window actually being in front.
+    probe_game = winapi.LiveGame(win, "grab")  # only window_ok() is used for the gate
+    try:
+        ensure_foreground(probe_game)
+    except ForegroundGateError as e:
+        return _abort_not_foreground(lines, e)
+
     out = Path(args.out)
     out.mkdir(exist_ok=True)
     ref = load_png(sorted((ROOT / "docs" / "reference" / "screenshots").glob("01-*.png"))[0])
@@ -82,6 +123,10 @@ def main(argv=None) -> int:
     gate_ok = False
     best_method = None
     for method in METHODS:
+        try:
+            require_foreground(probe_game)
+        except ForegroundGateError as e:
+            return _abort_not_foreground(lines, e)
         try:
             frame = winapi.capture_client(win, method)
         except Exception as e:  # noqa: BLE001 - report any capture failure
