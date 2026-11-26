@@ -110,3 +110,63 @@ $ python -m pytest -q
   的实测记录随本次提交一并保留。
 - `docs/superpowers/probe-report.md` 是上一次现场探测的产物（未跟踪），本次未改动。
 - 本次没有新增依赖；测试全程不接触真实窗口/游戏/输入。
+
+## Fix round 1（评审修复）
+
+评审通过整体改动，指出一个 Important 和一个 Minor，均已修复。
+
+### Important：非有限浮点配置
+
+- `mhxy_trade/config.py:11` 引入 `math`。
+- `mhxy_trade/config.py:76-80` `__post_init__` 的超时校验新增 `math.isfinite(value)`：
+  `nan` / `inf` / `-inf` 现在与 bool、负数、非数字一样抛出中文 `ConfigError`，并点名配置项。
+- `mhxy_trade/config.py:149-153` `_float_or_default` 同样拒绝非有限值，错误信息改为
+  「配置项 {key} 必须是有限的非负数字」。
+- 覆盖范围：`wait_confirm_s`、`step_timeout_s`、`settle_s`、`finalize_timeout_s`、`foreground_wait_s`
+  全部要求有限且非负。
+- 修复效果：`foreground_wait_s = nan` 不再让 `deadline = now() + nan` 永远无法超时；
+  `inf` 同样在加载时即被拒绝。
+
+### Minor：前台等待可被停止热键取消
+
+- `mhxy_trade/winapi.py:284-307` `wait_for_foreground` 新增可选参数
+  `is_stopped: Callable[[], bool] | None = None`；每次轮询最先检查它，为真立即返回 False（不发输入）。
+- `mhxy_trade/cli.py:258-269` `run` 命令传入 `is_stopped=stop.is_set`：
+  - 若等待期间停止热键触发：干净退出（退出码 0，打印「运行已停止。」），不再误报为前台超时。
+  - 若正常超时：仍以中文报错退出（退出码 2）。
+  - 若已就绪：继续进入 `run_forever`。
+
+### 新增/更新的测试
+
+- `tests/test_config.py:151-166`
+  - `test_non_finite_timeouts_are_an_error`：`foreground_wait_s` 与 `settle_s` 分别加载
+    `nan` / `inf` / `-inf`，断言 `ConfigError` 且点名叫法正确（6 例）。
+  - `test_direct_non_finite_timeout_is_refused`：直接构造 `Config(foreground_wait_s=nan/inf/-inf)`
+    也被拒绝（3 例）。
+- `tests/test_winapi_guards.py:142-157` `test_wait_for_foreground_honours_the_stop_predicate`：
+  假时钟 + 第 2 次探测即为真的停止谓词；断言 0.2 秒后返回 False、只轮询了 1 次 `window_ok()`、
+  未发送任何输入。
+- `tests/test_cli.py:202-275`：
+  - `_NoopHotkey`（不触发停止）让超时路径可测；`test_run_aborts_without_input_when_foreground_never_arrives`
+    改为使用它，仍是退出码 2、提示一次、无输入。
+  - `_ForegroundAfter` 在首次就绪时设置真实 stop 事件；`test_run_waits_for_the_foreground_window_then_starts`
+    用 `_attach_stop` 把该事件交给程序，断言等待 2 次后启动、`clock.now()==0.4`、无输入。
+- 原有 `test_run_starts_and_stops_cleanly` 现在同时覆盖「等待期间停止热键触发」：退出码 0、
+  输出含「停止」。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_config.py tests/test_winapi_guards.py tests/test_cli.py -q
+70 passed in 0.81s
+```
+
+```text
+$ python -m pytest -q
+347 passed in 17.37s
+```
+
+### 说明
+
+- 除上述两项外未改行为：所有输入守卫仍在每次 click / type / move 前检查 `window_ok()`。
+- 现场复验步骤与上文相同（重跑 `tools/probe.py`，再执行 Task 13）。

@@ -199,20 +199,50 @@ def test_run_starts_and_stops_cleanly(tmp_path):
     assert rc == 0 and "开始运行" in out.getvalue() and "停止" in out.getvalue()
 
 
+class _NoopHotkey:
+    """A stop hotkey that never fires, so the foreground wait can run to its timeout."""
+
+    def __init__(self, text, stop):
+        self.text = text
+        self.stop = stop
+
+    def start(self):
+        pass
+
+    def close(self):
+        pass
+
+
 class _ForegroundAfter:
-    """Wraps a game: window_ok() turns True only after `ready_after` polls (None: never)."""
+    """Wraps a game: window_ok() turns True only after `ready_after` polls (None: never).
+
+    When it first turns True it also sets `stop_event` (if attached), so the subsequent
+    `run_forever` exits immediately instead of needing a real trade window.
+    """
 
     def __init__(self, game, ready_after):
         self._game = game
         self._ready_after = ready_after
         self.polls = 0
+        self.stop_event = None
 
     def window_ok(self):
         self.polls += 1
-        return self._ready_after is not None and self.polls > self._ready_after
+        ready = self._ready_after is not None and self.polls > self._ready_after
+        if ready and self.stop_event is not None:
+            self.stop_event.set()
+        return ready
 
     def __getattr__(self, name):
         return getattr(self._game, name)
+
+
+def _attach_stop(game):
+    """Hotkey factory: a no-op hotkey that hands the run's stop event to the fake game."""
+    def make(text, stop):
+        game.stop_event = stop
+        return _NoopHotkey(text, stop)
+    return make
 
 
 def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
@@ -222,7 +252,7 @@ def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
     out = io.StringIO()
     with redirect_stdout(out):
         rc = main(["run", "--config", str(complete_cfg(tmp_path))],
-                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=clock)
+                  game_factory=lambda: game, hotkey_factory=_attach_stop(game), clock=clock)
     text = out.getvalue()
     assert rc == 0
     assert game.polls == 3               # waited through two not-ready polls, then ran
@@ -238,7 +268,7 @@ def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):
     out = io.StringIO()
     with redirect_stdout(out):
         rc = main(["run", "--config", str(complete_cfg(tmp_path))],
-                  game_factory=lambda: game, hotkey_factory=_ImmediateStop, clock=clock)
+                  game_factory=lambda: game, hotkey_factory=_NoopHotkey, clock=clock)
     text = out.getvalue()
     assert rc == 2 and "没有来到最前" in text
     assert text.count("请在") == 1

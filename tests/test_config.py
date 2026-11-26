@@ -151,6 +151,21 @@ def test_bad_tooltip_lines_are_an_error(tmp_path, lines):
     assert "tooltip_lines" in str(e.value)
 
 
+@pytest.mark.parametrize("key", ["foreground_wait_s", "settle_s"])
+@pytest.mark.parametrize("literal", ["nan", "inf", "-inf"])
+def test_non_finite_timeouts_are_an_error(tmp_path, key, literal):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, f'mode = "observe"\n{key} = {literal}\n'))
+    assert key in str(e.value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_direct_non_finite_timeout_is_refused(value):
+    with pytest.raises(ConfigError) as e:
+        Config(mode="observe", foreground_wait_s=value)
+    assert "foreground_wait_s" in str(e.value)
+
+
 def test_invalid_toml_is_wrapped_as_config_error(tmp_path):
     with pytest.raises(ConfigError):
         Config.load(write(tmp_path, "mode = observe\n"))

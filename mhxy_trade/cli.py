@@ -255,15 +255,18 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
 
     print(f"开始运行（模式：{cfg.mode}，停止热键：{cfg.stop_hotkey}）")
     try:
-        if not wait_for_foreground(
+        ready = wait_for_foreground(
                 game, cfg.foreground_wait_s, clock,
-                on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s))):
+                on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s)),
+                is_stopped=stop.is_set)
+        if not ready and not stop.is_set():
             raise _CliError(
                 f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
                 "请点击游戏窗口使其位于最前后再试。")
-        reader = TradeReader(game, store, book, cfg, clock, stop)
-        runner = TradeRunner(game, reader, book, store, cfg, Logbook(cfg.log_dir), stop, clock)
-        runner.run_forever()
+        if ready:
+            reader = TradeReader(game, store, book, cfg, clock, stop)
+            runner = TradeRunner(game, reader, book, store, cfg, Logbook(cfg.log_dir), stop, clock)
+            runner.run_forever()
     except KeyboardInterrupt:
         print("收到 Ctrl+C，已停止。")
         return 0

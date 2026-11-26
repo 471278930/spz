@@ -137,3 +137,21 @@ def test_wait_for_foreground_times_out():
     assert waits == [1]
     assert winapi.foreground_hint(10) == (
         "请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。")
+
+
+def test_wait_for_foreground_honours_the_stop_predicate():
+    game = _ForegroundAfter(ready_after=None)
+    clock = FakeClock()
+    waits = []
+    calls = 0
+
+    def stopped():
+        nonlocal calls
+        calls += 1
+        return calls > 1  # the stop hotkey fires after the first poll
+
+    assert winapi.wait_for_foreground(game, 10, clock, on_wait=lambda: waits.append(1),
+                                      is_stopped=stopped) is False
+    assert clock.now() == pytest.approx(0.2)  # cancelled after one 0.2 s wait, not the full 10 s
+    assert waits == [1]
+    assert game.polls == 1                    # cancelled before a second window_ok poll

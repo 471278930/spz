@@ -282,20 +282,25 @@ def foreground_hint(timeout_s: float) -> str:
 
 
 def wait_for_foreground(win: _ForegroundCheckable, timeout_s: float, clock: Clock | None = None,
-                        on_wait: Callable[[], None] | None = None) -> bool:
+                        on_wait: Callable[[], None] | None = None,
+                        is_stopped: Callable[[], bool] | None = None) -> bool:
     """Wait until ``win.window_ok()`` is true, polling every 0.2 s, up to ``timeout_s``.
 
     The caller starts the CLI from a terminal, so the terminal owns the foreground and the game is
     not ready for input until the operator clicks it.  ``on_wait`` is called once, the first time the
     window is not ready, so the instruction is printed a single time; it is not called when the
     window is already in front.  ``clock`` is the injected clock (``now``/``sleep``); without one,
-    real time is used.  Returns True when ready, False on timeout.
+    real time is used.  ``is_stopped`` (normally the stop event's ``is_set``) lets the stop hotkey
+    cancel the wait: it is checked first on every poll and returns False as soon as it is true.
+    Returns True when ready, False on timeout or cancellation.
     """
     now = clock.now if clock is not None else time.monotonic
     sleep = clock.sleep if clock is not None else time.sleep
     deadline = now() + timeout_s
     told = False
     while True:
+        if is_stopped is not None and is_stopped():
+            return False
         if win.window_ok():
             return True
         if not told:

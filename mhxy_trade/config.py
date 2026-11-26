@@ -8,6 +8,7 @@ start unless both safety caps are configured.  Direct construction of
 """
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,8 +75,9 @@ class Config:
         for name in ("wait_confirm_s", "step_timeout_s", "settle_s", "finalize_timeout_s",
                      "foreground_wait_s"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-                raise ConfigError(f"配置项 {name} 必须是非负数（当前 {value!r}）")
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0):
+                raise ConfigError(f"配置项 {name} 必须是非负的有限数字（当前 {value!r}）")
         if not isinstance(self.stop_hotkey, str) or not self.stop_hotkey:
             raise ConfigError(f"配置项 stop_hotkey 必须是非空字符串（当前 {self.stop_hotkey!r}）")
         for name in ("data_dir", "log_dir"):
@@ -146,8 +148,9 @@ def _int_or_none(data: dict, key: str) -> int | None:
 
 def _float_or_default(data: dict, key: str, default: float) -> float:
     value = data.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigError(f"配置项 {key} 必须是数字（当前 {value!r}）")
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value)):
+        raise ConfigError(f"配置项 {key} 必须是有限的非负数字（当前 {value!r}）")
     return float(value)
 
 
