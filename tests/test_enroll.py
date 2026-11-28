@@ -283,13 +283,34 @@ def test_enroll_digits_leading_zero_split_hint(tmp_path):
     assert store.glyphs("qty") == {}
 
 
-def test_enroll_digits_reads_back_an_already_enrolled_digit(tmp_path, fixture_frame):
+def test_enroll_digits_target_digit_overwrites_a_polluted_template(tmp_path):
     store = TemplateStore(tmp_path)
-    store.add_glyph("silver", "0", np.full((6, 3, 3), 255, np.uint8))   # shape differs from a real 0
+    store.add_glyph("silver", "5", np.full((8, 16, 3), 255, np.uint8))   # polluted, oversized
+
+    enroll_digits(_number_box(3), store, "silver", "5")
+
+    assert store.glyphs("silver")["5"].shape == (6, 3, 3)
+
+
+def test_enroll_digits_reads_back_the_non_target_digit(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_glyph("silver", "2", segment_glyphs(_number_box(4))[0])
+    store.add_glyph("silver", "5", np.full((8, 16, 3), 255, np.uint8))   # polluted target
+
+    enroll_digits(_number_box(4, 3), store, "silver", "25")
+
+    glyphs = store.glyphs("silver")
+    assert set(glyphs) == {"2", "5"}
+    assert glyphs["5"].shape == (6, 3, 3)      # the target overwrote the polluted template
+
+
+def test_enroll_digits_read_back_rejects_a_wrong_non_target_digit(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_glyph("silver", "2", segment_glyphs(_number_box(5))[0])   # frame's 2 is 4 wide
     with pytest.raises(EnrollError) as exc:
-        enroll_digits(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
-    assert "第 2 个" in str(exc.value) and "“0”" in str(exc.value)
-    assert set(store.glyphs("silver")) == {"0"}   # the old glyph was not overwritten
+        enroll_digits(_number_box(4, 3), store, "silver", "25")
+    assert "第 1 个" in str(exc.value) and "“2”" in str(exc.value)
+    assert set(store.glyphs("silver")) == {"2"}   # nothing was written
 
 
 # ---- hover variants ---------------------------------------------------------------------------------------

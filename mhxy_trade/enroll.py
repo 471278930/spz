@@ -165,11 +165,13 @@ def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: 
     stdin, and a refusal writes nothing.  Clean single/gap-segmented samples never prompt.  A
     segment too small to be a digit (a caret sliver or noise) is refused by position.
 
-    Digits already enrolled are read back by shape before anything is written: a segment that
-    does not match its stored glyph is refused by position, which catches a caret that merged a
-    suffix into the text.  A digit not yet in the store (the target) is allowed to be new.
-    When a silver enrolment fails and ``diag_dir`` is given, the last captured box is saved
-    there and its shapes plus the configured bounds are appended to the Chinese message.
+    Digits already enrolled are read back by shape before anything is written, except the
+    target: the last character of ``text`` is the glyph being (re-)enrolled, so it may overwrite
+    a polluted template.  Every earlier digit (and any position sharing the target character) is
+    still verified, which catches a caret that merged a suffix into the text.  A digit not yet in
+    the store is allowed to be new.  When a silver enrolment fails and ``diag_dir`` is given, the
+    last captured box is saved there and its shapes plus the configured bounds are appended to
+    the Chinese message.
     """
     validate_digits_text(text)
     if confirm is None:
@@ -238,10 +240,14 @@ def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: 
                 )
 
         known = store.glyphs(font)
-        # Read back every digit we already have: its position must still look like that glyph.
-        # A mismatch means the box shows something other than `text` (a merged caret suffix, an
-        # inserted digit), so nothing may be written.
+        # Read back only the context digits: the last character is the target being enrolled,
+        # so its glyph may overwrite whatever is stored (a polluted template must be fixable).
+        # Positions sharing the target character are excluded too; every other already-enrolled
+        # digit must still look like its template, which catches mid-text insertion/merging.
+        target = text[-1]
         for i, ch in enumerate(text):
+            if ch == target:
+                continue
             if ch in known and not glyph_matches(segments[i], known[ch]):
                 raise EnrollError(
                     f"第 {i + 1} 个字形与已录入的数字“{ch}”形状不一致，"

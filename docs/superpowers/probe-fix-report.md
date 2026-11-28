@@ -1219,3 +1219,41 @@ $ python -m pytest -q
 - 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口/输入。
 - 若库里某个数字的旧字模本身已被污染，回读会拒绝覆盖它（这是「每个已录入数字都必须与当前段一致」
   的直接结果）。现场若要修复这类字模，需先手动移除 `data/glyphs/silver/` 下对应条目，再重新录入。
+
+## Silver read-back excludes the target digit
+
+### 问题（评审阻断）
+
+上一版回读把 `text` 中**所有**已录入数字都拿来比对，包括本次要重录的目标数字。现场库里 `5`、`7`
+本来就是被污染的 16×8 / 16×9 字模，重录时回读必然报「形状不一致」，操作者无法从 CLI 修复它们。
+
+### 变更
+
+- `mhxy_trade/enroll.py` `enroll_digits` 的回读只针对**非目标**数字：
+  - 目标 = `text` 的最后一个字符（输入光标所在、本次要录入/覆盖的字形）；
+  - 所有字符等于目标字符的位置都跳过回读，允许覆盖已存字模（包括被污染的旧模板）；
+  - 其余位置若数字已在库里，仍要求其段与已存字模形状一致，不一致按位置报中文 `EnrollError`；
+  - `text` 只有一位时没有可回读的上下文，只剩原有的段数/尺寸检查。
+- 失败转储、右端点击、16 次退格、先校验后输入等其余行为不变。
+
+### 测试
+
+- `tests/test_enroll.py::test_enroll_digits_target_digit_overwrites_a_polluted_template`：
+  库里是 16×8 的污染 `5`，录入干净单字形 `5` 成功，字模被覆盖为 6×3。
+- `tests/test_enroll.py::test_enroll_digits_reads_back_the_non_target_digit`：
+  库里污染 `5`、干净 `2`，录入 `25` 成功（`2` 回读通过，目标 `5` 被覆盖）。
+- `tests/test_enroll.py::test_enroll_digits_read_back_rejects_a_wrong_non_target_digit`：
+  库里 `2` 的形状与画面不符时录入 `25`，在第 1 个位置报错，且不写入任何字模。
+- 其余录入/CLI 测试全部保持通过。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_enroll.py tests/test_cli.py -q
+83 passed in 2.97s
+```
+
+```text
+$ python -m pytest -q
+452 passed in 27.00s
+```
