@@ -28,13 +28,13 @@ _MARGIN_Y = 1
 
 # A real digit is much larger than this.  Anything narrower/shorter is a text caret sliver or
 # noise, never a glyph; storing it would poison every later read.
-_MIN_GLYPH_WIDTH = 2
-_MIN_GLYPH_HEIGHT = 5
+MIN_GLYPH_WIDTH = 2
+MIN_GLYPH_HEIGHT = 5
 
 # A digit in this font is about 11 px tall and 7 px wide.  Anything wider/taller is two digits
 # that touch (a merged pair) or a caret glued to a digit, never one glyph.
-_MAX_GLYPH_WIDTH = 14
-_MAX_GLYPH_HEIGHT = 12
+MAX_GLYPH_WIDTH = 14
+MAX_GLYPH_HEIGHT = 12
 
 
 @dataclass(frozen=True)
@@ -238,7 +238,7 @@ def implausible_glyph_index(segments: list[Image]) -> int | None:
     """
     for i, segment in enumerate(segments):
         height, width = segment.shape[:2]
-        if width < _MIN_GLYPH_WIDTH or height < _MIN_GLYPH_HEIGHT:
+        if width < MIN_GLYPH_WIDTH or height < MIN_GLYPH_HEIGHT:
             return i
     return None
 
@@ -252,7 +252,7 @@ def oversized_glyph_index(segments: list[Image]) -> int | None:
     """
     for i, segment in enumerate(segments):
         height, width = segment.shape[:2]
-        if width > _MAX_GLYPH_WIDTH or height > _MAX_GLYPH_HEIGHT:
+        if width > MAX_GLYPH_WIDTH or height > MAX_GLYPH_HEIGHT:
             return i
     return None
 
@@ -289,14 +289,20 @@ def _glyph_mask(glyph: Image) -> np.ndarray:
     return _foreground(glyph)
 
 
+def glyph_matches(segment: Image, glyph: Image) -> bool:
+    """True when a segment and a template have the identical foreground shape mask.
+
+    Same rule the reader uses (``_match_glyph``): mask shape and every boolean must match, with
+    no tolerance, so the comparison is independent of the box's focus/background colour.
+    """
+    seg_mask = _glyph_mask(segment)
+    mask = _glyph_mask(glyph)
+    return mask.shape == seg_mask.shape and np.array_equal(mask, seg_mask)
+
+
 def _match_glyph(seg: Image, known: dict[str, Image]) -> str | None:
     """Exact shape match: identical mask shape and every boolean identical, no tolerance."""
-    seg_mask = _glyph_mask(seg)
-    hits = []
-    for ch, glyph in known.items():
-        mask = _glyph_mask(glyph)
-        if mask.shape == seg_mask.shape and np.array_equal(mask, seg_mask):
-            hits.append(ch)
+    hits = [ch for ch, glyph in known.items() if glyph_matches(seg, glyph)]
     return hits[0] if len(hits) == 1 else None
 
 

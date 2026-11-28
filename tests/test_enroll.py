@@ -283,6 +283,15 @@ def test_enroll_digits_leading_zero_split_hint(tmp_path):
     assert store.glyphs("qty") == {}
 
 
+def test_enroll_digits_reads_back_an_already_enrolled_digit(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    store.add_glyph("silver", "0", np.full((6, 3, 3), 255, np.uint8))   # shape differs from a real 0
+    with pytest.raises(EnrollError) as exc:
+        enroll_digits(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
+    assert "第 2 个" in str(exc.value) and "“0”" in str(exc.value)
+    assert set(store.glyphs("silver")) == {"0"}   # the old glyph was not overwritten
+
+
 # ---- hover variants ---------------------------------------------------------------------------------------
 def test_enroll_variant_requires_hover_row_in_table(tmp_path, fixture_frame):
     game, store = hovering(fixture_frame(7), slot=0), TemplateStore(tmp_path)

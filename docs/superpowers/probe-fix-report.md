@@ -1163,3 +1163,59 @@ $ python -m pytest -q
 
 - 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口或输入。
 - 自动输入仍走 `LiveGame` 的既有前台守卫：点击、退格、输入前都会确认游戏窗口可见且在最前。
+
+## Silver enrolment diagnostics
+
+### 问题
+
+`enroll digits --font silver --text 5` / `7` 在新增的「宽>14 或高>12」守卫下失败，但无从判断是真实字形
+本来就比 14 px 宽，还是银两框没被清空（框中心点击会把输入光标放在旧文字中间，随后输入被合并成后缀）。
+另外，非法 `--text` 会先点击、连发 12 次退格，最后才抛出未包装的 `ValueError`。
+
+### 变更（file:line）
+
+- `mhxy_trade/enroll.py` 新增 `validate_digits_text()`：非数字或空串抛既有中文 `EnrollError`
+  （「只能录入 0-9 的数字」）。`enroll_digits` 自身与 CLI 都调用它。
+- `mhxy_trade/cli.py` `_cmd_enroll_digits`：在打开游戏或发送任何输入之前校验 `--text`；
+  `--box silver` 的点击点由 `silver_rect("own").center()` 改为右端
+  `silver_rect("own").x + w - 6`（同一 y），退格次数由 12 改为 16。
+- `mhxy_trade/enroll.py` `enroll_digits(..., diag_dir=None)`：银色录入失败时把最后一次截取的框图
+  保存到 `<log_dir>/diag/enroll-<ts>-<font>-<text>.png`，并在中文错误后追加
+  「字形尺寸（高×宽）：…；限制：宽<2 或高<5 为太小，宽>14 或高>12 为太大；诊断截图 <路径>」。
+  保存失败被吞掉，绝不覆盖原始拒绝原因。
+- `mhxy_trade/cli.py` 将 `Path(cfg.log_dir) / "diag"` 传入上述参数。
+- `mhxy_trade/digits.py`：疑似尺寸常量改为公开的 `MIN/MAX_GLYPH_WIDTH/HEIGHT`；新增
+  `glyph_matches(segment, glyph)`（掩码形状与逐布尔完全相同），`_match_glyph` 复用它。
+- `mhxy_trade/enroll.py` 在写任何字模之前做回读：`text` 中已在库里的每个数字，其对应段必须与已存
+  字模形状一致；不一致按位置报中文 `EnrollError`。尚未录入的目标数字允许是新的。
+
+### 测试
+
+- `tests/test_cli.py::test_cli_enroll_digits_rejects_bad_text_before_any_input`（空串 / `1a` / 全角数字）：
+  退出码 2、中文提示、`game.actions == []` 且 `game.calls == []`（连游戏都没打开）。
+- `tests/test_cli.py::test_cli_enroll_digits_silver_clears_and_types_the_value`：动作精确为
+  右端点点击 → `backspaces 16` → `type 100` → 停放。
+- `tests/test_cli.py::test_cli_enroll_digits_silver_failure_saves_a_diagnostic`：16×13 的超大字形
+  → 退出码 2，消息含「字形尺寸（高×宽）：13×16」、四项尺寸限制、`logs/diag/enroll-*-silver-5.png`
+  路径，且文件确实存在、模板库仍为空。
+- `tests/test_enroll.py::test_enroll_digits_reads_back_an_already_enrolled_digit`：库里已有一个错误形状的
+  `0`，录入真实 `100` 时在第 2 个位置报错，旧字模未被覆盖。
+- 原有测试全部保持通过。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_enroll.py tests/test_cli.py -q
+81 passed in 3.12s
+```
+
+```text
+$ python -m pytest -q
+450 passed in 27.09s
+```
+
+### 说明与仍需现场确认
+
+- 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口/输入。
+- 若库里某个数字的旧字模本身已被污染，回读会拒绝覆盖它（这是「每个已录入数字都必须与当前段一致」
+  的直接结果）。现场若要修复这类字模，需先手动移除 `data/glyphs/silver/` 下对应条目，再重新录入。

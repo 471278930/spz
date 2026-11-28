@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .config import Config, ConfigError
-from .enroll import EnrollError, enroll_digits, enroll_item, enroll_summon, enroll_variant
+from .enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon, enroll_variant,
+                     validate_digits_text)
 from .hotkey import StopHotkey
 from .imaging import load_png
 from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect
@@ -474,16 +475,18 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     if args.font not in ("qty", "silver"):
         raise _CliError("--font 只能是 qty 或 silver")
     kind, index = _parse_box(args.box)
+    # Refuse bad digits before opening the game or sending any click/backspace/type.
+    validate_digits_text(args.text)
     clock = clock or _SystemClock()
     game = _require_input_game(game_factory, cfg, clock)
     rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
     if kind == "silver":
         # The silver box is a real edit box: an old value or a leftover caret would merge into
-        # the glyphs.  Clear it and type the requested value ourselves instead of trusting the
-        # operator to do it.
-        game.click(*rect.center())
+        # the glyphs.  Click near the right end so any caret jumps behind the old text, clear
+        # generously, and type the requested value ourselves instead of trusting the operator.
+        game.click(rect.x + rect.w - 6, rect.y + rect.h // 2)
         _pause(clock, cfg.settle_s)
-        game.press_backspaces(12)
+        game.press_backspaces(16)
         game.type_digits(args.text)
     game.move_to(*park_point())
     _pause(clock, cfg.settle_s)
@@ -497,7 +500,8 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
         return rect.crop(game.capture()).copy()
 
     enroll_digits(capture_box, store, args.font, args.text, input_fn=input_fn,
-                  clock=clock, settle_s=cfg.settle_s, step_timeout_s=cfg.step_timeout_s)
+                  clock=clock, settle_s=cfg.settle_s, step_timeout_s=cfg.step_timeout_s,
+                  diag_dir=Path(cfg.log_dir) / "diag")
     if kind == "silver":
         print(f"已自动清空并输入，已录入 {args.font} 字模：{args.text}")
     else:

@@ -441,9 +441,10 @@ def test_cli_enroll_digits_silver_clears_and_types_the_value(tmp_path, fixture_f
                    "--text", "100", "--box", "silver"], game=game)
 
     assert rc == 0 and "已自动清空并输入" in out
+    rect = silver_rect("own")
     assert game.actions == [
-        ("click", *silver_rect("own").center()),
-        ("backspaces", 12),
+        ("click", rect.x + rect.w - 6, rect.y + rect.h // 2),
+        ("backspaces", 16),
         ("type", "100"),
         ("move", *park_point()),
     ]
@@ -459,6 +460,36 @@ def test_cli_enroll_digits_silver_help_says_it_types_for_you():
         main(["enroll", "digits", "--help"])
     assert excinfo.value.code == 0
     assert "由程序自动点击、清空并输入" in out.getvalue()
+
+
+@pytest.mark.parametrize("text", ["", "1a", "１２"])
+def test_cli_enroll_digits_rejects_bad_text_before_any_input(tmp_path, fixture_frame, text):
+    cfg = cfg_with_table(tmp_path)
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(2))
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
+                   "--text", text, "--box", "silver"], game=game)
+    assert rc == 2 and "0-9" in out and _has_chinese(out)
+    assert game.actions == []                 # no click / backspace / type
+    assert game.calls == []                   # the game is not even opened
+    assert TemplateStore(tmp_path / "data").glyphs("silver") == {}
+
+
+def test_cli_enroll_digits_silver_failure_saves_a_diagnostic(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    oversized = np.full((13, 16, 3), 255, np.uint8)   # taller and wider than one digit
+    game = ScriptedGame(silver_glyphs={"5": oversized})
+    game.set_view_frames(items=fixture_frame(1))
+
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
+                   "--text", "5", "--box", "silver"], game=game)
+
+    assert rc == 2 and "第 1 个" in out
+    assert "字形尺寸（高×宽）：13×16" in out
+    assert "宽<2" in out and "高<5" in out and "宽>14" in out and "高>12" in out
+    files = list((tmp_path / "logs" / "diag").glob("enroll-*-silver-5.png"))
+    assert len(files) == 1 and str(files[0]) in out
+    assert TemplateStore(tmp_path / "data").glyphs("silver") == {}
 
 
 def _touching_qty_frame(fixture_frame):
