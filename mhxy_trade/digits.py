@@ -45,6 +45,12 @@ _TRIM_MAX_SIDE = 3
 _TRIM_MAX_RUN = 2
 _TRIM_MIN_WIDTH = 4
 
+# A caret that is not glued to a digit survives segmentation as its own 1-2 px wide, tall bar.
+# A focused but empty box shows exactly this, so a caret-only segment means "no number", not an
+# unknown glyph.  A genuine ``1`` is at least 4 px wide, so this rule never hides a digit.
+_CARET_MAX_WIDTH = 2
+_CARET_MIN_HEIGHT = 8
+
 
 @dataclass(frozen=True)
 class NumberRead:
@@ -169,6 +175,16 @@ def trim_caret(segment: Image, store: TemplateStore, font: Font) -> Image:
 def trim_carets(segments: list[Image], store: TemplateStore, font: Font) -> list[Image]:
     """Apply :func:`trim_caret` to every segment (enrolment and reading share this step)."""
     return [trim_caret(segment, store, font) for segment in segments]
+
+
+def _is_caret_only(segment: Image) -> bool:
+    """True for a free-standing caret bar: at most :data:`_CARET_MAX_WIDTH` px wide and tall.
+
+    A digit is never that narrow (the genuine ``1`` is >= 4 px wide), so dropping such segments
+    cannot turn a digit into blank.  A caret between digits is simply skipped, keeping the text.
+    """
+    height, width = segment.shape[:2]
+    return width <= _CARET_MAX_WIDTH and height >= _CARET_MIN_HEIGHT
 
 
 def _split_at_valleys(fg_columns: np.ndarray, parts: int) -> list[tuple[int, int]]:
@@ -448,7 +464,8 @@ def _parse_span(seg: Image, known: dict[str, Image], depth: int,
 
 
 def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
-    segs = trim_carets(_segments(box), store, font)
+    """Read the number in ``box``; a caret-only box (focused but empty) reads ``blank``."""
+    segs = [seg for seg in trim_carets(_segments(box), store, font) if not _is_caret_only(seg)]
     if not segs:
         return NumberRead("blank", None)
     known = store.glyphs(font)

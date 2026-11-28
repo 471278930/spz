@@ -31,8 +31,9 @@ def test_silver_100_roundtrip(tmp_path, fixture_frame):
     # The typed box shows a caret glued to the last 0: trimming the caret lets the typed amount be
     # read back, instead of merging the caret into an unknown glyph.
     assert read_number(crop_silver(fixture_frame(3), "own"), "silver", store) == NumberRead("number", 100)
-    # A lone caret (no digit attached) is still an unknown glyph, never a number.
-    assert read_number(crop_silver(fixture_frame(9), "own"), "silver", store).kind == "unreadable"
+    # The focused box is empty: its only ink is the caret bar, so it must read blank, not
+    # unreadable (the runner's own-side clean check aborts on unreadable).
+    assert read_number(crop_silver(fixture_frame(9), "own"), "silver", store) == NumberRead("blank", None)
 
 
 def test_enroll_sample_length_mismatch(tmp_path, fixture_frame):
@@ -334,3 +335,59 @@ def test_caret_trimming_leaves_the_legacy_19x19_blob_for_the_size_guard(tmp_path
 
     assert trimmed.shape[:2] == (19, 19)          # a wide tall body is not a caret bar
     assert oversized_glyph_index([trimmed]) == 0
+
+
+# ---- free-standing caret bars --------------------------------------------------------------------
+# A focused, empty box shows only the caret as its own segment (nothing to glue to).  Such a
+# segment is not a glyph: it must be dropped wherever it appears, and a box with nothing else is
+# blank.  A real digit (the narrowest, ``1``, is 4 px wide) must never be dropped.
+
+def _caret_bar_box(box, x, *, y: int = 2, height: int = 15, width: int = 2):
+    out = box.copy()
+    out[y:y + height, x:x + width] = (1, 1, 1)
+    return out
+
+
+@pytest.mark.parametrize("from_right", [False, True])
+def test_empty_focused_box_with_only_a_caret_reads_blank(tmp_path, fixture_frame, from_right):
+    base, _background = _silver_base(fixture_frame)
+    x = base.shape[1] - 10 if from_right else 6
+
+    box = _caret_bar_box(base, x)
+
+    assert read_number(box, "silver", TemplateStore(tmp_path)) == NumberRead("blank", None)
+
+
+def test_a_real_one_glyph_is_not_mistaken_for_a_caret(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    one = segment_glyphs(crop_qty(fixture_frame(2), "other", 0))[0]
+    assert one.shape[1] == 4                       # a genuine ``1`` is well above the 2 px rule
+    box = paste_glyphs(_blank_box(fixture_frame, "qty"), [one])
+    enroll_sample(box, store, "qty", "1")
+
+    assert read_number(box, "qty", store) == NumberRead("number", 1)
+
+
+def test_trailing_free_caret_bar_after_500_is_ignored(tmp_path, fixture_frame):
+    base, background = _silver_base(fixture_frame)
+    five, zero = _font_glyph("5", background), _font_glyph("0", background)
+    store = TemplateStore(tmp_path)
+    digits = _caret_box(base, [five, zero, zero], caret=False)
+    enroll_sample(digits, store, "silver", "500")
+    # Leave a clean 2 px gap so the caret is a segment of its own, not glued to the last ``0``.
+    x = 7 + five.shape[1] + zero.shape[1] * 2 + 2 * 2 + 2
+    box = _caret_bar_box(digits, x)
+
+    assert read_number(box, "silver", store) == NumberRead("number", 500)
+
+
+def test_caret_between_digits_does_not_corrupt_the_number(tmp_path, fixture_frame):
+    base, background = _silver_base(fixture_frame)
+    five, zero = _font_glyph("5", background), _font_glyph("0", background)
+    store = TemplateStore(tmp_path)
+    enroll_sample(_caret_box(base, [five, zero], caret=False), store, "silver", "50")
+    box = paste_glyphs(base, [five, zero], gap=6, join=False)
+    gap_start = 7 + five.shape[1]
+    box = _caret_bar_box(box, gap_start + 2)       # centred in the 6 px gap
+
+    assert read_number(box, "silver", store) == NumberRead("number", 50)

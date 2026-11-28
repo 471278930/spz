@@ -1312,3 +1312,35 @@ $ python -m pytest -v --no-header -p no:cacheprovider -o faulthandler_timeout=90
 
 交易窗口校验现在最多采样 4 次（间隔 `settle_s`），只有全部采样都看不到窗口才判定关闭；
 `_wait_for_window_gone` 也要求连续两次采样都看不到窗口，避免视图切换时的纯黑重绘帧被误判为窗口已关闭。
+
+## Caret-only box is blank
+
+实盘 fill 模式以 `OWN_SILVER_UNREADABLE` 中止：决策截图里己方银两框除输入光标（1–2 px 宽的高竖条）外为空。
+`read_number` 把这条光标当成一个字形段，匹配不到任何字模，返回 `unreadable`，运行器的己方清空检查因此中止。
+
+### 变更
+
+- `mhxy_trade/digits.py`：切分并 `trim_carets` 之后，丢弃「宽 ≤ 2 且高 ≥ 8」的纯光标段（无论位于何处）；
+  若没有剩余段，`read_number` 返回 `NumberRead("blank", None)`；其余段照常解析，夹在数字中间的光标
+  被跳过，不会污染数字。真实数字最窄的 `1` 也有 4 px 宽，因此该规则不会把数字变成 blank。
+- `blank` 的其它语义（框内均匀无前景）不变；录入路径未改。
+
+### 测试
+
+- `tests/test_digits.py::test_empty_focused_box_with_only_a_caret_reads_blank`（左右两个位置）：纯光标框读 `blank`。
+- `tests/test_digits.py::test_a_real_one_glyph_is_not_mistaken_for_a_caret`：真实 4 px 宽的 `1` 读 `number 1`。
+- `tests/test_digits.py::test_trailing_free_caret_bar_after_500_is_ignored`：`500` 后隔 2 px 的独立光标读 `number 500`。
+- `tests/test_digits.py::test_caret_between_digits_does_not_corrupt_the_number`：光标夹在 `5` 与 `0` 之间仍读 `number 50`。
+- `tests/test_digits.py::test_silver_100_roundtrip`：fixture 09 己方框仅含光标（16×1），预期由 `unreadable`
+  改为 `blank`。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_digits.py -q
+38 passed in 3.38s
+```
+
+### 说明
+
+- 未新增依赖；测试不接触真实窗口/输入。
