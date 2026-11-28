@@ -1106,3 +1106,60 @@ $ python -m pytest -q
   的 30×20 区域与所有检测矩形均不相交；在停放点粘贴一块 27×14 的合成光标后
   `trade_window_present` 仍为真。
 - 无其它行为变更；阅读器/执行器本就通过 `park_point()` 停放鼠标。
+
+## Automated silver enrolment
+
+现场问题：`enroll digits --font silver --text X --box silver` 依赖操作者手动把 X 打进己方银两框。
+实际银两框会保留上一次的内容或残留输入光标，导致字模被合并/污染（实盘库里 `3`、`4` 出现了
+19×19 与 19×18 的裁剪，而框内有效区域约 92×20），随后 `read_number` 读不出金额，触发
+`SILVER_MISMATCH`。
+
+### 变更
+
+- `mhxy_trade/cli.py` 的 `enroll digits` 在 `--box silver` 时改为程序驱动：点击
+  `layout.silver_rect("own").center()`，发送 12 次退格，再 `type_digits(text)`，然后才进入原有的
+  「轮询无光标帧 → 切分 → 录入」流程。`qty:0/1/2` 路径完全没有点击/退格/输入，行为不变。
+- `mhxy_trade/model.py` 的 `Game` Protocol 新增 `press_backspaces(times: int)`。
+- `mhxy_trade/winapi.py` 的 `LiveGame.press_backspaces` 使用 SendInput 发送 `times` 组
+  VK_BACK（0x08）按下/抬起；仍在发送前调用 `_require_ready()`（前台/可见性守卫），负数次数抛
+  `ValueError`。`_VK_BACK` 为新增常量。
+- `tests/fakes.py` 的 `ScriptedGame.press_backspaces` 记录 `("backspaces", n)` 动作，并像真实
+  编辑框一样从己方银两框内容尾部删除字符后重绘（`_record` 也把它算作一次输入动作）。
+- `mhxy_trade/digits.py` 新增 `_MAX_GLYPH_WIDTH = 14` / `_MAX_GLYPH_HEIGHT = 12` 与
+  `oversized_glyph_index()`：宽 > 14 或高 > 12 的段不是单个数字（字体中一位数字约 11×7），
+  是数字粘连或光标粘在数字上。`mhxy_trade/enroll.py` 在原有「太小」检查之后按位置报中文
+  `EnrollError`（点名 19×19 这类尺寸并提示粘连/光标），在任何 `add_glyph` 之前抛出。
+- CLI 帮助文本更新：`--text` / `--box` 说明 `silver` 由程序自动点击、清空并输入；silver 成功行
+  打印「已自动清空并输入，已录入 … 字模：…」。
+
+### 测试（全部使用假对象/合成帧，不接触真实窗口/输入）
+
+- `tests/test_cli.py::test_cli_enroll_digits_silver_clears_and_types_the_value`：预先在假银两框放入
+  旧值 `11`；断言动作顺序精确为 click(银两框中心) → backspaces(12) → type("100") → move(park)，
+  最终框内容为 `100`，并从干净帧存入与 fixture 完全一致的 `1`/`0` 字模。
+- `tests/test_cli.py::test_cli_enroll_digits_parks_and_reads_the_qty_box`：qty 路径动作仍只有一次
+  `move`（无点击、无退格、无输入）。
+- `tests/test_cli.py::test_cli_enroll_digits_silver_help_says_it_types_for_you`：帮助文本包含
+  「由程序自动点击、清空并输入」。
+- `tests/test_enroll.py::test_enroll_digits_rejects_a_merged_or_caret_glued_segment`：单个 19×19
+  段 → `EnrollError`，消息点名第 1 个、19×19、粘连/光标，且 store 保持原样。
+- `tests/test_winapi_guards.py::test_press_backspaces_sends_vk_back_times`（monkeypatch
+  `_send`/`_require_ready`）：5 次退格发送 5 组 VK_BACK 按下/抬起。
+  `test_press_backspaces_refuses_a_negative_count` 与参数化的「窗口不就绪不发送输入」也覆盖该新方法。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_enroll.py tests/test_cli.py tests/test_winapi_guards.py -q
+98 passed in 2.95s
+```
+
+```text
+$ python -m pytest -q
+445 passed in 27.58s
+```
+
+### 说明
+
+- 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口或输入。
+- 自动输入仍走 `LiveGame` 的既有前台守卫：点击、退格、输入前都会确认游戏窗口可见且在最前。

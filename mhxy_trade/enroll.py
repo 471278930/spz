@@ -16,8 +16,9 @@ from pathlib import Path
 import numpy as np
 
 from .assets import load_assets
-from .digits import (Font, confirmed_valley_segments, implausible_glyph_index, segment_count,
-                     segments_for_enrollment, valley_split_count)
+from .digits import (Font, confirmed_valley_segments, implausible_glyph_index,
+                     oversized_glyph_index, segment_count, segments_for_enrollment,
+                     valley_split_count)
 from .imaging import save_png
 from .layout import park_point, slot_rect
 from .model import Clock, Game, Image
@@ -153,6 +154,13 @@ def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: 
         raise EnrollError(
             f"第 {implausible + 1} 个字形只有 {width}×{height} 像素，太小，可能是输入光标"
             "或噪点，不是数字；没有录入任何字模"
+        )
+    oversized = oversized_glyph_index(segments)
+    if oversized is not None:
+        height, width = segments[oversized].shape[:2]
+        raise EnrollError(
+            f"第 {oversized + 1} 个字形有 {width}×{height} 像素，太大，可能是数字粘连在一起"
+            "或输入光标粘在数字上，不是单个数字；没有录入任何字模"
         )
     if len(segments) != len(text):
         raise EnrollError(

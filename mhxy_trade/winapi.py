@@ -35,6 +35,7 @@ _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_ABSOLUTE = 0x8000
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _KEYEVENTF_KEYUP = 0x0002
+_VK_BACK = 0x08
 _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 
@@ -353,6 +354,17 @@ class LiveGame:
             _send(_key(vk, False))
             time.sleep(0.03)
             _send(_key(vk, True))
+            time.sleep(0.03)
+
+    def press_backspaces(self, times: int) -> None:
+        """Send ``times`` Backspace presses to clear the focused edit box."""
+        if times < 0:
+            raise ValueError(f"退格次数不能为负数（收到 {times}）")
+        self._require_ready()
+        for _ in range(times):
+            _send(_key(_VK_BACK, False))
+            time.sleep(0.03)
+            _send(_key(_VK_BACK, True))
             time.sleep(0.03)
 
 

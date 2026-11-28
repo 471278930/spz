@@ -31,6 +31,11 @@ _MARGIN_Y = 1
 _MIN_GLYPH_WIDTH = 2
 _MIN_GLYPH_HEIGHT = 5
 
+# A digit in this font is about 11 px tall and 7 px wide.  Anything wider/taller is two digits
+# that touch (a merged pair) or a caret glued to a digit, never one glyph.
+_MAX_GLYPH_WIDTH = 14
+_MAX_GLYPH_HEIGHT = 12
+
 
 @dataclass(frozen=True)
 class NumberRead:
@@ -234,6 +239,20 @@ def implausible_glyph_index(segments: list[Image]) -> int | None:
     for i, segment in enumerate(segments):
         height, width = segment.shape[:2]
         if width < _MIN_GLYPH_WIDTH or height < _MIN_GLYPH_HEIGHT:
+            return i
+    return None
+
+
+def oversized_glyph_index(segments: list[Image]) -> int | None:
+    """Position of the first segment too large to be one digit, or None when all look plausible.
+
+    A digit here is about 11 px tall and 7 px wide; a segment wider than 14 or taller than 12 px
+    is two touching digits (a merged pair) or a caret glued to a digit.  Storing it as one glyph
+    would make every later read of that box fail.
+    """
+    for i, segment in enumerate(segments):
+        height, width = segment.shape[:2]
+        if width > _MAX_GLYPH_WIDTH or height > _MAX_GLYPH_HEIGHT:
             return i
     return None
 

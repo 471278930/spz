@@ -261,6 +261,18 @@ def test_enroll_digits_rejects_a_tiny_segment_and_writes_nothing(tmp_path):
     assert set(store.glyphs("qty")) == {"9"}   # the pre-existing glyph was not touched
 
 
+def test_enroll_digits_rejects_a_merged_or_caret_glued_segment(tmp_path):
+    store = TemplateStore(tmp_path)
+    store.add_glyph("silver", "9", np.full((6, 3, 3), 255, np.uint8))
+    box = np.zeros((22, 52, 3), np.uint8)
+    box[2:21, 7:26] = 255                      # one 19x19 segment: merged digits / glued caret
+    with pytest.raises(EnrollError) as exc:
+        enroll_digits(box, store, "silver", "1")
+    assert "第 1 个" in str(exc.value) and "19×19" in str(exc.value)
+    assert "粘连" in str(exc.value) and "光标" in str(exc.value)
+    assert set(store.glyphs("silver")) == {"9"}   # nothing was written
+
+
 def test_enroll_digits_leading_zero_split_hint(tmp_path):
     store = TemplateStore(tmp_path)
     prompts = []

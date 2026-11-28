@@ -24,6 +24,7 @@ def game(monkeypatch):
     lambda g: g.move_to(5, 5),
     lambda g: g.click(5, 5),
     lambda g: g.type_digits("123"),
+    lambda g: g.press_backspaces(3),
 ])
 def test_input_refused_when_window_not_ok(monkeypatch, sent, game, action):
     monkeypatch.setattr(LiveGame, "window_ok", lambda self: False)
@@ -44,6 +45,25 @@ def test_type_digits_value_error_precedes_readiness_check(monkeypatch, sent, gam
     monkeypatch.setattr(LiveGame, "window_ok", lambda self: False)
     with pytest.raises(ValueError):
         game.type_digits("12a")
+    assert sent == []
+
+
+def test_press_backspaces_sends_vk_back_times(monkeypatch, sent, game):
+    monkeypatch.setattr(LiveGame, "_require_ready", lambda self: None)
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    game.press_backspaces(5)
+    keys = [call[0] for call in sent]
+    assert len(keys) == 10                    # one down + one up per press
+    assert all(key.ki.wVk == winapi._VK_BACK for key in keys)
+    ups = [key for key in keys if key.ki.dwFlags & winapi._KEYEVENTF_KEYUP]
+    downs = [key for key in keys if not key.ki.dwFlags & winapi._KEYEVENTF_KEYUP]
+    assert len(ups) == len(downs) == 5
+
+
+def test_press_backspaces_refuses_a_negative_count(monkeypatch, sent, game):
+    monkeypatch.setattr(LiveGame, "_require_ready", lambda self: None)
+    with pytest.raises(ValueError):
+        game.press_backspaces(-1)
     assert sent == []
 
 

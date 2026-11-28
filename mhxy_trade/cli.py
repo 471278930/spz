@@ -476,9 +476,17 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     kind, index = _parse_box(args.box)
     clock = clock or _SystemClock()
     game = _require_input_game(game_factory, cfg, clock)
+    rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
+    if kind == "silver":
+        # The silver box is a real edit box: an old value or a leftover caret would merge into
+        # the glyphs.  Clear it and type the requested value ourselves instead of trusting the
+        # operator to do it.
+        game.click(*rect.center())
+        _pause(clock, cfg.settle_s)
+        game.press_backspaces(12)
+        game.type_digits(args.text)
     game.move_to(*park_point())
     _pause(clock, cfg.settle_s)
-    rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
 
     def capture_box():
         # The poll can run for step_timeout_s; the window may lose the foreground or vanish in
@@ -490,7 +498,10 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
 
     enroll_digits(capture_box, store, args.font, args.text, input_fn=input_fn,
                   clock=clock, settle_s=cfg.settle_s, step_timeout_s=cfg.step_timeout_s)
-    print(f"已录入 {args.font} 字模：{args.text}")
+    if kind == "silver":
+        print(f"已自动清空并输入，已录入 {args.font} 字模：{args.text}")
+    else:
+        print(f"已录入 {args.font} 字模：{args.text}")
     return 0
 
 
@@ -546,8 +557,11 @@ def _build_parser() -> argparse.ArgumentParser:
     digits.add_argument("--config", type=Path, default=Path("config.toml"),
                         help="配置文件路径（默认 config.toml）")
     digits.add_argument("--font", required=True, help="字模字体：qty 或 silver")
-    digits.add_argument("--text", required=True, help="框里实际显示的数字，例如 123")
-    digits.add_argument("--box", required=True, help="要读取的框：qty:0 / qty:1 / qty:2 或 silver")
+    digits.add_argument("--text", required=True,
+                        help="要录入的数字，例如 123（--box silver 时程序会自动清空银两框并输入）")
+    digits.add_argument("--box", required=True,
+                        help="要读取的框：qty:0 / qty:1 / qty:2 或 silver"
+                             "（silver 由程序自动点击、清空并输入）")
     digits.set_defaults(handler=_cmd_enroll_digits)
     return parser
 

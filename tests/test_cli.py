@@ -12,7 +12,7 @@ from mhxy_trade import winapi
 from mhxy_trade.cli import GameUnavailable, format_outcome, main
 from mhxy_trade.digits import enroll_sample, segment_glyphs
 from mhxy_trade.imaging import save_png
-from mhxy_trade.layout import park_point, qty_rect
+from mhxy_trade.layout import park_point, qty_rect, silver_rect
 from mhxy_trade.model import ItemSlot, SummonSlot, TradeReading
 from mhxy_trade.runner import TradeOutcome
 from mhxy_trade.templates import TemplateStore
@@ -426,7 +426,39 @@ def test_cli_enroll_digits_parks_and_reads_the_qty_box(tmp_path, fixture_frame):
                    "--text", "1", "--box", "qty:0"], game=game)
     assert rc == 0 and "qty" in out
     assert set(TemplateStore(tmp_path / "data").glyphs("qty")) == {"1"}
-    assert game.actions[0] == ("move", *park_point())
+    assert game.actions == [("move", *park_point())]   # qty: no click, no backspaces, no typing
+
+
+def test_cli_enroll_digits_silver_clears_and_types_the_value(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    frame = fixture_frame(4)
+    one, zero = segment_glyphs(crop_silver(frame, "own"))[:2]
+    game = ScriptedGame(silver_glyphs={"1": one, "0": zero})
+    game.set_view_frames(items=frame)
+    game.set_own_silver("11")            # a value the operator left in the box before enrolling
+
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
+                   "--text", "100", "--box", "silver"], game=game)
+
+    assert rc == 0 and "已自动清空并输入" in out
+    assert game.actions == [
+        ("click", *silver_rect("own").center()),
+        ("backspaces", 12),
+        ("type", "100"),
+        ("move", *park_point()),
+    ]
+    assert game.own_silver_text == "100"      # the old value was cleared, not appended to
+    glyphs = TemplateStore(tmp_path / "data").glyphs("silver")
+    assert set(glyphs) == {"1", "0"}
+    assert np.array_equal(glyphs["1"], one) and np.array_equal(glyphs["0"], zero)
+
+
+def test_cli_enroll_digits_silver_help_says_it_types_for_you():
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(SystemExit) as excinfo:
+        main(["enroll", "digits", "--help"])
+    assert excinfo.value.code == 0
+    assert "由程序自动点击、清空并输入" in out.getvalue()
 
 
 def _touching_qty_frame(fixture_frame):

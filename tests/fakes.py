@@ -58,7 +58,7 @@ class ScriptedGame:
                  gone_frame: Image | None = None, popup_frame: Image | None = None) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
-        self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text)
+        self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
         self.calls: list[tuple] = []          # every Game call, including capture/window_ok
         self.stray_clicks: list[tuple[int, int]] = []
         self.ignore_move_away = False         # simulate a tooltip that stays after the mouse leaves
@@ -285,6 +285,13 @@ class ScriptedGame:
         if self.vanish_after_type:
             self._close_window()
 
+    def press_backspaces(self, times: int) -> None:
+        """Delete up to `times` characters from the own silver box, like the real edit box."""
+        if times < 0:
+            raise ValueError(f"退格次数不能为负数（收到 {times}）")
+        self._record(("backspaces", times))
+        self._render_own_silver(self._own_silver_text[:max(0, len(self._own_silver_text) - times)])
+
     def window_ok(self) -> bool:
         self._record(("window_ok",))
         if not self.window_ok_flag or self._window_lost:
@@ -353,7 +360,7 @@ class ScriptedGame:
     # ---- internals ------------------------------------------------------------------------------------------
     def _record(self, call: tuple) -> None:
         self.calls.append(call)
-        if call[0] in ("move", "click", "type"):
+        if call[0] in ("move", "click", "type", "backspaces"):
             self.actions.append(call)
             self._idle_captures = 0
         elif call[0] == "capture":
