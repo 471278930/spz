@@ -26,7 +26,6 @@ SCREENSHOT_CLIENT_ORIGIN = (0, 0)
 # ---- seeds, screenshot coordinates ------------------------------------------------------------------------------
 _DIALOG = (106, 70, 501, 359)
 _TITLE_BAND = (110, 71, 493, 19)             # inside the dialog, clear of the rounded corners (those show the scene)
-_PARK = (200, 80)                            # on the title bar, left of the title text, away from the "?" button
 # "Focus" click point: open ground, clear of every UI panel in the 1036x831 client.  It sits right of
 # and below the trade dialog (which ends at x=606, y=428), left of the round bottom-right button
 # (x>=968), above the bottom hotbar (y>=755), and below the right icon column / quest tracker
@@ -150,8 +149,15 @@ def view_probe_rect(view: View) -> Rect:
 
 
 def park_point() -> tuple[int, int]:
-    """A point on the trade window's title bar: parking the mouse here triggers no hover tooltip."""
-    return _client(_PARK[0], _PARK[1], 1, 1).center()
+    """A point on open game ground where parking the mouse affects no detection.
+
+    The game draws its own mouse pointer at the cursor position.  Parking on the title bar put that
+    pointer inside ``title_band_rect()``, so ``trade_window_present`` compared a title band with a
+    cursor drawn on it and reported the open window as closed.  This is the same open-ground point
+    as ``warmup_point()``: clear of the title band, every checkbox/tab/button/slot/row rect and every
+    tooltip search rectangle, so a parked cursor cannot change what detection sees.
+    """
+    return warmup_point()
 
 
 def warmup_point() -> tuple[int, int]:

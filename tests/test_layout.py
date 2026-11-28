@@ -12,6 +12,7 @@ from mhxy_trade.layout import (CLIENT_SIZE, cancel_button_rect, checkbox_rect, d
                                silver_rect, slot_rect, summon_row_rect, tab_rect, title_band_rect,
                                tooltip_search_rect, trade_button_rect, view_probe_rect, warmup_point)
 from mhxy_trade.model import Rect
+from mhxy_trade.ui_state import trade_window_present
 
 from helpers import center, close_to, crop_row, crop_slot, to_client
 
@@ -100,10 +101,50 @@ def test_empty_summon_row_matches_empty_rows_whatever_their_pixel_parity(fixture
         assert not np.array_equal(crop_row(f6, i, "other"), empty), i
 
 
-def test_park_point_is_on_the_title_band():
+def _intersects(a: Rect, b: Rect) -> bool:
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+
+
+def test_park_point_lies_inside_the_client_area():
     x, y = park_point()
-    t = title_band_rect()
-    assert t.x <= x < t.x + t.w and t.y <= y < t.y + t.h
+    assert 0 <= x < CLIENT_W and 0 <= y < CLIENT_H
+
+
+def test_park_point_neighbourhood_misses_every_detection_rect():
+    # A 30x20 cursor neighbourhood around the parking point: the game draws its pointer there, so
+    # none of it may overlap anything detection compares pixel for pixel.
+    x, y = park_point()
+    park = Rect(x - 15, y - 10, 30, 20)
+    rects: list[tuple[str, Rect]] = [
+        ("title band", title_band_rect()),
+        ("trade button", trade_button_rect()),
+        ("cancel button", cancel_button_rect()),
+    ]
+    for view in ("items", "summons"):
+        rects.append((f"tab {view}", tab_rect(view)))
+        for side in ("own", "other"):
+            rects.append((f"checkbox {side} {view}", checkbox_rect(side, view)))
+            for i in range(3):
+                rects.append((f"slot {side} {i} {view}", slot_rect(side, i)))
+                rects.append((f"qty {side} {i} {view}", qty_rect(side, i)))
+                rects.append((f"row {side} {i} {view}", summon_row_rect(side, i)))
+    for i in range(3):
+        rects.append((f"tooltip search {i}", tooltip_search_rect(i)))
+    for name, rect in rects:
+        assert not _intersects(park, rect), name
+
+
+def test_cursor_parked_at_park_point_cannot_break_window_detection(fixture_frame):
+    base = fixture_frame(1)
+    x, y = park_point()
+    frame = base.copy()
+    # The game's pointer is a small pixel patch (27x14 in the live diagnostic).  Paste one at the
+    # parked point: the window must still be detected.  Parking on the title band used to put that
+    # patch inside the title-band template.
+    cursor = np.full((14, 27, 3), (255, 0, 255), dtype=np.uint8)
+    frame[y - 7:y + 7, x - 13:x + 14] = cursor
+    assert not np.array_equal(frame, base)
+    assert trade_window_present(frame)
 
 
 def test_warmup_point_is_away_from_every_ui_panel():
