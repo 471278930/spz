@@ -2,8 +2,11 @@ import itertools
 
 import numpy as np
 import pytest
+from PIL import Image as PILImage
+from PIL import ImageDraw, ImageFont
 
-from mhxy_trade.digits import NumberRead, enroll_sample, read_number, segment_glyphs
+from mhxy_trade.digits import (NumberRead, enroll_sample, oversized_glyph_index, read_number,
+                               segment_glyphs, trim_caret)
 from mhxy_trade.templates import TemplateStore
 from tests.helpers import crop_qty, crop_silver, paste_glyphs
 
@@ -25,8 +28,10 @@ def test_silver_100_roundtrip(tmp_path, fixture_frame):
     enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
     assert read_number(crop_silver(fixture_frame(4), "own"), "silver", store) == NumberRead("number", 100)
     assert read_number(crop_silver(fixture_frame(1), "own"), "silver", store).kind == "blank"
-    # the blinking caret is an unknown glyph: unreadable, never a number
-    assert read_number(crop_silver(fixture_frame(3), "own"), "silver", store).kind == "unreadable"
+    # The typed box shows a caret glued to the last 0: trimming the caret lets the typed amount be
+    # read back, instead of merging the caret into an unknown glyph.
+    assert read_number(crop_silver(fixture_frame(3), "own"), "silver", store) == NumberRead("number", 100)
+    # A lone caret (no digit attached) is still an unknown glyph, never a number.
     assert read_number(crop_silver(fixture_frame(9), "own"), "silver", store).kind == "unreadable"
 
 
@@ -236,3 +241,96 @@ def test_all_ten_digit_masks_are_pairwise_distinct():
         masks.append(_foreground(segs[0]))
     keys = {(mask.shape, mask.tobytes()) for mask in masks}
     assert len(keys) == 10
+
+
+# ---- caret bar trimming --------------------------------------------------------------------------
+# The input caret is a 1-2 px wide bar taller than the digits.  When it touches a digit, zero-gap
+# segmentation merges them into one over-tall segment; these tests build such frames from clean
+# digit glyphs and prove the caret is trimmed without disturbing clean or touching digits.
+
+def _box_background(box):
+    colours, counts = np.unique(box.reshape(-1, 3), axis=0, return_counts=True)
+    return tuple(int(v) for v in colours[np.argmax(counts)])
+
+
+def _font_glyph(ch: str, background) -> np.ndarray:
+    """One clean digit glyph drawn with PIL at the game font's ~11 px height, cropped tightly."""
+    font = ImageFont.load_default(size=16)
+    canvas = PILImage.new("RGB", (60, 40), background)
+    ImageDraw.Draw(canvas).text((5, 2), ch, fill=(1, 1, 1), font=font)
+    segs = segment_glyphs(np.array(canvas))
+    assert len(segs) == 1, ch
+    return segs[0]
+
+
+def _silver_base(fixture_frame):
+    base = _blank_box(fixture_frame, "silver")
+    return base, _box_background(base)
+
+
+def _caret_box(base, glyphs, *, caret: bool):
+    """Paste ``glyphs`` with clean gaps; optionally glue a 2 px wide, 15-row caret to the last one."""
+    box = paste_glyphs(base, glyphs, gap=2, join=False)
+    if not caret:
+        return box
+    x = 7 + sum(glyph.shape[1] for glyph in glyphs) + 2 * (len(glyphs) - 1)
+    box = box.copy()
+    box[2:17, x:x + 2] = (1, 1, 1)
+    return box
+
+
+def test_caret_trimmed_from_silver_enrolment_and_stored_mask_is_the_clean_digit(tmp_path, fixture_frame):
+    base, background = _silver_base(fixture_frame)
+    five = _font_glyph("5", background)
+    store = TemplateStore(tmp_path)
+
+    enroll_sample(_caret_box(base, [five], caret=True), store, "silver", "5")
+
+    stored = store.glyphs("silver")["5"]
+    assert stored.shape == five.shape
+    assert np.array_equal(stored, five)
+
+
+def test_caret_trimmed_while_reading_500(tmp_path, fixture_frame):
+    base, background = _silver_base(fixture_frame)
+    five, zero = _font_glyph("5", background), _font_glyph("0", background)
+    store = TemplateStore(tmp_path)
+    enroll_sample(_caret_box(base, [five, zero, zero], caret=False), store, "silver", "500")
+
+    with_caret = _caret_box(base, [five, zero, zero], caret=True)
+
+    assert read_number(with_caret, "silver", store) == NumberRead("number", 500)
+
+
+@pytest.mark.parametrize("ch", list("0123456789"))
+def test_caret_trimming_never_changes_a_clean_digit(tmp_path, fixture_frame, ch):
+    _base, background = _silver_base(fixture_frame)
+    glyph = _font_glyph(ch, background)
+    store = TemplateStore(tmp_path)
+    # Known glyph heights give the widest band a clean digit could ever be measured against.
+    for other in "0123456789":
+        store.add_glyph("silver", other, _font_glyph(other, background))
+
+    assert np.array_equal(trim_caret(glyph, store, "silver"), glyph)
+
+
+def test_caret_trimming_leaves_a_touching_digit_pair_for_the_reader(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
+    glyphs = store.glyphs("silver")
+    box = _touching_box(_blank_box(fixture_frame, "silver"), [glyphs["1"], glyphs["0"]])
+    merged = segment_glyphs(box)
+    assert len(merged) == 1                       # the pair really is one connected span
+
+    assert np.array_equal(trim_caret(merged[0], store, "silver"), merged[0])
+    assert read_number(box, "silver", store) == NumberRead("number", 10)
+
+
+def test_caret_trimming_leaves_the_legacy_19x19_blob_for_the_size_guard(tmp_path):
+    blob = np.full((19, 19, 3), 255, np.uint8)
+    store = TemplateStore(tmp_path)
+
+    trimmed = trim_caret(blob, store, "silver")
+
+    assert trimmed.shape[:2] == (19, 19)          # a wide tall body is not a caret bar
+    assert oversized_glyph_index([trimmed]) == 0

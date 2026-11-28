@@ -36,6 +36,15 @@ MIN_GLYPH_HEIGHT = 5
 MAX_GLYPH_WIDTH = 14
 MAX_GLYPH_HEIGHT = 12
 
+# The input caret is a 1-2 px wide bar taller than the digits, and it touches the digit it
+# follows, so zero-gap segmentation merges them into one over-tall segment.  A caret bar is
+# trimmed by dropping the over-tall edge run, never a wider body (that is a merged pair).  When
+# no glyph height is known, the trim target is capped at 13 px so a clean digit is never shaved.
+_TRIM_CAP = 13
+_TRIM_MAX_SIDE = 3
+_TRIM_MAX_RUN = 2
+_TRIM_MIN_WIDTH = 4
+
 
 @dataclass(frozen=True)
 class NumberRead:
@@ -74,6 +83,92 @@ def _segments(box: Image) -> list[Image]:
         rows = np.flatnonzero(fg[:, x0:x].any(axis=1))
         out.append(inner[rows[0]:rows[-1] + 1, x0:x].copy())
     return out
+
+
+def _column_extent(fg: np.ndarray, col: int) -> int:
+    """Rows spanned by the ink in one column (a caret bar spans more than the digit band)."""
+    rows = np.flatnonzero(fg[:, col])
+    return 0 if rows.size == 0 else int(rows[-1] - rows[0] + 1)
+
+
+def _tall_edge_run(fg: np.ndarray, side: Literal["left", "right"], band: int) -> int:
+    """Width of the contiguous over-tall run at one edge (0 when the edge column is not tall)."""
+    width = fg.shape[1]
+    run = 0
+    if side == "left":
+        i = 0
+        while i < width and _column_extent(fg, i) > band:
+            run += 1
+            i += 1
+    else:
+        i = width - 1
+        while i >= 0 and _column_extent(fg, i) > band:
+            run += 1
+            i -= 1
+    return run
+
+
+def _height_band(segment: Image, store: TemplateStore, font: Font) -> int:
+    """Tallest a digit of this font may plausibly be, from the store's own glyph heights.
+
+    ``max(height) + 2`` gives a little headroom below the caret.  Oversized templates (a polluted
+    glyph taller than :data:`MAX_GLYPH_HEIGHT`) are ignored: otherwise a previously stored caret
+    blob would raise the band and defeat the trim it is meant to enable.  With no usable template
+    the segment's own height is used, capped at :data:`_TRIM_CAP` so clean digits stay untouched.
+    """
+    heights = [glyph.shape[0] for glyph in store.glyphs(font).values()
+               if glyph.shape[0] <= MAX_GLYPH_HEIGHT]
+    if heights:
+        return max(heights) + 2
+    return min(int(segment.shape[0]), _TRIM_CAP)
+
+
+def trim_caret(segment: Image, store: TemplateStore, font: Font) -> Image:
+    """Drop an over-tall caret bar glued to one edge of ``segment``, then re-crop it.
+
+    Only a 1-2 px wide over-tall edge run is a caret, so a clean digit (whose body is as tall as
+    itself) and a wide merged pair are left alone.  At most :data:`_TRIM_MAX_SIDE` px are removed
+    per side, one side per pass, and never down to a width of :data:`_TRIM_MIN_WIDTH` or less, so
+    a genuine ``1`` (its whole body a tall bar, only ~4 px wide) survives.  A clean crop is
+    returned unchanged.
+    """
+    band = _height_band(segment, store, font)
+    out = segment
+    removed = {"left": 0, "right": 0}
+    while out.shape[0] > band and out.shape[1] > _TRIM_MIN_WIDTH:
+        fg = _foreground(out)
+        width = out.shape[1]
+        candidates: dict[str, tuple[int, int]] = {}
+        for side in ("left", "right"):
+            run = _tall_edge_run(fg, side, band)
+            # Only a 1-2 px run is a caret bar; a wider tall run is the digit's own body or a
+            # merged pair, which the size guard must still reject rather than trim.
+            if not 1 <= run <= _TRIM_MAX_RUN:
+                continue
+            run = min(run, _TRIM_MAX_SIDE - removed[side])
+            if run <= 0 or width - run <= _TRIM_MIN_WIDTH:
+                continue
+            edge = 0 if side == "left" else width - 1
+            candidates[side] = (run, _column_extent(fg, edge))
+        if not candidates:
+            break
+        # Prefer the taller edge column; ties keep the left side (dict insertion order).
+        side = max(candidates, key=lambda s: candidates[s][1])
+        run = candidates[side][0]
+        new = out[:, run:] if side == "left" else out[:, :width - run]
+        new_fg = _foreground(new)
+        rows = np.flatnonzero(new_fg.any(axis=1))
+        cols = np.flatnonzero(new_fg.any(axis=0))
+        if rows.size == 0 or cols.size == 0:
+            break
+        out = new[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1].copy()
+        removed[side] += run
+    return out
+
+
+def trim_carets(segments: list[Image], store: TemplateStore, font: Font) -> list[Image]:
+    """Apply :func:`trim_caret` to every segment (enrolment and reading share this step)."""
+    return [trim_caret(segment, store, font) for segment in segments]
 
 
 def _split_at_valleys(fg_columns: np.ndarray, parts: int) -> list[tuple[int, int]]:
@@ -353,7 +448,7 @@ def _parse_span(seg: Image, known: dict[str, Image], depth: int,
 
 
 def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
-    segs = _segments(box)
+    segs = trim_carets(_segments(box), store, font)
     if not segs:
         return NumberRead("blank", None)
     known = store.glyphs(font)
@@ -372,7 +467,7 @@ def read_number(box: Image, font: Font, store: TemplateStore) -> NumberRead:
 
 def enroll_sample(box: Image, store: TemplateStore, font: Font, text: str,
                   confirm: Callable[[str], bool] | None = None) -> None:
-    segs = segments_for_enrollment(box, text, confirm)
+    segs = trim_carets(segments_for_enrollment(box, text, confirm), store, font)
     if len(segs) != len(text):
         raise ValueError(f"sample has {len(segs)} glyphs but text {text!r} has {len(text)}")
     for ch, seg in zip(text, segs):

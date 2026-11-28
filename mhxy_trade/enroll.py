@@ -20,7 +20,8 @@ from .assets import load_assets
 from .digits import (Font, MAX_GLYPH_HEIGHT, MAX_GLYPH_WIDTH, MIN_GLYPH_HEIGHT,
                      MIN_GLYPH_WIDTH, confirmed_valley_segments, glyph_matches,
                      implausible_glyph_index, oversized_glyph_index, segment_count,
-                     segment_glyphs, segments_for_enrollment, valley_split_count)
+                     segment_glyphs, segments_for_enrollment, trim_carets,
+                     valley_split_count)
 from .imaging import save_png
 from .layout import park_point, slot_rect
 from .model import Clock, Game, Image
@@ -194,6 +195,9 @@ def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: 
                 segments = segments_for_enrollment(box, text, confirm)
         except ValueError as exc:
             raise EnrollError(str(exc)) from exc
+        # A caret glued to the digit makes one over-tall segment; trim it before the size guards
+        # and before anything is stored, exactly as read_number does.
+        segments = trim_carets(segments, store, font)
         if not segments:
             raise EnrollError("这个框里现在是空的，没有数字可以录入")
         implausible = implausible_glyph_index(segments)

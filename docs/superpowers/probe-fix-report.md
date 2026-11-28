@@ -1258,6 +1258,56 @@ $ python -m pytest -q
 452 passed in 27.00s
 ```
 
+## Caret bar trimming
+
+### 问题（现场阻断）
+
+现场失败转储 `logs/diag/enroll-20261128-152926-silver-5.png` 与 `...-152941-silver-7.png` 显示：
+银两框里的数字后面紧贴着输入光标。光标是一条 1–2 px 宽、比数字更高的竖条（约 16–19 px，
+而字模约 11 px），且与数字相连。零间隔切分因此把「数字 + 光标」并成一段，段高超过 12 px
+上限，录入被拒绝；光标为实心，轮询也等不到它消失。
+
+### 变更
+
+- `mhxy_trade/digits.py` 新增 `trim_caret` / `trim_carets`：
+  - 合理高度带：取同字体已存字模的 `max(高度)+2`；忽略高度超过 `MAX_GLYPH_HEIGHT` 的污染字模，
+    避免旧的光标污染模板把高度带抬高而失效；库里没有可用字模时用段自身高度，并封顶为 13。
+  - 当段高超过高度带且宽度大于 4 时，检查最左/最右列的墨迹跨度；只有连续 1–2 px、且跨度
+    超过高度带的边缘列才是光标条，整条丢弃后重新裁到新的包围盒。
+  - 每次只从一侧修剪（优先墨迹更高的那侧），每侧最多 3 px，宽度降到 4 及以下立即停止，
+    因此 `1`（整段就是一条约 4 px 宽的竖条）不会被误删。
+  - 干净的单个数字高度不超过高度带，原样返回，裁剪结果逐像素不变。
+- 应用时机：`read_number` 在掩码匹配前、`enroll_sample` 与 `enroll_digits` 在
+  `implausible_glyph_index` / `oversized_glyph_index`、回读和写入前，都先做同样的裁剪。
+- 段数/尺寸守卫、确认门、先校验后输入、失败转储等其余行为不变；无新依赖。
+
+### 测试
+
+- `tests/test_digits.py::test_caret_trimmed_from_silver_enrolment_and_stored_mask_is_the_clean_digit`：
+  `5` 右侧粘一条 2 px 宽、15 行高的光标条，录入成功后字模与干净 `5` 逐像素相同。
+- `tests/test_digits.py::test_caret_trimmed_while_reading_500`：
+  `500` 末尾粘光标条，`read_number` 读出 500。
+- `tests/test_digits.py::test_caret_trimming_never_changes_a_clean_digit`（0–9 参数化）：
+  干净数字裁剪前后完全一致。
+- `tests/test_digits.py::test_caret_trimming_leaves_a_touching_digit_pair_for_the_reader`：
+  粘连的 `10` 不被裁坏，仍由阅读器按原有谷值切分读成 10。
+- `tests/test_digits.py::test_caret_trimming_leaves_the_legacy_19x19_blob_for_the_size_guard`：
+  19×19 大块不属于 1–2 px 光标条，原样保留并继续被尺寸守卫拒绝。
+- `tests/test_digits.py::test_silver_100_roundtrip` 更新：带光标的键入框（fixture 03）现在读回 100；
+  孤立光标（fixture 09）仍是不可读。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_digits.py tests/test_enroll.py tests/test_cli.py -q
+116 passed in 6.48s
+```
+
+```text
+$ python -m pytest -v --no-header -p no:cacheprovider -o faulthandler_timeout=90
+473 passed in 29.57s
+```
+
 ## Tolerate black redraw frames
 
 交易窗口校验现在最多采样 4 次（间隔 `settle_s`），只有全部采样都看不到窗口才判定关闭；
