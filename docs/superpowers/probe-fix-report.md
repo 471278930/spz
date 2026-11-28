@@ -1257,3 +1257,8 @@ $ python -m pytest tests/test_enroll.py tests/test_cli.py -q
 $ python -m pytest -q
 452 passed in 27.00s
 ```
+
+## Tolerate black redraw frames
+
+交易窗口校验现在最多采样 4 次（间隔 `settle_s`），只有全部采样都看不到窗口才判定关闭；
+`_wait_for_window_gone` 也要求连续两次采样都看不到窗口，避免视图切换时的纯黑重绘帧被误判为窗口已关闭。

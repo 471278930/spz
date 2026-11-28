@@ -422,6 +422,41 @@ def test_run_forever_handles_a_second_window_after_the_first_closes(one_item_tra
     assert s.game.trades_presented == 2  # the second pass really was a different window
 
 
+# ---- redraw glitch: one absent capture must not end the pass -------------------------------------------------
+def test_single_absent_capture_does_not_start_a_second_pass(one_item_trade):
+    # The window stays open in fill mode; a one-frame black redraw right after the pass must not be
+    # read as "gone" (which would let the same window be processed and typed into again).
+    s = one_item_trade()
+    runner = s.runner(mode="fill")
+    assert runner.run_once().kind == "filled"
+    glitch = s.game.capture_count + 1
+    s.game.make_trade_window_absent_on_captures(glitch)
+    runner.stop = _ClockStop(s.clock, after=s.clock.now() + 0.2)
+    assert runner._wait_for_window_gone() is False
+    assert s.game.capture_count > glitch  # it kept polling past the glitch
+    assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
+    assert s.game.trades_presented == 1
+
+
+def test_wait_for_window_gone_returns_true_after_two_absent_captures(one_item_trade):
+    s = one_item_trade()
+    s.game.make_trade_window_absent_on_captures(1, 2)
+    runner = s.runner(mode="fill")
+    assert runner._wait_for_window_gone() is True
+    assert s.game.capture_count == 2
+    assert s.game.actions == []
+
+
+def test_wait_for_window_gone_honours_stop(one_item_trade):
+    s = one_item_trade()
+    s.stop = _ClockStop(s.clock, after=s.cfg.settle_s)
+    runner = s.runner(mode="fill")
+    s.game.make_trade_window_absent_on_captures(1, 2)
+    assert runner._wait_for_window_gone() is False
+    assert s.game.capture_count == 1  # the confirming capture was refused by stop
+    assert s.game.actions == []
+
+
 def test_window_lost_mid_trade_sets_stop_and_does_not_reprocess(one_item_trade):
     s = one_item_trade(lose_window_after_type=True)
     s.runner(mode="auto").run_forever()

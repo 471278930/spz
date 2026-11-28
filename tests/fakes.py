@@ -199,11 +199,12 @@ class ScriptedGame:
         self._frames["items"] = out
 
     def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
-        """After the current trade window closes, present this second trade on the *third* capture.
+        """After the current trade window closes, present this second trade on the *fourth* capture.
 
-        The first two captures after closing are the closed-window frame, so both a finishing
-        ``run_once`` and the following one-pass "window is gone" poll can see it gone; the next one
-        installs the second trade, optionally starting in the summons view.
+        The first three captures after closing are the closed-window frame, so both a finishing
+        ``run_once`` and the following two-consecutive-captures "window is gone" confirmation can
+        see it gone; the next capture installs the second trade, optionally starting in the summons
+        view.
         """
         if start_view not in ("items", "summons"):
             raise ValueError(f"bad view: {start_view!r}")
@@ -214,7 +215,7 @@ class ScriptedGame:
         self._record(("capture",))
         if self._gone and self._next is not None:
             self._gone_captures += 1
-            if self._gone_captures >= 3:
+            if self._gone_captures >= 4:
                 items, summons, start_view = self._next
                 self._next = None
                 self._frames = {"items": items, "summons": summons}

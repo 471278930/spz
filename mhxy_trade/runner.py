@@ -306,13 +306,25 @@ class TradeRunner:
         return False
 
     def _wait_for_window_gone(self) -> bool:
-        """Block until a fresh capture no longer shows a trade window; False once stop is set."""
+        """Block until two consecutive fresh captures no longer show a trade window.
+
+        One absent capture is not proof: the game paints the dialog solid black during a redraw, and
+        ending the pass on that glitch would let the still-open window be reprocessed.  Two absent
+        captures ``settle_s`` apart are required.  False once stop is set.
+        """
+        absent_streak = 0
         while not self.stop.is_set():
             if not self.game.window_ok():
+                # No capture happened, so a stale streak must not confirm the window is gone.
+                absent_streak = 0
                 self.clock.sleep(self._poll())
                 continue
-            if not trade_window_present(self._capture()):
-                return True
+            if trade_window_present(self._capture()):
+                absent_streak = 0
+            else:
+                absent_streak += 1
+                if absent_streak >= 2:
+                    return True
             self.clock.sleep(self._poll())
         return False
 

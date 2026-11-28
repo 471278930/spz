@@ -7,7 +7,7 @@ from mhxy_trade.digits import NumberRead, enroll_sample, read_number
 from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import slot_rect, tab_rect, warmup_point
 from mhxy_trade.pricebook import PriceBook
-from mhxy_trade.reader import ReadError, TradeReader
+from mhxy_trade.reader import ReadError, TradeReader, is_plausible_frame
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from mhxy_trade.ui_state import title_band_diff_count
@@ -334,34 +334,40 @@ def test_window_closing_before_summons_click_sends_no_click(enrolled, fixture_fr
     assert [a for a in game.actions if a[0] == "click"] == []
 
 
-def test_guard_ignores_one_transient_missing_window(enrolled, fixture_frame):
-    # The park-move guard's first capture (capture 2) misses the window mid-redraw; the fresh
-    # recheck capture (3) shows it again, so the move is sent and the read continues normally.
+@pytest.mark.parametrize("absent_count", [1, 2, 3])
+def test_guard_ignores_up_to_three_transient_missing_windows(
+        absent_count, enrolled, fixture_frame):
+    # The park-move guard's frame (capture 2) and the next (absent_count - 1) samples miss the window
+    # mid-redraw; a later sample shows it again, so the move is sent and the read continues.  The
+    # guard consumes exactly `absent_count` confirming captures before the move.
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
-    game.make_trade_window_absent_on_captures(2)
+    game.make_trade_window_absent_on_captures(*range(2, 2 + absent_count))
     r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
     assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
     assert [a for a in game.actions if a[0] == "move"]
+    first_move = next(i for i, call in enumerate(game.calls) if call[0] == "move")
+    captures_before_move = sum(1 for call in game.calls[:first_move] if call[0] == "capture")
+    assert captures_before_move == 2 + absent_count  # read start, guard frame, absent samples
 
 
-def test_guard_raises_when_both_captures_lack_the_window(enrolled, fixture_frame):
-    # Capture 2 (guard) and its recheck (3) both miss the window: it truly is gone, so no input.
+def test_guard_raises_after_four_absent_samples(tmp_path, enrolled, fixture_frame):
+    # The guard frame (2) and all four samples (3-6) miss the window: it truly is gone, so no input.
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
-    game.make_trade_window_absent_on_captures(2, 3)
+    game.make_trade_window_absent_on_captures(2, 3, 4, 5, 6)
     with pytest.raises(ReadError) as excinfo:
-        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+        TradeReader(game, *enrolled, replace(CFG, log_dir=tmp_path), FakeClock()).read()
     assert "交易窗口已关闭" in str(excinfo.value)
     assert game.actions == []
-    assert game.capture_count == 3
+    assert game.capture_count == 6  # read start + guard frame + 4 confirming samples
 
 
-def test_guard_stop_during_the_double_confirm_sends_no_input(enrolled, fixture_frame):
-    # The stop hotkey trips while the guard waits for the recheck capture: no second capture, no move.
+def test_guard_stop_during_the_rechecks_sends_no_input(enrolled, fixture_frame):
+    # The stop hotkey trips while the guard waits before its first recheck: no sample capture, no move.
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
-    game.make_trade_window_absent_on_captures(2, 3)
+    game.make_trade_window_absent_on_captures(2)
     clock = FakeClock()
     stop = _ClockStop(clock, after=CFG.settle_s)
     with pytest.raises(ReadError):
@@ -383,43 +389,73 @@ def test_switch_view_ignores_one_transient_missing_window(enrolled, fixture_fram
     assert ("click", *warmup_point()) not in game.actions
 
 
-def test_switch_view_raises_when_both_captures_lack_the_window(enrolled, fixture_frame):
-    # Both the verification capture (6) and its recheck (7) lack the window: the existing ReadError
-    # is raised and no further click is sent.
+def test_switch_view_raises_after_four_absent_samples(tmp_path, enrolled, fixture_frame):
+    # The verification capture (6) and its four samples (7-10) all lack the window: the existing
+    # ReadError is raised and no further click is sent.
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
-    game.make_trade_window_absent_on_captures(6, 7)
+    game.make_trade_window_absent_on_captures(6, 7, 8, 9, 10)
     with pytest.raises(ReadError) as excinfo:
-        TradeReader(game, *enrolled, CFG, FakeClock()).read()
+        TradeReader(game, *enrolled, replace(CFG, log_dir=tmp_path), FakeClock()).read()
     assert "交易窗口已关闭" in str(excinfo.value)
     assert [a for a in game.actions if a[0] == "click"] == [
         ("click", *center(tab_rect("summons"))), ("click", *center(tab_rect("summons")))]
     assert ("click", *warmup_point()) not in game.actions
 
 
-def test_absent_window_dumps_both_captures_and_reports_evidence(tmp_path, enrolled, fixture_frame):
-    # Both the guard capture (2) and its recheck (3) lack the window.  The raised message must carry
-    # the title-band diff counts, both window_ok values and the two saved capture paths.
+def test_confirm_trade_window_samples_four_times_plus_the_callers_capture(
+        tmp_path, enrolled, fixture_frame):
+    # A caller's absent capture plus exactly four fresh samples, all absent: the message mentions the
+    # four samples and only the first/last samples are dumped.
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
-    game.make_trade_window_absent_on_captures(2, 3)
+    game.make_trade_window_absent_on_captures(1, 2, 3, 4, 5)
+    reader = TradeReader(game, *enrolled, replace(CFG, log_dir=tmp_path), FakeClock())
+    caller_frame = game.capture()  # the caller's capture (capture 1)
+    with pytest.raises(ReadError) as excinfo:
+        reader._confirm_trade_window(caller_frame)
+    assert game.capture_count == 5  # 4 samples + the caller's capture
+    message = str(excinfo.value)
+    assert "4 次采样" in message
+    diag = tmp_path / "diag"
+    assert next(diag.glob("absent-*-1.png"))
+    assert next(diag.glob("absent-*-4.png"))
+    assert not list(diag.glob("absent-*-2.png"))
+
+
+def test_absent_window_dumps_first_and_last_samples_and_reports_evidence(
+        tmp_path, enrolled, fixture_frame):
+    # The guard frame (2) and all four samples (3-6) lack the window.  The raised message must carry
+    # the four title-band diff counts, all window_ok values, the render-frame diagnostic and the two
+    # saved capture paths (first and last sample).
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    game.make_trade_window_absent_on_captures(2, 3, 4, 5, 6)
     cfg = replace(CFG, log_dir=tmp_path)
     with pytest.raises(ReadError) as excinfo:
         TradeReader(game, *enrolled, cfg, FakeClock()).read()
     message = str(excinfo.value)
     expected_diff = title_band_diff_count(closed_frame(fixture_frame(5)))
-    assert f"标题栏差异 {expected_diff}/{expected_diff} 像素" in message
-    assert "window_ok True/True" in message
+    assert f"标题栏差异 {expected_diff}/{expected_diff}/{expected_diff}/{expected_diff} 像素" in message
+    assert "4 次采样" in message
+    assert "window_ok True/True/True/True" in message
+    assert "渲染帧 是/是" in message  # a solid black title band is not a rendered window
 
     diag = tmp_path / "diag"
     first = next(diag.glob("absent-*-1.png"))
-    second = next(diag.glob("absent-*-2.png"))
-    assert str(first) in message and str(second) in message
+    last = next(diag.glob("absent-*-4.png"))
+    assert str(first) in message and str(last) in message
     absent = closed_frame(fixture_frame(5))
     assert np.array_equal(load_png(first), absent)
-    assert np.array_equal(load_png(second), absent)
-    assert game.capture_count == 3  # exactly the one existing recheck, no diagnostic capture
+    assert np.array_equal(load_png(last), absent)
+    assert game.capture_count == 6  # read start + guard frame + 4 samples; no diagnostic capture
     assert game.actions == []
+
+
+def test_is_plausible_frame_flags_a_solid_black_redraw(fixture_frame):
+    # Diagnostic only: a normal rendered window is plausible, the game's black redraw is not.
+    assert not is_plausible_frame(fixture_frame(5))
+    assert is_plausible_frame(closed_frame(fixture_frame(5)))
 
 
 def test_transient_absent_window_writes_no_diagnostic(tmp_path, enrolled, fixture_frame):

@@ -23,10 +23,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
+import numpy as np
+
 from .config import Config
 from .digits import read_number
 from .imaging import save_png
-from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect, warmup_point
+from .layout import (park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect,
+                     title_band_rect, warmup_point)
 from .model import Clock, Game, Image, ItemSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
@@ -47,7 +50,24 @@ class ReadError(Exception):
 # observed click loss without ever clicking blindly.
 VIEW_SWITCH_ATTEMPTS = 4
 TAB_CLICK_GAP_S = 0.15
+# The game paints the whole dialog as a solid black rectangle while it redraws (observed on a view
+# switch).  An absent window is therefore sampled this many times, ``settle_s`` apart, before the
+# read is abandoned: the first frame that shows the window wins.
+TRADE_WINDOW_SAMPLES = 4
+_PLAUSIBLE_SHARE = 0.95
 _VIEW_LABELS = {"items": "物品", "summons": "召唤兽"}
+
+
+def is_plausible_frame(frame: Image) -> bool:
+    """True when a capture looks like a rendering frame rather than the trade UI.
+
+    A frame whose title band is at least 95 % one colour (e.g. the solid black rectangle the game
+    paints during a redraw) is almost certainly not a rendered window.  This is *diagnostic only*:
+    presence is still decided by the exact title-band match in ``trade_window_present``.
+    """
+    band = title_band_rect().crop(frame)
+    _colours, counts = np.unique(band.reshape(-1, band.shape[-1]), axis=0, return_counts=True)
+    return bool(counts.max() / counts.sum() >= _PLAUSIBLE_SHARE)
 
 
 class TradeReader:
@@ -244,53 +264,60 @@ class TradeReader:
             raise ReadError("无法识别交易窗口当前的视图") from exc
 
     def _confirm_trade_window(self, frame: Image) -> Image | None:
-        """Double-confirm an apparently absent trade window with one fresh capture.
+        """Sample an apparently absent trade window until it is seen or ``TRADE_WINDOW_SAMPLES`` fail.
 
-        A single ``grab`` can transiently miss the window while it is still open (tearing / redraw),
-        which must not be read as "closed".  When ``frame`` shows the window, it is returned as-is.
-        Otherwise wait ``settle_s`` on the injected clock and capture once more: return that frame
-        when it shows the window again (the transient is ignored), or raise ``ReadError`` when it,
-        too, lacks the window (it truly is gone), after dumping both captures to ``log_dir/diag``.
-        The stop hotkey and the game window are re-checked between the captures, and a lost game
-        window fails closed with ``ReadError``.
+        A single ``grab`` can transiently miss the window while it is still open (tearing / redraw:
+        the game paints the dialog solid black during a view switch), which must not be read as
+        "closed".  When ``frame`` shows the window, it is returned as-is.  Otherwise capture up to
+        ``TRADE_WINDOW_SAMPLES`` fresh frames, ``settle_s`` apart on the injected clock: return the
+        first one that shows the window again (the transient is ignored).  Only when every sample
+        lacks the window (it truly is gone) raise ``ReadError``, after dumping the first and last
+        samples to ``log_dir/diag``.  The stop hotkey and the game window are re-checked between
+        samples, and a lost game window fails closed with ``ReadError``.
         """
         if trade_window_present(frame):
             return frame
-        self._check_stop()
-        self.clock.sleep(self.cfg.settle_s)
-        self._check_stop()
-        try:
-            second = self._capture()
-        except (OSError, RuntimeError) as exc:
-            raise ReadError("无法截取游戏画面") from exc
-        if trade_window_present(second):
-            return second
-        self._raise_window_absent(frame, second)
+        samples: list[Image] = []
+        for _ in range(TRADE_WINDOW_SAMPLES):
+            self._check_stop()
+            self.clock.sleep(self.cfg.settle_s)
+            self._check_stop()
+            try:
+                sample = self._capture()
+            except (OSError, RuntimeError) as exc:
+                raise ReadError("无法截取游戏画面") from exc
+            if trade_window_present(sample):
+                return sample
+            samples.append(sample)
+        self._raise_window_absent(samples)
 
-    def _raise_window_absent(self, first: Image, second: Image) -> NoReturn:
-        """Dump both absent captures for diagnosis, then fail closed with their evidence.
+    def _raise_window_absent(self, samples: list[Image]) -> NoReturn:
+        """Dump the first and last absent samples, then fail closed with their evidence.
 
         This is the only place that saves diagnostic images; it never sends input, never captures
-        again and runs only after both captures were already confirmed to lack the window.  A failed
+        again and runs only after every sample was already confirmed to lack the window.  A failed
         save must not mask the safe abort, so it is ignored; the counts are always reported.
         """
-        first_diff = title_band_diff_count(first)
-        second_diff = title_band_diff_count(second)
-        first_ok = self.game.window_ok()
-        second_ok = self.game.window_ok()
+        diffs = [title_band_diff_count(sample) for sample in samples]
+        oks = [self.game.window_ok() for _ in samples]
+        first, last = samples[0], samples[-1]
+        first_render = "是" if is_plausible_frame(first) else "否"
+        last_render = "是" if is_plausible_frame(last) else "否"
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         diag_dir = Path(self.cfg.log_dir) / "diag"
         first_path = diag_dir / f"absent-{stamp}-1.png"
-        second_path = diag_dir / f"absent-{stamp}-2.png"
+        last_path = diag_dir / f"absent-{stamp}-{len(samples)}.png"
         try:
             diag_dir.mkdir(parents=True, exist_ok=True)
             save_png(first, first_path)
-            save_png(second, second_path)
+            save_png(last, last_path)
         except Exception:  # noqa: BLE001 - the diagnostic must never change the safe abort
             pass
         raise ReadError(
-            f"交易窗口已关闭，已停止输入（标题栏差异 {first_diff}/{second_diff} 像素，"
-            f"window_ok {first_ok}/{second_ok}，截图 {first_path} / {second_path}）"
+            f"交易窗口已关闭，已停止输入（{len(samples)} 次采样，"
+            f"标题栏差异 {'/'.join(str(diff) for diff in diffs)} 像素，"
+            f"window_ok {'/'.join(str(ok) for ok in oks)}，渲染帧 {first_render}/{last_render}，"
+            f"截图 {first_path} / {last_path}）"
         )
 
     def _require_window(self) -> None:
