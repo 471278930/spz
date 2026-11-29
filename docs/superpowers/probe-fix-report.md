@@ -1374,3 +1374,12 @@ $ python -m pytest tests/test_runner.py -q
 $ python -m pytest -q
 481 passed in 31.42s
 ```
+
+### Park the pointer before reading back
+
+- `_verify_silver`：`type_digits` 之后、开始回读轮询之前，先把鼠标停到 `layout.park_point()`
+  并等待 `settle_s`；轮询期间不再移动鼠标，避免游戏指针的竖条与菱形被当成银两数字。
+- `_verify_checkbox`：点击己方确认框之后同样先停鼠标再轮询，避免指针盖住勾选框导致 `unknown`。
+- `_own_side_problem`：清洁检查前先停鼠标，避免操作者留在己方银两框或勾选框上的指针污染检查，
+  失败语义仍然是先停输入、不点击。
+- 所有停放都走现有输入保护（`stop`、`window_ok`、新截图仍能识别交易窗口）。

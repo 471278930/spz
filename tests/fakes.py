@@ -55,7 +55,8 @@ class ScriptedGame:
                  checkbox_sticks: bool = True, vanish_after_type: bool = False,
                  popup_after_type: bool = False, window_ok_flag: bool = True,
                  lose_window_after_type: bool = False, unreadable_after_type: bool = False,
-                 gone_frame: Image | None = None, popup_frame: Image | None = None) -> None:
+                 gone_frame: Image | None = None, popup_frame: Image | None = None,
+                 pointer_segment_in_silver: bool = False) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -78,6 +79,9 @@ class ScriptedGame:
         # A rect the mouse cursor obstructs while the cursor is inside it (models the real cursor
         # covering a checkbox and making checkbox_state read "unknown").
         self.cursor_obstructs: Rect | None = None
+        # Draw the game's pointer as an extra segment in our silver box while the cursor rests
+        # there (models the live SILVER_MISMATCH: read-back saw the pointer's bar and diamond).
+        self.pointer_segment_in_silver = pointer_segment_in_silver
         self._frames: dict[View, Image | None] = {"items": None, "summons": None}
         self._view: View = "items"
         self._hover: dict[int, Image] = {}
@@ -246,6 +250,8 @@ class ScriptedGame:
                 raise RuntimeError(f"no frame set for the {self._view!r} view")
             out = frame.copy()
         self._maybe_draw_cursor(out)
+        if not self._gone:
+            self._maybe_draw_pointer_segment(out)
         if not self._gone and self.capture_count in self._absent_captures:
             return closed_frame(out)
         if not self._gone and self.capture_count in self._unknown_view_captures:
@@ -380,6 +386,24 @@ class ScriptedGame:
         x0 = max(0, min(frame.shape[1] - 1, self._x - 2))
         y0 = max(0, min(frame.shape[0] - 1, self._y - 2))
         frame[y0:y0 + 5, x0:x0 + 5] = 0
+
+    def _maybe_draw_pointer_segment(self, frame: Image) -> None:
+        """Draw the game's pointer as an extra segment inside our silver box while it rests there.
+
+        Models the live SILVER_MISMATCH dump: the pointer (a grey vertical bar with a cyan diamond)
+        was drawn over the box because the program left it there after clicking to type.  It is a
+        separate foreground segment that matches no digit, so ``read_number`` reads ``unreadable``
+        until the cursor is moved off the box (the runner parks it on open ground).
+        """
+        if not self.pointer_segment_in_silver:
+            return
+        box = silver_rect("own")
+        if not (box.x <= self._x < box.x + box.w and box.y <= self._y < box.y + box.h):
+            return
+        x = box.x + box.w // 2
+        y0 = box.y + 4
+        frame[y0:y0 + 13, x:x + 2] = (150, 150, 150)          # grey vertical bar
+        frame[y0 + 4:y0 + 9, x - 3:x + 5] = (0, 255, 255)     # cyan diamond around it
 
     def _set_mouse(self, x: int, y: int) -> None:
         self._x, self._y = x, y

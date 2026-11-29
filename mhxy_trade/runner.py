@@ -29,6 +29,9 @@ from .ui_state import checkbox_state, detect_view, trade_window_present
 
 Kind = Literal["completed", "observed", "filled", "rejected", "cancelled", "aborted"]
 
+# Reasons the input guard can return; they abort exactly like a refused input.
+_GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCREEN"})
+
 
 @dataclass(frozen=True)
 class TradeOutcome:
@@ -88,6 +91,8 @@ class TradeRunner:
         # while our 确认 is still live, so any doubt here aborts before a single key or click.
         own_problem, own_frame = self._own_side_problem()
         if own_problem is not None:
+            if own_problem in _GUARD_REASONS:
+                return self._input_failure(reading, reason=own_problem, frame=own_frame)
             return self._finish("aborted", (own_problem,), None, reading, frame=own_frame)
 
         decision = decide(reading, self.book, self.cfg)
@@ -221,6 +226,10 @@ class TradeRunner:
         (design: per-poll evidence).  On timeout the last poll's frame is saved to ``log_dir/diag``
         and its path is part of the Chinese detail; a failed save must not mask the mismatch abort.
         """
+        # The click left the game's own pointer inside our silver box; park it on open ground
+        # first so the pointer's pixels are not segmented and read as part of the amount.
+        if not self._park():
+            return self._input_failure(reading)
         deadline = self.clock.now() + self.cfg.step_timeout_s
         observed: list[str] = []
         last_frame: Image | None = None
@@ -253,6 +262,10 @@ class TradeRunner:
         The observed states and poll count go into the rejection detail, with the last frame saved
         to ``log_dir/diag`` as evidence (see ``_verify_silver``).
         """
+        # The click left the pointer on our confirm box; checkbox_state reads "unknown" while the
+        # pointer covers it, so park on open ground before the first verification poll.
+        if not self._park():
+            return self._input_failure(reading)
         deadline = self.clock.now() + self.cfg.step_timeout_s
         observed: list[str] = []
         last_frame: Image | None = None
@@ -451,6 +464,22 @@ class TradeRunner:
             self.game.move_to(*park_point())
             self.clock.sleep(self.cfg.settle_s)
 
+    def _park(self) -> bool:
+        """Move to the safe park point through the input guard; False (with the reason) on refusal.
+
+        The game draws its pointer at the cursor.  Left inside our silver box it becomes extra
+        segments in the amount read-back; left on our confirm box it makes ``checkbox_state`` read
+        ``unknown``.  This is the same guard every other input uses (stop, game window healthy, a
+        fresh capture that still shows a detectable trade window), so a refused park sends no move.
+        """
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        if reason is not None:
+            return False
+        self.game.move_to(*park_point())
+        self.clock.sleep(self.cfg.settle_s)
+        return True
+
     def _guarded_cancel(self, reading: TradeReading | None) -> TradeOutcome | None:
         """Click 取消 exactly once only after a fresh capture proves a live, detectable window.
 
@@ -465,14 +494,22 @@ class TradeRunner:
             return self._input_failure(reading)
         return None
 
-    def _own_side_problem(self) -> tuple[str | None, Image]:
-        """Capture once and check that the human's own side is untouched.
+    def _own_side_problem(self) -> tuple[str | None, Image | None]:
+        """Park, then capture once and check that the human's own side is untouched.
+
+        The operator may have left the pointer in our silver box or on our confirm box during the
+        wait; its pixels would read as an amount or hide the tick state.  The guarded park runs
+        first so the check sees the clean window.  A refused park (stopped / game window gone /
+        trade window gone / unknown screen) is returned as that guard reason so the caller aborts
+        before any input, exactly like a refused click or keystroke.
 
         The bot appends to whatever the own silver box already shows and a click toggles the own
         confirm box, so a non-blank silver amount or a ticked/unknown confirm box must abort before
         any input.  The reason strings are ``OWN_SILVER_NOT_BLANK``, ``OWN_SILVER_UNREADABLE``,
         ``OWN_CONFIRM_CHECKED`` and ``OWN_CONFIRM_UNKNOWN``.
         """
+        if not self._park():
+            return self._guard_reason, self._guard_frame
         frame = self._capture()
         silver = read_number(silver_rect("own").crop(frame), "silver", self.store)
         if silver.kind == "number":

@@ -583,3 +583,90 @@ def test_wait_confirm_parks_before_first_checkbox_read(one_item_trade):
     assert out.kind == "completed"
     assert s.game.actions[0] == ("move", *park_point())
 
+
+# ---- park the pointer before reading back --------------------------------------------------------------------
+class _StopAfterType:
+    """A stop event that trips once the fake game has recorded a type action."""
+
+    def __init__(self, game):
+        self._game = game
+        self._set = False
+
+    def is_set(self):
+        return self._set or any(a[0] == "type" for a in self._game.actions)
+
+    def set(self):
+        self._set = True
+
+
+def test_silver_readback_parks_after_typing_before_capture(one_item_trade):
+    s = one_item_trade()
+    assert s.runner(mode="fill").run_once().kind == "filled"
+    actions = s.game.actions
+    type_at = actions.index(("type", "100"))
+    assert actions[type_at + 1] == ("move", *park_point())   # nothing else between type and park
+    calls = s.game.calls
+    park_at = calls.index(("move", *park_point()), calls.index(("type", "100")))
+    first_capture = calls.index(("capture",), park_at + 1)
+    # No move/click/type between the park and the successful read-back capture (pointer stays parked).
+    assert all(c[0] not in ("move", "click", "type") for c in calls[park_at + 1:first_capture])
+
+
+def test_checkbox_verification_parks_after_click_before_capture(one_item_trade):
+    s = one_item_trade()
+    assert s.runner(mode="fill").run_once().kind == "filled"
+    actions = s.game.actions
+    click_at = actions.index(("click", *center(checkbox_rect("own", "items"))))
+    assert actions[click_at + 1] == ("move", *park_point())  # nothing else between click and park
+    calls = s.game.calls
+    park_at = calls.index(("move", *park_point()),
+                          calls.index(("click", *center(checkbox_rect("own", "items")))))
+    first_capture = calls.index(("capture",), park_at + 1)
+    assert all(c[0] not in ("move", "click", "type") for c in calls[park_at + 1:first_capture])
+
+
+def test_own_side_check_parks_before_its_capture(one_item_trade):
+    s = one_item_trade()
+    s.game.pointer_segment_in_silver = True
+    s.game.place_mouse(*center(silver_rect("own")))  # the operator left the pointer in our box
+    runner = s.runner(mode="fill")
+    s.game.actions.clear()
+    s.game.calls.clear()
+    problem, _ = runner._own_side_problem()
+    assert problem is None
+    assert s.game.actions == [("move", *park_point())]
+    park_at = s.game.calls.index(("move", *park_point()))
+    assert s.game.calls[park_at + 1] == ("capture",)  # the clean check capture follows the park
+
+
+def test_pointer_left_in_silver_box_is_readable_only_after_park(one_item_trade):
+    # Clicking to type leaves the game's pointer in the box; without the park every poll is
+    # unreadable (SILVER_MISMATCH).  Parking first lets fill complete.
+    s = one_item_trade()
+    s.game.pointer_segment_in_silver = True
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_silver_text == "100"
+
+
+def test_pointer_on_own_checkbox_is_readable_only_after_park(one_item_trade):
+    # The click leaves the pointer on our confirm box, where it makes checkbox_state read unknown.
+    s = one_item_trade()
+    s.game.cursor_obstructs = checkbox_rect("own", "items")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+
+
+def test_stop_before_park_sends_no_further_input(one_item_trade):
+    s = one_item_trade()
+    s.stop = _StopAfterType(s.game)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("STOPPED",)
+    assert s.game.actions[-1] == ("type", "100")  # the refused park moved nothing
+
+
+def test_window_loss_before_park_sends_no_further_input(one_item_trade):
+    s = one_item_trade(lose_window_after_type=True)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("WINDOW_LOST",)
+    assert s.game.actions[-1] == ("type", "100")  # the refused park moved nothing
+
