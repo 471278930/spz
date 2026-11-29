@@ -7,12 +7,21 @@ from mhxy_trade.digits import NumberRead, enroll_sample, read_number
 from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import slot_rect, tab_rect, warmup_point
 from mhxy_trade.pricebook import PriceBook
-from mhxy_trade.reader import ReadError, TradeReader, is_plausible_frame
+from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, ReadError, TradeReader,
+                               is_plausible_frame)
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from mhxy_trade.ui_state import title_band_diff_count
 from tests.fakes import CFG, FakeClock, ScriptedGame, closed_frame, three_item_base
 from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot, in_rect
+
+
+def _plus(point: tuple[int, int], offset: tuple[int, int]) -> tuple[int, int]:
+    return point[0] + offset[0], point[1] + offset[1]
+
+
+def _summons_first_click() -> tuple:
+    return ("click", *_plus(center(tab_rect("summons")), SUMMONS_CLICK_INITIAL_OFFSET))
 
 
 class _ClockStop:
@@ -80,7 +89,10 @@ def test_three_items_only_hovers_the_hover_item(enrolled, base3, fixture_frame):
     assert (("move", *center(slot_rect("other", 0))) in game.actions) and not any(
         a for a in moves if a[1:] == center(slot_rect("other", 1)))
     assert [a for a in game.actions if a[0] == "click"] == [
-        ("click", *center(tab_rect("summons"))), ("click", *center(tab_rect("items")))]
+        ("click", *_plus(center(tab_rect("summons")), SUMMONS_CLICK_INITIAL_OFFSET)),
+        # The summon switch's compensated hit is remembered as the shared bias, so the round trip
+        # to "物品" tries that offset first (no initial offset of its own).
+        ("click", *_plus(center(tab_rect("items")), SUMMONS_CLICK_INITIAL_OFFSET))]
     assert game.stray_clicks == []
 
 
@@ -100,6 +112,24 @@ def test_starts_in_summons_view(enrolled, fixture_frame):
     assert [a for a in game.actions if a[0] == "click"][0] == ("click", *center(tab_rect("items")))
 
 
+def test_only_the_summons_tab_gets_the_initial_click_compensation(enrolled, fixture_frame):
+    # The "召唤兽" tab's first click is compensated (1, 1) down-right.  The "物品" tab passes no
+    # initial offset, so when it is the first switch (the window opens on "召唤兽") its first click
+    # is exactly the tab centre.
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    TradeReader(game, *enrolled, CFG, FakeClock()).read()
+    clicks = [a for a in game.actions if a[0] == "click"]
+    assert clicks[0] == _summons_first_click()
+
+    from_items = ScriptedGame()
+    from_items.start_in("summons")
+    from_items.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    TradeReader(from_items, *enrolled, CFG, FakeClock()).read()
+    assert [a for a in from_items.actions if a[0] == "click"][0] == (
+        "click", *center(tab_rect("items")))
+
+
 def test_swallowed_first_tab_click_is_retried(enrolled, base3, fixture_frame):
     # The game swallowed the first 召唤兽 click (window just activated / mouse moved).  The verified
     # click retries at the next spiral offset within the same attempt, which succeeds.
@@ -112,11 +142,11 @@ def test_swallowed_first_tab_click_is_retried(enrolled, base3, fixture_frame):
     summons_rect = tab_rect("summons")
     summons_clicks = [a for a in game.actions
                       if a[0] == "click" and in_rect(summons_rect, a[1:])]
-    assert len(summons_clicks) == 2  # the centre click was swallowed, the spiral retry landed
-    # The successful +2 offset is remembered, and the 物品 round trip tries it first.
-    ix, iy = center(tab_rect("items"))
+    assert len(summons_clicks) == 2  # the (1, 1)-shifted first click was swallowed, the retry landed
+    assert summons_clicks == [_summons_first_click(), ("click", *center(summons_rect))]
+    # The successful retry was the spiral origin, so the 物品 round trip tries it first.
     assert [a for a in game.actions if a[0] == "click" and in_rect(tab_rect("items"), a[1:])] == [
-        ("click", ix + 2, iy)]
+        ("click", *center(tab_rect("items")))]
     assert ("click", *warmup_point()) not in game.actions
 
 
@@ -129,7 +159,7 @@ def test_every_tab_click_swallowed_uses_the_twelve_attempt_budget(enrolled, fixt
     game.swallow_tab_clicks(12)
     with pytest.raises(ReadError) as excinfo:
         TradeReader(game, *enrolled, CFG, FakeClock()).read()
-    summons = ("click", *center(tab_rect("summons")))
+    summons = _summons_first_click()
     summons_clicks = [a for a in game.actions
                       if a[0] == "click" and in_rect(tab_rect("summons"), a[1:])]
     assert len(summons_clicks) == 12
@@ -152,8 +182,7 @@ def test_tab_retry_honours_the_stop_hotkey_between_clicks(enrolled, fixture_fram
     stop = _ClockStop(clock, after=0.40)
     with pytest.raises(ReadError):
         TradeReader(game, *enrolled, CFG, clock, stop).read()
-    assert [a for a in game.actions if a[0] == "click"] == [
-        ("click", *center(tab_rect("summons")))]
+    assert [a for a in game.actions if a[0] == "click"] == [_summons_first_click()]
 
 
 def test_tab_retry_sends_no_click_after_the_trade_window_closes(enrolled, fixture_frame):
@@ -204,8 +233,7 @@ def test_unrecognizable_verification_with_closed_window_raises_without_another_c
     game.close_trade_window_when(lambda g: g.capture_count >= 8)  # first verification is gone
     with pytest.raises(ReadError) as excinfo:
         TradeReader(game, *enrolled, CFG, FakeClock()).read()
-    assert [a for a in game.actions if a[0] == "click"] == [
-        ("click", *center(tab_rect("summons")))]
+    assert [a for a in game.actions if a[0] == "click"] == [_summons_first_click()]
     assert "交易窗口已关闭" in str(excinfo.value)
     assert ("click", *warmup_point()) not in game.actions
 
@@ -346,8 +374,7 @@ def test_switch_view_ignores_one_transient_missing_window(enrolled, fixture_fram
     game.make_trade_window_absent_on_captures(8)
     r = TradeReader(game, *enrolled, CFG, FakeClock()).read()
     assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
-    assert [a for a in game.actions if a == ("click", *center(tab_rect("summons")))] == [
-        ("click", *center(tab_rect("summons")))]
+    assert [a for a in game.actions if a == _summons_first_click()] == [_summons_first_click()]
     assert ("click", *warmup_point()) not in game.actions
 
 
@@ -360,8 +387,7 @@ def test_switch_view_raises_after_four_absent_samples(tmp_path, enrolled, fixtur
     with pytest.raises(ReadError) as excinfo:
         TradeReader(game, *enrolled, replace(CFG, log_dir=tmp_path), FakeClock()).read()
     assert "交易窗口已关闭" in str(excinfo.value)
-    assert [a for a in game.actions if a[0] == "click"] == [
-        ("click", *center(tab_rect("summons")))]
+    assert [a for a in game.actions if a[0] == "click"] == [_summons_first_click()]
     assert ("click", *warmup_point()) not in game.actions
 
 
@@ -454,7 +480,8 @@ def test_tab_that_only_reacts_at_an_offset_takes_ten_then_one_verified_clicks(en
     sx, sy = center(tab_rect("summons"))
     summons_clicks = [a for a in game.actions
                       if a[0] == "click" and in_rect(tab_rect("summons"), a[1:])]
-    offsets = [(0, 0), (2, 0), (0, 2), (-2, 0), (0, -2), (2, 2), (2, -2), (-2, 2), (-2, -2),
+    offsets = [SUMMONS_CLICK_INITIAL_OFFSET,
+               (0, 0), (2, 0), (0, 2), (-2, 0), (0, -2), (2, 2), (2, -2), (-2, 2), (-2, -2),
                (4, 0)]
     assert summons_clicks == [("click", sx + dx, sy + dy) for dx, dy in offsets]
     ix, iy = center(tab_rect("items"))

@@ -9,8 +9,8 @@ with 1 (the confirm box may be disabled when our side pays nothing), clicks a ne
 point inside the dialog to leave the edit box, then searches the production way: the
 shared verified-click helper alternates SendInput and SetCursorPos + mouse_event, at most
 30 attempts per region on a 2 px spiral out to 12 px, always parking the pointer and
-reading the checkbox after every click.  The first click is shifted (2, 2) down-right, exactly
-like production, because live attempts land 1–2 px up-left of the requested point.  It tries
+reading the checkbox after every click.  The first click is shifted (1, 1) down-right, exactly
+like production, because live attempts land 1 px up-left of the requested point.  It tries
 the confirm box first and, if that fails, the “确认” caption below it.
 
 Results go to docs/superpowers/checkbox-probe.md.

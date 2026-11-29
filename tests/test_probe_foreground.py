@@ -122,7 +122,7 @@ def test_switch_view_gives_up_after_four_swallowed_attempts():
 
 def test_probe_tools_use_the_production_click_budgets():
     # The probes must mirror the bot, or their pass/fail tells the operator nothing about production.
-    from mhxy_trade import clicking, runner
+    from mhxy_trade import clicking, reader, runner
     from tools import checkbox_probe, click_calibration
 
     assert (checkbox_probe.ATTEMPTS, checkbox_probe.RADIUS, checkbox_probe.STEP,
@@ -130,7 +130,10 @@ def test_probe_tools_use_the_production_click_budgets():
         runner.CHECKBOX_CLICK_ATTEMPTS, runner.CHECKBOX_SEARCH_RADIUS,
         runner.CHECKBOX_SEARCH_STEP, runner.CHECKBOX_CLICK_SETTLE_S,
         runner.CHECKBOX_CLICK_INITIAL_OFFSET)
-    assert runner.CHECKBOX_CLICK_INITIAL_OFFSET == (2, 2)
+    assert runner.CHECKBOX_CLICK_INITIAL_OFFSET == (1, 1)
+    assert reader.SUMMONS_CLICK_INITIAL_OFFSET == (1, 1)
+    assert click_calibration.SUMMONS_INITIAL_OFFSET == reader.SUMMONS_CLICK_INITIAL_OFFSET
+    assert click_calibration.CHECKBOX_INITIAL_OFFSET == runner.CHECKBOX_CLICK_INITIAL_OFFSET
     assert (click_calibration.VIEW_TRIES, click_calibration.VIEW_RADIUS,
             click_calibration.VIEW_STEP) == (
         clicking.VIEW_CLICK_ATTEMPTS, clicking.SEARCH_RADIUS, clicking.FINE_SPIRAL_STEP)

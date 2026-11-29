@@ -47,10 +47,11 @@ TRADE_BUTTON_CLICK_ATTEMPTS = TRADE_CLICK_ATTEMPTS
 CHECKBOX_SEARCH_RADIUS = SEARCH_RADIUS
 CHECKBOX_SEARCH_STEP = FINE_SPIRAL_STEP
 CHECKBOX_CLICK_SETTLE_S = RETRY_SETTLE_S
-# Live evidence: every attempt on our own confirm box lands 1-2 px up-left of the intended point,
-# so the first click is deliberately shifted down-right.  The view tabs and 交易 button are accurate
-# and pass no initial offset (their first click stays at the bias/spiral origin).
-CHECKBOX_CLICK_INITIAL_OFFSET = (2, 2)
+# Live evidence: every attempt on our own confirm box lands 1 px up-left of the intended point,
+# so the first click is deliberately shifted (1, 1) down-right.  The view tabs are accurate (the
+# "召唤兽" tab compensates (1, 1) in the reader) and the 交易 button passes no initial offset
+# (its first click stays at the bias/spiral origin).
+CHECKBOX_CLICK_INITIAL_OFFSET = (1, 1)
 # Clicking a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
 # consumes the first click on the confirm box; a short settle is enough before parking again.
 NEUTRAL_CLICK_SETTLE_S = 0.15
@@ -294,7 +295,7 @@ class TradeRunner:
         methods alternate attempt by attempt (SendInput, then SetCursorPos + mouse_event).  A miss
         retries at deterministic 2 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
         clicks at most), trying the game's remembered ``click_bias`` first.  The very first attempt
-        is shifted by ``CHECKBOX_CLICK_INITIAL_OFFSET`` because live attempts on this box land 1-2 px
+        is shifted by ``CHECKBOX_CLICK_INITIAL_OFFSET`` because live attempts on this box land 1 px
         up-left of the requested point.  Before every click it
         parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
         ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never

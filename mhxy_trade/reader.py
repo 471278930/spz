@@ -58,6 +58,9 @@ VIEW_SWITCH_TRIES = VIEW_CLICK_ATTEMPTS
 TRADE_WINDOW_SAMPLES = 4
 _PLAUSIBLE_SHARE = 0.95
 _VIEW_LABELS = {"items": "物品", "summons": "召唤兽"}
+# Live evidence: the first click on the "召唤兽" tab lands up-left of the requested point, so it is
+# compensated 1 px down-right.  The "物品" tab is accurate and always passes no initial offset.
+SUMMONS_CLICK_INITIAL_OFFSET = (1, 1)
 
 
 def is_plausible_frame(frame: Image) -> bool:
@@ -193,7 +196,9 @@ class TradeReader:
         dwells, moves onto the tab, clicks, parks again and only then captures to require
         ``detect_view == target``.  Up to ``VIEW_SWITCH_TRIES`` attempts walk the fine 2 px spiral
         (radius 12 px); the last offset that worked is tried first and the input channel alternates
-        between SendInput and SetCursorPos.  Every click, move and park goes through ``_guard_input``,
+        between SendInput and SetCursorPos.  The "召唤兽" tab's first attempt is shifted by
+        ``SUMMONS_CLICK_INITIAL_OFFSET`` because live first clicks land up-left; "物品" is accurate
+        and passes no initial offset.  Every click, move and park goes through ``_guard_input``,
         so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of them; the
         capture after each click proves the switch before anything is read from it.
         """
@@ -216,6 +221,8 @@ class TradeReader:
         if click_verified(self.game, *point, verify=matches, settle=RETRY_SETTLE_S,
                           clock=self.clock, radius=SEARCH_RADIUS, tries=VIEW_SWITCH_TRIES,
                           step=FINE_SPIRAL_STEP,
+                          initial_offset=(SUMMONS_CLICK_INITIAL_OFFSET
+                                          if target == "summons" else None),
                           click=self._click_guarded, click_alt=self._click_alt_guarded,
                           capture=self._capture_confirmed,
                           park=self._park_move, move=self._move_guarded,

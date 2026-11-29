@@ -371,15 +371,15 @@ def test_the_search_is_bounded_and_never_leaves_the_radius():
 
 # ---- per-call initial offset (down-right compensation for the own confirm box) ----------------------
 def test_initial_offset_is_clicked_first_and_the_shifted_point_needs_only_one_click():
-    # Live evidence: attempts on the own confirm box land 1-2 px up-left, so the caller compensates
-    # (2, 2) down-right.  The first click must be exactly target + initial_offset, and that shifted
+    # Live evidence: attempts on the own confirm box land 1 px up-left, so the caller compensates
+    # (1, 1) down-right.  The first click must be exactly target + initial_offset, and that shifted
     # point is learnt like any other successful offset.
-    game = _CheckboxGame((2, 2))
+    game = _CheckboxGame((1, 1))
     assert click_verified(game, CX, CY, verify=_is_checked, settle=0, clock=FakeClock(),
                           radius=12, tries=10, precheck=_checkbox_precheck,
-                          step=FINE_SPIRAL_STEP, initial_offset=(2, 2))
-    assert game.clicks == [(CX + 2, CY + 2)]  # exactly one click, at the shifted point
-    assert game.click_bias == (2, 2)
+                          step=FINE_SPIRAL_STEP, initial_offset=(1, 1))
+    assert game.clicks == [(CX + 1, CY + 1)]  # exactly one click, at the shifted point
+    assert game.click_bias == (1, 1)
 
 
 def test_initial_offset_precedes_the_learned_bias_and_the_spiral():
@@ -389,8 +389,8 @@ def test_initial_offset_precedes_the_learned_bias_and_the_spiral():
     game.click_bias = (0, 4)
     assert click_verified(game, CX, CY, verify=_is_checked, settle=0, clock=FakeClock(),
                           radius=12, tries=8, precheck=_checkbox_precheck,
-                          initial_offset=(2, 2))
-    assert game.clicks == [(CX + 2, CY + 2), (CX, CY + 4), (CX, CY)]
+                          initial_offset=(1, 1))
+    assert game.clicks == [(CX + 1, CY + 1), (CX, CY + 4), (CX, CY)]
     assert game.click_bias == (0, 0)
 
 
@@ -408,9 +408,9 @@ def test_initial_offset_attempts_are_still_listed_in_the_failure_detail():
     recorded: list[tuple[tuple[int, int], bool, str]] = []
     assert not click_verified(game, CX, CY, verify=_is_checked, settle=0, clock=FakeClock(),
                               radius=12, tries=2, precheck=_checkbox_precheck,
-                              step=FINE_SPIRAL_STEP, initial_offset=(2, 2),
+                              step=FINE_SPIRAL_STEP, initial_offset=(1, 1),
                               record=lambda offset, hit, method: recorded.append(
                                   (offset, hit, method)))
-    assert recorded == [((2, 2), False, METHOD_SENDINPUT), ((0, 0), False, METHOD_SETCURSOR)]
+    assert recorded == [((1, 1), False, METHOD_SENDINPUT), ((0, 0), False, METHOD_SETCURSOR)]
     detail = describe_attempts(recorded)
-    assert "尝试 2 次" in detail and "(+2,+2)SendInput未命中" in detail
+    assert "尝试 2 次" in detail and "(+1,+1)SendInput未命中" in detail

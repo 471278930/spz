@@ -11,8 +11,10 @@ It waits up to 60 seconds for the game window to be in front, then clicks, in or
   3. the own-side confirm box, and checks it became ticked;
   4. the own-side confirm box again, and checks it became unticked.
 
-It never clicks 交易 or 取消. Frames are saved under probe_out/clickcal-*.png and the
-result is appended to docs/superpowers/click-calibration.md.
+The "召唤兽" tab and the own confirm box carry the production (1, 1) down-right first-click
+compensation; the "物品" tab passes no initial offset of its own.  It never clicks 交易 or 取消.
+Frames are saved under probe_out/clickcal-*.png and the result is appended to
+docs/superpowers/click-calibration.md.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import clicking, imaging, layout, ui_state, winapi  # noqa: E402
 from mhxy_trade import runner as runner_module  # noqa: E402
+from mhxy_trade.reader import SUMMONS_CLICK_INITIAL_OFFSET  # noqa: E402
 
 WAIT_S = 60
 # Mirrors the production retry budget for the live helper: view tabs and the confirm box are searched
@@ -39,6 +42,9 @@ CHECKBOX_TRIES = runner_module.CHECKBOX_CLICK_ATTEMPTS
 CHECKBOX_RADIUS = runner_module.CHECKBOX_SEARCH_RADIUS
 CHECKBOX_STEP = runner_module.CHECKBOX_SEARCH_STEP
 CHECKBOX_SETTLE_S = runner_module.CHECKBOX_CLICK_SETTLE_S
+# Production first-click compensations, imported so calibration can never drift from the bot.
+SUMMONS_INITIAL_OFFSET = SUMMONS_CLICK_INITIAL_OFFSET
+CHECKBOX_INITIAL_OFFSET = runner_module.CHECKBOX_CLICK_INITIAL_OFFSET
 REPORT = ROOT / "docs" / "superpowers" / "click-calibration.md"
 OUT = ROOT / "probe_out"
 
@@ -90,7 +96,8 @@ def main() -> int:
 
     def do(tag: str, rect, describe: str, verify, precheck=None, *,
            radius: int = VIEW_RADIUS, step: int = VIEW_STEP, tries: int = VIEW_TRIES,
-           settle: float = SETTLE_S) -> tuple[bool, object]:
+           settle: float = SETTLE_S,
+           initial_offset: tuple[int, int] | None = None) -> tuple[bool, object]:
         """Click with the production verified-click helper; report the resolved offset and method."""
         x, y = rect.center()
         sx, sy = win.client.x + x, win.client.y + y
@@ -127,6 +134,7 @@ def main() -> int:
 
         ok = clicking.click_verified(game, x, y, verify=verify, settle=settle, clock=clock,
                                     radius=radius, tries=tries, step=step,
+                                    initial_offset=initial_offset,
                                     click=click, click_alt=click_alt, capture=capture,
                                     park=park, move=move, precheck=precheck,
                                     record=lambda offset, hit, method: attempts.append(
@@ -158,7 +166,8 @@ def main() -> int:
             return "blocked"
         return precheck
 
-    _, f = do("1-summons", layout.tab_rect("summons"), "召唤兽", view_is("summons"))
+    _, f = do("1-summons", layout.tab_rect("summons"), "召唤兽", view_is("summons"),
+              initial_offset=SUMMONS_INITIAL_OFFSET)
     lines.append(f"  - 结果视图：{view(f)}（期望 summons）")
     _, f = do("2-items", layout.tab_rect("items"), "物品", view_is("items"))
     lines.append(f"  - 结果视图：{view(f)}（期望 items）")
@@ -198,12 +207,12 @@ def main() -> int:
     _, f = do("3-confirm", layout.checkbox_rect("own", "items"), "己方确认框",
               checkbox_is("checked"), checkbox_precheck("checked"),
               radius=CHECKBOX_RADIUS, step=CHECKBOX_STEP, tries=CHECKBOX_TRIES,
-              settle=CHECKBOX_SETTLE_S)
+              settle=CHECKBOX_SETTLE_S, initial_offset=CHECKBOX_INITIAL_OFFSET)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 checked）")
     _, f = do("4-unconfirm", layout.checkbox_rect("own", "items"), "己方确认框（再点一次）",
               checkbox_is("unchecked"), checkbox_precheck("unchecked"),
               radius=CHECKBOX_RADIUS, step=CHECKBOX_STEP, tries=CHECKBOX_TRIES,
-              settle=CHECKBOX_SETTLE_S)
+              settle=CHECKBOX_SETTLE_S, initial_offset=CHECKBOX_INITIAL_OFFSET)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 unchecked）")
 
     clear_own_silver()
