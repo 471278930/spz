@@ -1383,3 +1383,117 @@ $ python -m pytest -q
 - `_own_side_problem`：清洁检查前先停鼠标，避免操作者留在己方银两框或勾选框上的指针污染检查，
   失败语义仍然是先停输入、不点击。
 - 所有停放都走现有输入保护（`stop`、`window_ok`、新截图仍能识别交易窗口）。
+
+## Trade button states and click retries
+
+现场探测已证明：交易框的「交易」按钮有两种外观——不可用的灰色（fixture 01）和可用的深红色
+（现场抓图 `probe_out/client_grab.png`）。之前的闸门只拿灰色参考图比较，所以按钮已启用时
+反而失败；操作者也看到点在「物品/召唤兽/交易/确认」上“没有反应”，最可能是点在了尚未启用的
+按钮上，或点击被游戏吞掉。
+
+### 交易按钮参考图与资产
+
+- 新增 `docs/reference/screenshots/10-trade-button-enabled.png`：从现场抓图
+  `probe_out/client_grab.png` 的 `layout.trade_button_rect()`（70×23）裁出，**只包含按钮本身**
+  （深红底、边框和「交易」文字），不含对方姓名、等级、角色名或任何游戏场景/个人信息。
+- `tools/make_assets.py:28,41-54` 新增 `TRADE_BUTTON_ENABLED_FIXTURE = 10` 与
+  `load_trade_button_enabled_reference()`：fixture 10 本身已是 70×23 裁剪（不是整幅截图），
+  生成器校验尺寸后原样复制；`tools/make_assets.py:57-69` 同时从 fixture 01 的
+  `trade_button_rect()` 生成灰色 `trade_button_disabled`。两者沿用与其它资产相同的写盘流程。
+- `mhxy_trade/assets.py:24-25` 新增 `trade_button_enabled` / `trade_button_disabled`；
+  `mhxy_trade/assets/trade_button_enabled.png`、`trade_button_disabled.png` 已提交。
+
+### 状态判定
+
+- `mhxy_trade/ui_state.py:54-62` 新增
+  `trade_button_state(frame) -> "enabled" | "disabled" | "unknown"`：只做 70×23 裁剪与两张资产
+  的逐像素精确比较；两者都不匹配时返回 `unknown`，绝不猜测，因此被鼠标/提示框遮挡或重绘中的
+  按钮不会被点击。
+
+### 执行器
+
+- `mhxy_trade/runner.py:354-380` `_wait_trade_button_enabled()`：在点击「交易」前，按 `settle_s`
+  轮询状态直到 `enabled`，上限 `step_timeout_s`。一直是 `disabled`/`unknown` 时**不发送任何点击**，
+  返回 `cancelled`，原因首项为 `TRADE_BUTTON_DISABLED`，第二项为中文详情
+  （如「交易按钮在 1 秒内始终不可用（观察到：灰显（不可用）…），未点击交易」）。
+- `mhxy_trade/runner.py:318-352` `_finalize()`：启用后再点击「交易」，随后保留原有的等待关窗逻辑。
+  若关窗前窗口仍在且按钮仍为 `enabled`（点击被吞），在 `settle_s` 之后再次点击，最多 3 次；
+  一旦窗口关闭或状态不再是 `enabled` 即停止重试。
+- `mhxy_trade/runner.py:267-316` `_verify_checkbox()`：首次点击后验证；状态不是 `checked` 时
+  重试点击（含首次共最多 3 次），每次点击后重新停放并轮询。状态读到 `checked` 时立即返回，
+  因此重试绝不会把已勾选的框再点掉。最终仍不是 `checked` 则走原有拒绝路径
+  （`CHECKBOX_NOT_CHECKED` + 取消 + 诊断截图）。
+- 常量 `CHECKBOX_CLICK_ATTEMPTS = TRADE_BUTTON_CLICK_ATTEMPTS = 3`（`runner.py:38-39`）。
+
+### 探测闸门
+
+- `tools/probe.py:37-39` 把四个非交易区域保留为严格比较的 `STRICT_REGIONS`；交易按钮单独用
+  `TRADE_BUTTON_REGION` 与 `TRADE_BUTTON_STATE_ZH` 处理。
+- `tools/probe.py:116-141` `observe_trade_button()` 对两张资产分别做逐像素精确匹配，
+  任一匹配即接受，返回 `enabled` / `disabled` / `unknown` 与用于推算原点的命中位置。
+- `tools/probe.py:223-248` 主循环对比四个严格区域后单独比较交易按钮，并在报告中用中文写明
+  观察到的状态（「可用（深红，已启用）」或「灰显（不可用）」）；两者都不匹配才判为闸门失败。
+
+### 测试（全部使用假对象/参考截图，不接触真实窗口或输入）
+
+- `tests/test_ui_state.py`：
+  - `test_trade_button_states`：fixture 01/02/03 → `disabled`，fixture 04 → `enabled`；
+  - `test_trade_button_assets_are_exact_reference_crops`：启用/灰色资产分别与 fixture 04/01 的
+    `trade_button_rect()` 裁剪逐像素相同；
+  - `test_trade_button_unknown_when_covered_or_blanked`：整框涂黑或改一个像素 → `unknown`。
+- `tests/test_runner.py`：
+  - `test_trade_button_enabled_after_a_delay_is_clicked_once_and_completes`：按钮延迟启用后恰好
+    1 次「交易」点击并完成；
+  - `test_trade_button_never_enabled_cancels_without_clicking`：始终灰显 → `cancelled` /
+    `TRADE_BUTTON_DISABLED`，中文详情，无「交易」和「取消」点击；
+  - `test_swallowed_trade_click_is_retried_until_the_window_closes`：第一次点击被吞、重试后关窗
+    → 完成，恰好 2 次（≤3）「交易」点击；
+  - `test_trade_click_retries_stop_after_three_attempts`：窗口始终不关 → 恰好 3 次点击后走原有超时
+    取消路径，绝无第 4 次；
+  - `test_swallowed_checkbox_click_is_retried_and_succeeds_with_two_clicks`：确认框第一次点击被吞、
+    重试成功 → 恰好 2 次勾选点击；
+  - `test_checkbox_checked_on_first_poll_is_clicked_exactly_once`：第一次轮询即 `checked` →
+    恰好 1 次勾选点击。
+- `tests/fakes.py`：`ScriptedGame` 新增 `trade_button_enable_after_captures`、
+  `trade_button_never_enables`、`swallow_trade_clicks`、`swallow_own_confirm_clicks`，并在己方确认
+  勾选后按真实规则绘制灰色/深红「交易」按钮（弹窗画面不绘制，保持 `unknown`）。
+- `tests/test_layout.py`：新增两张按钮资产的 70×23 尺寸断言。
+- `tests/test_probe_regions.py`：新增四个严格区域与交易按钮单独区域的结构断言，以及
+  `observe_trade_button` 对灰色/深红/空白帧分别返回 `disabled`/`enabled`/`unknown`。
+- `tests/test_layout.py::test_make_assets_regenerates_the_committed_assets_exactly` 自动覆盖新增资产：
+  `python tools/make_assets.py` 的产物与已提交 PNG 逐像素一致。
+
+### 命令与输出
+
+```text
+$ python tools/make_assets.py
+D:\spz\mhxy_trade\assets\title_band.png
+D:\spz\mhxy_trade\assets\empty_slot.png
+D:\spz\mhxy_trade\assets\empty_summon_row.png
+D:\spz\mhxy_trade\assets\items_layout.png
+D:\spz\mhxy_trade\assets\summons_layout.png
+D:\spz\mhxy_trade\assets\checkbox_checked.png
+D:\spz\mhxy_trade\assets\checkbox_unchecked.png
+D:\spz\mhxy_trade\assets\checkbox_unchecked_other.png
+D:\spz\mhxy_trade\assets\trade_button_enabled.png
+D:\spz\mhxy_trade\assets\trade_button_disabled.png
+```
+
+```text
+$ python -m pytest tests/test_ui_state.py tests/test_layout.py tests/test_probe_regions.py tests/test_runner.py -q
+154 passed in 16.16s
+```
+
+```text
+$ python -m pytest -q
+502 passed in 36.00s
+```
+
+### 说明与现场复验
+
+- 未新增依赖；所有面向操作者的说明仍为中文；测试全程不接触真实窗口或输入。
+- 现场复验：保持交易窗口打开、游戏窗口在最前，重跑 `python tools/probe.py --no-click`。
+  预期 `btn_trade` 行以中文报告当前状态（按钮已启用时应为「可用（深红，已启用）」），
+  四个其它区域仍为严格精确匹配，闸门通过。
+- 复验自动交易时，若「交易」按钮尚未启用，运行器会等待到 `step_timeout_s`，超时以
+  `TRADE_BUTTON_DISABLED` 取消且不点击；若点击被吞，会自动重试最多 3 次。

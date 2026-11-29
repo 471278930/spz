@@ -223,3 +223,6 @@ def test_assets_have_the_layout_sizes():
     for box in (a.checkbox_checked, a.checkbox_unchecked, a.checkbox_unchecked_other):
         assert box.shape[:2] == (22, 22)
     assert not np.array_equal(a.checkbox_unchecked, a.checkbox_unchecked_other)   # the two sides draw "off" differently
+    assert a.trade_button_enabled.shape[:2] == (trade_button_rect().h, trade_button_rect().w)
+    assert a.trade_button_disabled.shape[:2] == (trade_button_rect().h, trade_button_rect().w)
+    assert not np.array_equal(a.trade_button_enabled, a.trade_button_disabled)   # enabled vs grey are different states

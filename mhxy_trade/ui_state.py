@@ -7,10 +7,11 @@ from typing import Literal
 import numpy as np
 
 from .assets import load_assets
-from .layout import checkbox_rect, title_band_rect, view_probe_rect
+from .layout import checkbox_rect, title_band_rect, trade_button_rect, view_probe_rect
 from .model import Image, Side, View
 
 CheckboxState = Literal["checked", "unchecked", "unknown"]
+TradeButtonState = Literal["enabled", "disabled", "unknown"]
 
 
 def trade_window_present(frame: Image) -> bool:
@@ -47,4 +48,16 @@ def checkbox_state(frame: Image, side: Side, view: View) -> CheckboxState:
     unchecked = assets.checkbox_unchecked if side == "own" else assets.checkbox_unchecked_other
     if np.array_equal(box, unchecked):
         return "unchecked"
+    return "unknown"
+
+
+def trade_button_state(frame: Image) -> TradeButtonState:
+    """The 交易 button: dark red once both sides confirmed, grey while still unavailable.  "unknown" when the crop
+    matches neither reference exactly, so a partly covered or redrawn button is never clicked on a guess."""
+    assets = load_assets()
+    button = trade_button_rect().crop(frame)
+    if np.array_equal(button, assets.trade_button_enabled):
+        return "enabled"
+    if np.array_equal(button, assets.trade_button_disabled):
+        return "disabled"
     return "unknown"

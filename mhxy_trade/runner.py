@@ -25,12 +25,20 @@ from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
 from .reader import ReadError, TradeReader
 from .templates import TemplateStore
-from .ui_state import checkbox_state, detect_view, trade_window_present
+from .ui_state import checkbox_state, detect_view, trade_button_state, trade_window_present
 
 Kind = Literal["completed", "observed", "filled", "rejected", "cancelled", "aborted"]
 
 # Reasons the input guard can return; they abort exactly like a refused input.
 _GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCREEN"})
+
+# A click the game swallows (window just activated, human moved the mouse) leaves the box/button in
+# the state it was in.  Re-clicking is safe because we only do it when the verified state says the
+# target is still off/unavailable; at most three attempts in total.
+CHECKBOX_CLICK_ATTEMPTS = 3
+TRADE_BUTTON_CLICK_ATTEMPTS = 3
+
+_TRADE_BUTTON_STATE_ZH = {"enabled": "可用（深红）", "disabled": "灰显（不可用）", "unknown": "未知"}
 
 
 @dataclass(frozen=True)
@@ -257,7 +265,13 @@ class TradeRunner:
             self.clock.sleep(self._poll())
 
     def _verify_checkbox(self, reading: TradeReading) -> TradeOutcome | None:
-        """Poll the own confirm box until it is evidently ticked; cancel (reject) on timeout.
+        """Poll the own confirm box until it is evidently ticked; retry a click the game swallowed.
+
+        The initial click in ``run_once`` is attempt 1.  A synthetic click can be swallowed when the
+        window was just activated, so while the verified state is not ``checked`` the loop clicks again
+        (up to ``CHECKBOX_CLICK_ATTEMPTS`` total), parking between the click and each verification
+        capture.  It must never click when the state already reads ``checked`` -- that would toggle the
+        box back off.  The final state must be ``checked`` or the existing reject path runs.
 
         The observed states and poll count go into the rejection detail, with the last frame saved
         to ``log_dir/diag`` as evidence (see ``_verify_silver``).
@@ -267,6 +281,7 @@ class TradeRunner:
         if not self._park():
             return self._input_failure(reading)
         deadline = self.clock.now() + self.cfg.step_timeout_s
+        attempts = 1                       # the click already sent by run_once
         observed: list[str] = []
         last_frame: Image | None = None
         while True:
@@ -282,6 +297,14 @@ class TradeRunner:
             observed.append(state)
             if state == "checked":
                 return None
+            if attempts < CHECKBOX_CLICK_ATTEMPTS and self.clock.now() < deadline:
+                # Never reached when the state above is "checked": this click would untick the box.
+                if not self._click(checkbox_rect("own", "items")):
+                    return self._input_failure(reading)
+                attempts += 1
+                if not self._park():
+                    return self._input_failure(reading)
+                continue
             if self.clock.now() >= deadline:
                 failed = self._guarded_cancel(reading)
                 if failed is not None:
@@ -293,17 +316,23 @@ class TradeRunner:
             self.clock.sleep(self._poll())
 
     def _finalize(self, total: int, reading: TradeReading) -> TradeOutcome:
-        """Auto mode: click 交易, then wait for the window to close (design 6.1's post-交易 branch)."""
-        if self.stop.is_set():
-            return self._finish("aborted", ("STOPPED",), None, reading)
-        if not self.game.window_ok():
-            return self._finish("aborted", ("WINDOW_LOST",), None, reading)
-        if not trade_window_present(self._capture()):
-            return self._finish("aborted", ("NO_WINDOW",), None, reading)
+        """Auto mode: wait until 交易 is enabled, click it, retry a swallowed click, then wait for close.
+
+        The button is grey until both sides have confirmed; clicking it then does nothing.  Polling its
+        exact state before the first click (and never clicking while it is grey/unknown) prevents the
+        "click did not land" failures operators saw.  After a click the window may stay open with the
+        button still enabled if the game swallowed it; that earns another click, at most
+        ``TRADE_BUTTON_CLICK_ATTEMPTS`` in total, stopping as soon as the window closes or the button
+        is no longer enabled.
+        """
+        not_ready = self._wait_trade_button_enabled(reading)
+        if not_ready is not None:
+            return not_ready
         if not self._click(trade_button_rect()):
             return self._input_failure(reading)
 
         deadline = self.clock.now() + self.cfg.finalize_timeout_s
+        attempts = 1                       # the click just sent
         while True:
             if self.stop.is_set():
                 return self._finish("aborted", ("STOPPED",), None, reading)
@@ -312,8 +341,42 @@ class TradeRunner:
             frame = self._capture()
             if not trade_window_present(frame):
                 return self._finish("completed", (), total, reading)
+            if attempts < TRADE_BUTTON_CLICK_ATTEMPTS and trade_button_state(frame) == "enabled":
+                # Still the same live, enabled button after settle_s: the game swallowed the click.
+                if not self._click(trade_button_rect()):
+                    return self._input_failure(reading)
+                attempts += 1
+                continue
             if self.clock.now() >= deadline:
                 return self._after_finalize_timeout(frame, total, reading)
+            self.clock.sleep(self._poll())
+
+    def _wait_trade_button_enabled(self, reading: TradeReading) -> TradeOutcome | None:
+        """Poll 交易 until it is exactly ``enabled``; cancel without any click on timeout.
+
+        While the button is grey (or unreadable) the trade is not ready.  Clicking anyway is what the
+        operator reported as "the click does not land", so this returns a ``cancelled`` outcome with
+        the machine reason ``TRADE_BUTTON_DISABLED`` and a Chinese detail instead of clicking.
+        """
+        deadline = self.clock.now() + self.cfg.step_timeout_s
+        observed: list[str] = []
+        while True:
+            if self.stop.is_set():
+                return self._finish("aborted", ("STOPPED",), None, reading)
+            if not self.game.window_ok():
+                return self._finish("aborted", ("WINDOW_LOST",), None, reading)
+            frame = self._capture()
+            if not trade_window_present(frame):
+                return self._finish("aborted", ("NO_WINDOW",), None, reading)
+            state = trade_button_state(frame)
+            observed.append(state)
+            if state == "enabled":
+                return None
+            if self.clock.now() >= deadline:
+                seen = "、".join(_TRADE_BUTTON_STATE_ZH[s] for s in observed)
+                detail = (f"交易按钮在 {self.cfg.step_timeout_s:g} 秒内始终不可用"
+                          f"（观察到：{seen}），未点击交易")
+                return self._finish("cancelled", ("TRADE_BUTTON_DISABLED", detail), None, reading)
             self.clock.sleep(self._poll())
 
     def _after_finalize_timeout(self, frame: Image, total: int,

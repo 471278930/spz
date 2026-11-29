@@ -56,6 +56,8 @@ def one_item_trade(tmp_path, fixture_frame):
     def make(*, after_trade="gone", corrupt_typing=False, checkbox_sticks=True,
              other_confirms=True, vanish_after_type=False, popup_after_type=False, window_ok=True,
              lose_window_after_type=False, unreadable_after_type=False,
+             trade_button_enable_after_captures=0, trade_button_never_enables=False,
+             swallow_trade_clicks=0, swallow_own_confirm_clicks=0,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -82,6 +84,10 @@ def one_item_trade(tmp_path, fixture_frame):
             unreadable_after_type=unreadable_after_type,
             gone_frame=closed_frame(fixture_frame(4)),
             popup_frame=popup_overlay(fixture_frame(4)),
+            trade_button_enable_after_captures=trade_button_enable_after_captures,
+            trade_button_never_enables=trade_button_never_enables,
+            swallow_trade_clicks=swallow_trade_clicks,
+            swallow_own_confirm_clicks=swallow_own_confirm_clicks,
         )
         game.set_view_frames(items=items, summons=summons)
 
@@ -186,6 +192,58 @@ def test_auto_mode_completes(one_item_trade):
     s = one_item_trade(after_trade="gone")
     assert s.runner(mode="auto").run_once().kind == "completed"
     assert s.game.actions[-1] == ("click", *center(trade_button_rect()))
+
+
+# ---- 交易 button state and click retries ---------------------------------------------------------------------
+def test_trade_button_enabled_after_a_delay_is_clicked_once_and_completes(one_item_trade):
+    # The button is grey for the first few captures after our confirm (the game lagging), then turns
+    # dark red.  The runner must wait for "enabled" and send exactly one 交易 click.
+    s = one_item_trade(after_trade="gone", trade_button_enable_after_captures=4)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    assert s.game.actions.count(("click", *center(trade_button_rect()))) == 1
+
+
+def test_trade_button_never_enabled_cancels_without_clicking(one_item_trade):
+    s = one_item_trade(trade_button_never_enables=True)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "cancelled" and out.reasons[0] == "TRADE_BUTTON_DISABLED"
+    detail = out.reasons[1]
+    assert any("一" <= ch <= "鿿" for ch in detail)          # the operator-facing detail is Chinese
+    assert ("click", *center(trade_button_rect())) not in s.game.actions
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+def test_swallowed_trade_click_is_retried_until_the_window_closes(one_item_trade):
+    s = one_item_trade(after_trade="gone", swallow_trade_clicks=1)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    clicks = s.game.actions.count(("click", *center(trade_button_rect())))
+    assert clicks == 2 and clicks <= 3
+
+
+def test_trade_click_retries_stop_after_three_attempts(one_item_trade):
+    # The window never closes and the button stays enabled: the runner tries three times, then falls
+    # back to the existing timeout/cancel path.  It never sends a fourth 交易 click.
+    s = one_item_trade(after_trade="same")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "cancelled"
+    assert s.game.actions.count(("click", *center(trade_button_rect()))) == 3
+    assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+
+
+def test_swallowed_checkbox_click_is_retried_and_succeeds_with_two_clicks(one_item_trade):
+    s = one_item_trade(swallow_own_confirm_clicks=1)
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+    assert s.game.actions.count(("click", *center(checkbox_rect("own", "items")))) == 2
+
+
+def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
+    s = one_item_trade()
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled"
+    assert s.game.actions.count(("click", *center(checkbox_rect("own", "items")))) == 1
 
 
 def test_unknown_item_is_cancelled_and_logged(one_item_trade):

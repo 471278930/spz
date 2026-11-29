@@ -56,7 +56,11 @@ class ScriptedGame:
                  popup_after_type: bool = False, window_ok_flag: bool = True,
                  lose_window_after_type: bool = False, unreadable_after_type: bool = False,
                  gone_frame: Image | None = None, popup_frame: Image | None = None,
-                 pointer_segment_in_silver: bool = False) -> None:
+                 pointer_segment_in_silver: bool = False,
+                 trade_button_enable_after_captures: int = 0,
+                 trade_button_never_enables: bool = False,
+                 swallow_trade_clicks: int = 0,
+                 swallow_own_confirm_clicks: int = 0) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -82,6 +86,16 @@ class ScriptedGame:
         # Draw the game's pointer as an extra segment in our silver box while the cursor rests
         # there (models the live SILVER_MISMATCH: read-back saw the pointer's bar and diamond).
         self.pointer_segment_in_silver = pointer_segment_in_silver
+        # The 交易 button turns dark red once our own confirm is ticked (the real gate).  A test can
+        # delay that by N captures or disable it forever; the next N trade/own-confirm clicks can be
+        # swallowed (recorded but ignored) to exercise the runner's retries.
+        self.trade_button_enable_after_captures = trade_button_enable_after_captures
+        self.trade_button_never_enables = trade_button_never_enables
+        self._swallow_trade_clicks = swallow_trade_clicks
+        self._swallow_own_confirm_clicks = swallow_own_confirm_clicks
+        self._own_confirmed = False
+        self._captures_since_own_confirm = 0
+        self._popup_active = False
         self._frames: dict[View, Image | None] = {"items": None, "summons": None}
         self._view: View = "items"
         self._hover: dict[int, Image] = {}
@@ -232,6 +246,9 @@ class ScriptedGame:
                 self._gone = False
                 self._gone_captures = 0
                 self._own_silver_text = ""
+                self._own_confirmed = False
+                self._captures_since_own_confirm = 0
+                self._popup_active = False
                 self.trades_presented += 1
         if not self._gone:
             if self._close_when is not None and self._close_when(self):
@@ -249,6 +266,10 @@ class ScriptedGame:
             if frame is None:
                 raise RuntimeError(f"no frame set for the {self._view!r} view")
             out = frame.copy()
+        if not self._gone:
+            if self._own_confirmed:
+                self._captures_since_own_confirm += 1
+            self._paint_trade_button(out)
         self._maybe_draw_cursor(out)
         if not self._gone:
             self._maybe_draw_pointer_segment(out)
@@ -292,6 +313,7 @@ class ScriptedGame:
             self._make_own_silver_unreadable()
         if self.popup_after_type:
             self._frames["items"] = self._popup_image()
+            self._popup_active = True
         if self.lose_window_after_type:
             self._window_lost = True
         if self.vanish_after_type:
@@ -316,15 +338,22 @@ class ScriptedGame:
         self._gone_captures = 0
 
     def _trade_clicked(self) -> None:
+        if self._swallow_trade_clicks > 0:
+            self._swallow_trade_clicks -= 1
+            return
         if self.after_trade == "same":
             return
         if self.after_trade == "popup":
             self._frames["items"] = self._popup_image()
+            self._popup_active = True
             return
         self._close_window()
 
     def _own_checkbox_clicked(self) -> None:
         if not self.checkbox_sticks:
+            return
+        if self._swallow_own_confirm_clicks > 0:
+            self._swallow_own_confirm_clicks -= 1
             return
         frame = self._frames["items"]
         if frame is None:
@@ -335,6 +364,18 @@ class ScriptedGame:
                  else load_assets().checkbox_checked)
         paste(out, checkbox_rect("own", "items"), asset)
         self._frames["items"] = out
+        self._own_confirmed = self._own_checkbox_checked()
+        self._captures_since_own_confirm = 0
+
+    def _paint_trade_button(self, frame: Image) -> None:
+        """Paint the real 交易 button state: grey until our confirm is ticked (and any fake delay elapsed)."""
+        if self._popup_active:
+            return
+        enabled = (self._own_confirmed and not self.trade_button_never_enables
+                   and self._captures_since_own_confirm >= self.trade_button_enable_after_captures)
+        assets = load_assets()
+        paste(frame, trade_button_rect(),
+              assets.trade_button_enabled if enabled else assets.trade_button_disabled)
 
     def _own_checkbox_checked(self) -> bool:
         frame = self._frames["items"]

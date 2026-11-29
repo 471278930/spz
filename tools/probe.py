@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import layout, ui_state  # noqa: E402
+from mhxy_trade.assets import load_assets  # noqa: E402
 from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
 from mhxy_trade.layout import CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN  # noqa: E402
 from mhxy_trade.model import Image, Rect  # noqa: E402
@@ -31,6 +32,11 @@ REGIONS = {
     "btn_trade": layout.trade_button_rect(),
     "btn_cancel": layout.cancel_button_rect(),
 }
+# The 交易 button has two legitimate looks (grey while unavailable, dark red once enabled), so it is
+# matched against either asset; the other four regions stay strict single-reference comparisons.
+STRICT_REGIONS = {name: rect for name, rect in REGIONS.items() if name != "btn_trade"}
+TRADE_BUTTON_REGION = REGIONS["btn_trade"]
+TRADE_BUTTON_STATE_ZH = {"enabled": "可用（深红，已启用）", "disabled": "灰显（不可用）"}
 LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switching 物品 -> 召唤兽
 SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
@@ -105,6 +111,33 @@ def switch_view(game, point: tuple[int, int], target: str, *, attempts: int = VI
             sleep(settle_s)
             warmed_up = True
     return False, frame
+
+
+def observe_trade_button(frame: Image, origin: tuple[int, int],
+                         radius: int = SEARCH_RADIUS) -> tuple[str, tuple[int, int] | None, dict[str, int]]:
+    """State of the 交易 button in ``frame``: ``(state, hit, diffs)``.
+
+    ``state`` is "enabled", "disabled" or "unknown".  Either legitimate variant is accepted (the grey
+    disabled button and the dark-red enabled one), each compared pixel-for-pixel exactly like the four
+    strict regions.  ``diffs`` holds the per-variant difference count at the provisional origin, for
+    the report.  ``hit`` is the top-left where the matched variant was found within ``radius``.
+    """
+    r = TRADE_BUTTON_REGION
+    prov = Rect(r.x - origin[0], r.y - origin[1], r.w, r.h)
+    assets = load_assets()
+    variants = (("enabled", assets.trade_button_enabled),
+                ("disabled", assets.trade_button_disabled))
+    diffs: dict[str, int] = {}
+    for state, patch in variants:
+        if prov.y + prov.h <= frame.shape[0] and prov.x + prov.w <= frame.shape[1]:
+            diffs[state] = int(np.count_nonzero(prov.crop(frame) != patch))
+        else:
+            diffs[state] = -1
+    for state, patch in variants:
+        hit = locate_exact(frame, patch, (prov.x, prov.y), radius)
+        if hit is not None:
+            return state, hit, diffs
+    return "unknown", None, diffs
 
 
 def _abort_not_foreground(lines: list[str], error: Exception) -> int:
@@ -187,7 +220,7 @@ def main(argv=None) -> int:
         lines.append(f"- 截图方式 {method}: 形状 {frame.shape}")
         offsets = set()
         all_zero = True
-        for name, r in REGIONS.items():
+        for name, r in STRICT_REGIONS.items():
             patch = r.crop(ref)
             prov = Rect(r.x - ox, r.y - oy, r.w, r.h)
             if prov.y + prov.h <= frame.shape[0] and prov.x + prov.w <= frame.shape[1]:
@@ -201,6 +234,17 @@ def main(argv=None) -> int:
             else:
                 offsets.add((r.x - hit[0], r.y - hit[1]))
                 lines.append(f"  - {name}: 临时原点处差异 {diff} 字节; 精确匹配于 {hit}, 推得原点 {(r.x - hit[0], r.y - hit[1])}")
+        # 交易 has two legitimate variants; a live gate must pass on either one and report which it saw.
+        state, hit, diffs = observe_trade_button(frame, (ox, oy))
+        r = TRADE_BUTTON_REGION
+        if hit is None:
+            all_zero = False
+            lines.append(f"  - btn_trade: 状态未知; 临时原点处差异 可用 {diffs['enabled']} / "
+                         f"灰显 {diffs['disabled']} 字节; ±{SEARCH_RADIUS}px 内未找到任一变体的精确匹配")
+        else:
+            offsets.add((r.x - hit[0], r.y - hit[1]))
+            lines.append(f"  - btn_trade: 状态{TRADE_BUTTON_STATE_ZH[state]}; 临时原点处差异 {diffs[state]} 字节; "
+                         f"精确匹配于 {hit}, 推得原点 {(r.x - hit[0], r.y - hit[1])}")
         consistent = all_zero and len(offsets) == 1
         lines.append(f"  - (c) {method} 静态区域差异为 0: {'是' if consistent else '否'}"
                      + (f"; 截图原点 = {next(iter(offsets))}" if consistent else ""))

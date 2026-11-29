@@ -1,7 +1,10 @@
+import numpy as np
 import pytest
 
-from mhxy_trade.layout import checkbox_rect, title_band_rect, view_probe_rect
-from mhxy_trade.ui_state import checkbox_state, detect_view, trade_window_present
+from mhxy_trade.assets import load_assets
+from mhxy_trade.layout import checkbox_rect, title_band_rect, trade_button_rect, view_probe_rect
+from mhxy_trade.ui_state import (checkbox_state, detect_view, trade_button_state,
+                                 trade_window_present)
 
 from helpers import blank
 
@@ -78,3 +81,27 @@ def test_checkbox_state_depends_on_view_position(fixture_frame):
     # the summons-view box is not where the items-view box is: reading the wrong view gives "unknown", not a guess
     assert checkbox_state(fixture_frame(6), "other", "items") == "unknown"
     assert checkbox_state(fixture_frame(2), "other", "summons") == "unknown"
+
+
+@pytest.mark.parametrize("n,expected", [
+    (1, "disabled"),   # empty window: grey 交易
+    (2, "disabled"),   # other confirmed, our side not yet
+    (3, "disabled"),   # our silver typed, not confirmed
+    (4, "enabled"),    # both sides confirmed: dark red 交易
+])
+def test_trade_button_states(fixture_frame, n, expected):
+    assert trade_button_state(fixture_frame(n)) == expected
+
+
+def test_trade_button_assets_are_exact_reference_crops(fixture_frame):
+    assets = load_assets()
+    assert np.array_equal(assets.trade_button_enabled, trade_button_rect().crop(fixture_frame(4)))
+    assert np.array_equal(assets.trade_button_disabled, trade_button_rect().crop(fixture_frame(1)))
+
+
+def test_trade_button_unknown_when_covered_or_blanked(fixture_frame):
+    assert trade_button_state(blank(fixture_frame(4))) == "unknown"
+    f = fixture_frame(4).copy()
+    r = trade_button_rect()
+    f[r.y + r.h // 2, r.x + r.w // 2] ^= 1
+    assert trade_button_state(f) == "unknown"

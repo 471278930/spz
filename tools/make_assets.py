@@ -2,8 +2,10 @@
 
     python tools/make_assets.py [--out DIR]
 
-Crops come from fixtures 01 (empty window), 02 (other side ticked) and 06 (summons view), cut at the rectangles
-mhxy_trade.layout defines. If layout.SCREENSHOT_CLIENT_ORIGIN or any rectangle changes, rerun this and commit the PNGs.
+Most crops come from fixtures 01 (empty window), 02 (other side ticked) and 06 (summons view), cut at the rectangles
+mhxy_trade.layout defines.  The enabled 交易 button is fixture 10, which is not a full screenshot but the 70x23
+button crop itself (cut from the live grab probe_out/client_grab.png by hand); tools/make_assets.py validates its
+size and copies it.  If layout.SCREENSHOT_CLIENT_ORIGIN or any rectangle changes, rerun this and commit the PNGs.
 """
 from __future__ import annotations
 
@@ -17,11 +19,13 @@ sys.path.insert(0, str(ROOT))
 from mhxy_trade.assets import ASSET_DIR, ASSET_NAMES  # noqa: E402
 from mhxy_trade.imaging import load_png, save_png  # noqa: E402
 from mhxy_trade.layout import (CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN, checkbox_rect, slot_rect,  # noqa: E402
-                               summon_row_rect, title_band_rect, view_probe_rect)
+                               summon_row_rect, title_band_rect, trade_button_rect, view_probe_rect)
 from mhxy_trade.model import Image  # noqa: E402
 
 FIXTURES = ROOT / "docs" / "reference" / "screenshots"
 SOURCE_FIXTURES = (1, 2, 6)
+# Fixture 10 is already the 交易 button crop, not a full client-area screenshot (it is the live enabled state).
+TRADE_BUTTON_ENABLED_FIXTURE = 10
 
 
 def load_fixture_frame(n: int) -> Image:
@@ -34,7 +38,23 @@ def load_fixture_frame(n: int) -> Image:
     return load_png(matches[0])[oy:oy + h, ox:ox + w].copy()
 
 
-def build_assets(frames: dict[int, Image]) -> dict[str, Image]:
+def load_trade_button_enabled_reference() -> Image:
+    """The enabled 交易 button reference: fixture 10 is already the 70x23 crop taken from the live grab."""
+    matches = sorted(FIXTURES.glob(f"{TRADE_BUTTON_ENABLED_FIXTURE:02d}-*.png"))
+    if not matches:
+        raise FileNotFoundError(
+            f"no enabled 交易 button reference {TRADE_BUTTON_ENABLED_FIXTURE:02d} in {FIXTURES}")
+    image = load_png(matches[0])
+    rect = trade_button_rect()
+    expected = (rect.h, rect.w)
+    if image.shape[:2] != expected:
+        raise ValueError(
+            f"enabled 交易 button reference must be {rect.w}x{rect.h}, got "
+            f"{image.shape[1]}x{image.shape[0]}")
+    return image.copy()
+
+
+def build_assets(frames: dict[int, Image], trade_button_enabled: Image) -> dict[str, Image]:
     f1, f2, f6 = frames[1], frames[2], frames[6]
     crops = {
         "title_band": title_band_rect().crop(f1),
@@ -45,6 +65,8 @@ def build_assets(frames: dict[int, Image]) -> dict[str, Image]:
         "checkbox_checked": checkbox_rect("other", "items").crop(f2),
         "checkbox_unchecked": checkbox_rect("own", "items").crop(f1),
         "checkbox_unchecked_other": checkbox_rect("other", "items").crop(f1),
+        "trade_button_enabled": trade_button_enabled,
+        "trade_button_disabled": trade_button_rect().crop(f1),
     }
     assert set(crops) == set(ASSET_NAMES), "make_assets and mhxy_trade.assets.Assets disagree on the asset list"
     return {name: img.copy() for name, img in crops.items()}
@@ -53,7 +75,8 @@ def build_assets(frames: dict[int, Image]) -> dict[str, Image]:
 def write_assets(out_dir: Path) -> list[Path]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    images = build_assets({n: load_fixture_frame(n) for n in SOURCE_FIXTURES})
+    images = build_assets({n: load_fixture_frame(n) for n in SOURCE_FIXTURES},
+                          load_trade_button_enabled_reference())
     paths = []
     for name in ASSET_NAMES:
         path = out_dir / f"{name}.png"

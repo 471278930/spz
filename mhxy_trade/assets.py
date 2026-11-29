@@ -21,6 +21,8 @@ class Assets:
     checkbox_checked: Image            # ticked box, identical on both sides
     checkbox_unchecked: Image          # own side's unticked box (bluish grey, clickable)
     checkbox_unchecked_other: Image    # other side's unticked box (plain grey), drawn differently from the own one
+    trade_button_enabled: Image        # 交易 button, dark red: both sides confirmed, clicking it starts the trade
+    trade_button_disabled: Image       # 交易 button, grey: not clickable yet
 
 
 ASSET_NAMES = tuple(f.name for f in fields(Assets))
