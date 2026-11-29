@@ -62,3 +62,8 @@ def close_to(a: Rect, b: Rect, tol: int) -> bool:
 
 def center(rect: Rect) -> tuple[int, int]:
     return rect.center()
+
+
+def in_rect(rect: Rect, point: tuple[int, int]) -> bool:
+    """True when ``point`` lies inside ``rect`` (client coordinates)."""
+    return rect.x <= point[0] < rect.x + rect.w and rect.y <= point[1] < rect.y + rect.h

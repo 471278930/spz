@@ -1497,3 +1497,85 @@ $ python -m pytest -q
   四个其它区域仍为严格精确匹配，闸门通过。
 - 复验自动交易时，若「交易」按钮尚未启用，运行器会等待到 `step_timeout_s`，超时以
   `TRADE_BUTTON_DISABLED` 取消且不点击；若点击被吞，会自动重试最多 3 次。
+
+## Cursor offset compensation
+
+现场反馈：梦幻西游会让程序移动后的系统光标与游戏实际指针存在偏差，点击有时命中、有时落到
+物品/召唤兽/交易/确认之外。推测机制是游戏在我们的绝对移动之后、按下左键之前用 `SetCursorPos`
+挪动系统光标，于是 down/up 发生在被挪动后的位置。
+
+### 光标校正（`mhxy_trade/winapi.py`）
+
+- `_get_cursor_pos()` 读取 `GetCursorPos`（屏幕坐标），失败返回 None；`_offset_exceeds()` 用
+  平方距离比较阈值。
+- `_abs_move_screen(sx, sy)` 抽取自原 `_abs_move`，按屏幕坐标生成绝对移动；`_abs_move` 仍按客户区
+  坐标调用它。
+- `LiveGame.click`：先 `_require_ready()`，发送到目标屏幕点 `p = client_origin + (x, y)`，等 0.05 秒
+  后读回真实光标；偏差 > 2 px 时发送校正移动 `p + (p - actual)`（抵消加性偏移），每隔 0.05 秒复查，
+  最多 3 次。最终残差写入 `self.last_click_offset`（`actual - p`，屏幕像素）。
+  - 3 次校正后残差仍 > 2 px：≤ 6 px 时在**当前真实位置**点击；> 6 px 时抛中文
+    `CursorWarpError(GameWindowNotReady)`，**不发送任何按下/抬起**（fail closed）。
+  - 之后保留原有的 `_require_ready()`（移动与按下之间）与按下/松开之间的 `window_ok()` 复查，
+    窗口丢失仍先松开左键再失败关闭。
+- 新增中文异常 `CursorWarpError`，消息含偏差像素、偏差向量与「未点击」。
+
+### 位置重试验证点击（`mhxy_trade/clicking.py`）
+
+- `spiral_offsets(radius, step=2)`：确定性 2 px 步进螺旋，(0,0) 起，再按环
+  `(m,0),(0,m),(-m,0),(0,-m),(m,m),(m,-m),(-m,m),(-m,-m)…`，全部满足 `max(|dx|,|dy|) ≤ radius`。
+- `within_radius(point, centre, radius)`：欧氏距离判定，供禁止区使用。
+- `click_verified(game, x, y, verify, settle, clock, radius=5, tries=5, *, click=None,
+  capture=None, avoid=None)`：一次点击 → 等待 `settle` → 截图 → `verify(frame)`；失败则按螺旋偏移
+  重试，最多 `tries` 次点击，首次成功即返回 True；`click` 可注入经过调用方守卫的点击（返回 False
+  立即放弃），`capture` 可返回 None（守卫取消失败关闭），`avoid` 跳过禁止点。耗尽返回 False。
+
+### 调用点
+
+- `mhxy_trade/reader.py::_switch_view`：每次尝试改为 `click_verified`（`tries=VIEW_SWITCH_TRIES=3`），
+  验证条件 `detect_view == target`；保留 4 次尝试上限与首次失败后的 `warmup_point()` 预热点击，
+  标签点击总数 ≤ 4 × 3 = 12。验证截图仍经 `_confirm_trade_window` 双重确认，窗口确实关闭时抛原有
+  中文 `ReadError`。删除原双击/`TAB_CLICK_GAP_S` 逻辑。
+- `mhxy_trade/runner.py::_confirm_own`（替换 `_verify_checkbox`）：`click_verified` 验证
+  `checkbox_state == "checked"`，每次点击后先停放指针再截图；最多 `CHECKBOX_CLICK_ATTEMPTS=3` 次；
+  守卫拒绝立即失败关闭，耗尽仍走原有取消 + `CHECKBOX_NOT_CHECKED` 诊断截图。
+- `mhxy_trade/runner.py::_finalize`：交易按钮启用后，`click_verified` 逐偏移点击，每次点击后只轮询
+  `step_timeout_s`（不再每条等待完整 `finalize_timeout_s`）判断窗口是否关闭；仍开着就试下一个偏移，
+  最多 3 个；每次点击前重新确认按钮仍为 `enabled`；`avoid` 禁止落在取消按钮中心 8 px 内。全部耗尽
+  仍走原有 `_after_finalize_timeout` 取消路径。
+
+### 测试（全部使用假对象/monkeypatch，不接触真实窗口/输入）
+
+- `tests/test_winapi_guards.py`
+  - `test_click_compensates_for_an_additive_cursor_warp`：每次移动后光标 = 命令 + (3,2)，断言发送了
+    校正移动 `(2,3)`、最终光标在目标 `(5,5)`、`last_click_offset == (0,0)`、只按下/抬起一次。
+  - `test_click_refuses_without_pressing_when_the_cursor_stays_seven_pixels_off`：光标始终偏 7 px，
+    3 次校正后抛 `CursorWarpError`，`last_click_offset == (7,0)`，只发送 4 次移动、无按下/抬起。
+- `tests/test_clicking.py`：首次未命中第二次偏移命中（恰好 2 次点击）；全部未命中时按 5 个偏移耗尽
+  返回 False；禁止区内的偏移被跳过且所有点都在半径内；螺旋确定性/去重；守卫拒绝时立即停止。
+- `tests/fakes.py`：`ScriptedGame` 的控件改为按矩形命中（偏移点击仍算作该控件），新增
+  `tab_hot_offset` / `own_confirm_hot_offset`（只有点在该偏移才生效）；`queue_trade` 的第二个交易
+  改为在关闭后第 6 次截图出现，给「两次连续缺失」确认留出余量。
+- `tests/test_reader.py::test_tab_that_only_reacts_at_an_offset_takes_two_verified_clicks`：标签只在
+  center+(2,0) 生效，每次切换恰好 2 次点击。
+- `tests/test_runner.py`：`test_own_confirm_that_only_reacts_at_an_offset_takes_two_clicks`（恰好 2 次、
+  第二次在偏移点）；`test_trade_retry_never_clicks_near_the_cancel_button`（交易重试点全部距取消中心
+  > 8 px）。原有计数断言按新语义更新（成功切换 1 次点击、重试落在偏移点、4 次尝试 × 3 个偏移）。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_reader.py tests/test_runner.py tests/test_cli.py tests/test_winapi_guards.py tests/test_clicking.py -q
+172 passed in 26.05s
+```
+
+```text
+$ python -m pytest -q
+512 passed in 35.09s
+```
+
+### 说明与现场复验
+
+- 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口/输入。
+- 需要现场复验：真实运行时观察 `LiveGame.last_click_offset`（可临时打印），确认游戏偏移是否近似
+  加性；若是，校正后残差应收敛到 2 px 内。若游戏偏移不是加性（每次命令被固定挪到同一位置），
+  3 次校正后仍会偏，此时 > 6 px 的点击会以中文 `CursorWarpError` 拒绝，需再测量偏移规律。

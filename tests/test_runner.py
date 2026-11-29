@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from mhxy_trade.clicking import within_radius
 from mhxy_trade.digits import enroll_sample
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, park_point, silver_rect, tab_rect,
                                trade_button_rect)
@@ -15,7 +16,7 @@ from mhxy_trade.templates import TemplateStore
 from mhxy_trade.ui_state import detect_view, trade_window_present
 from tests.fakes import (AUTO_CFG, FakeClock, ScriptedGame, StubLogbook, closed_frame,
                          popup_overlay, trade_frames)
-from tests.helpers import center, crop_qty, crop_silver, crop_slot
+from tests.helpers import center, crop_qty, crop_silver, crop_slot, in_rect
 
 TAB_CENTERS = {center(tab_rect("items")), center(tab_rect("summons"))}
 
@@ -58,6 +59,7 @@ def one_item_trade(tmp_path, fixture_frame):
              lose_window_after_type=False, unreadable_after_type=False,
              trade_button_enable_after_captures=0, trade_button_never_enables=False,
              swallow_trade_clicks=0, swallow_own_confirm_clicks=0,
+             own_confirm_hot_offset=None, tab_hot_offset=None,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -88,6 +90,8 @@ def one_item_trade(tmp_path, fixture_frame):
             trade_button_never_enables=trade_button_never_enables,
             swallow_trade_clicks=swallow_trade_clicks,
             swallow_own_confirm_clicks=swallow_own_confirm_clicks,
+            own_confirm_hot_offset=own_confirm_hot_offset,
+            tab_hot_offset=tab_hot_offset,
         )
         game.set_view_frames(items=items, summons=summons)
 
@@ -218,17 +222,22 @@ def test_swallowed_trade_click_is_retried_until_the_window_closes(one_item_trade
     s = one_item_trade(after_trade="gone", swallow_trade_clicks=1)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed"
-    clicks = s.game.actions.count(("click", *center(trade_button_rect())))
-    assert clicks == 2 and clicks <= 3
+    trade_clicks = [a for a in s.game.actions
+                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
+    assert len(trade_clicks) == 2 and len(trade_clicks) <= 3
+    assert trade_clicks[0] == ("click", *center(trade_button_rect()))
+    assert trade_clicks[1] != trade_clicks[0]  # the retry moved to a spiral offset
 
 
 def test_trade_click_retries_stop_after_three_attempts(one_item_trade):
-    # The window never closes and the button stays enabled: the runner tries three times, then falls
+    # The window never closes and the button stays enabled: the runner tries three offsets, then falls
     # back to the existing timeout/cancel path.  It never sends a fourth 交易 click.
     s = one_item_trade(after_trade="same")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled"
-    assert s.game.actions.count(("click", *center(trade_button_rect()))) == 3
+    trade_clicks = [a for a in s.game.actions
+                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
+    assert len(trade_clicks) == 3
     assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
 
 
@@ -236,7 +245,10 @@ def test_swallowed_checkbox_click_is_retried_and_succeeds_with_two_clicks(one_it
     s = one_item_trade(swallow_own_confirm_clicks=1)
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
-    assert s.game.actions.count(("click", *center(checkbox_rect("own", "items")))) == 2
+    box = checkbox_rect("own", "items")
+    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
+    assert len(clicks) == 2
+    assert clicks[0] == ("click", *center(box)) and clicks[1] != clicks[0]
 
 
 def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
@@ -244,6 +256,31 @@ def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled"
     assert s.game.actions.count(("click", *center(checkbox_rect("own", "items")))) == 1
+
+
+def test_own_confirm_that_only_reacts_at_an_offset_takes_two_clicks(one_item_trade):
+    # The effective pointer is 2 px right: the centre click is verified as a miss, the spiral offset
+    # ticks the box; exactly two clicks and no third (which would untick it).
+    s = one_item_trade(own_confirm_hot_offset=(2, 0))
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+    box = checkbox_rect("own", "items")
+    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
+    cx, cy = center(box)
+    assert clicks == [("click", cx, cy), ("click", cx + 2, cy)]
+
+
+def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):
+    # A retry after a swallowed 交易 click moves to a spiral offset, which stays far from 取消.
+    s = one_item_trade(after_trade="gone", swallow_trade_clicks=1)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    trade_clicks = [a for a in s.game.actions
+                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
+    assert len(trade_clicks) == 2
+    cancel_centre = center(cancel_button_rect())
+    assert all(not within_radius(a[1:], cancel_centre, 8) for a in trade_clicks)
+
 
 
 def test_unknown_item_is_cancelled_and_logged(one_item_trade):
@@ -502,8 +539,8 @@ def test_run_forever_observe_makes_one_pass_per_still_open_window(one_item_trade
     s.stop = _ClockStop(s.clock, after=2.0)
     s.runner(mode="observe").run_forever()
     assert [outcome.kind for outcome, _ in s.logbook.records] == ["observed"]
-    # One 召唤兽 view switch = one attempt = a double click (the tab click is deliberately repeated).
-    assert s.game.actions.count(("click", *center(tab_rect("summons")))) == 2
+    # One 召唤兽 view switch = one verified click (the first spiral offset hits the tab).
+    assert s.game.actions.count(("click", *center(tab_rect("summons")))) == 1
     assert s.game.trades_presented == 1
     assert s.clock.now() >= 2.0
 

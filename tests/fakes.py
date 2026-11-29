@@ -36,6 +36,10 @@ _SILVER_MARGIN_X, _SILVER_MARGIN_Y = 5, 1
 _FIRST_GLYPH_X, _FIRST_GLYPH_Y, _GLYPH_GAP = 5, 5, 2
 
 
+def _in_rect(rect: Rect, x: int, y: int) -> bool:
+    return rect.x <= x < rect.x + rect.w and rect.y <= y < rect.y + rect.h
+
+
 class FakeClock:
     """A clock whose time only advances when the code under test asks it to sleep."""
 
@@ -60,7 +64,9 @@ class ScriptedGame:
                  trade_button_enable_after_captures: int = 0,
                  trade_button_never_enables: bool = False,
                  swallow_trade_clicks: int = 0,
-                 swallow_own_confirm_clicks: int = 0) -> None:
+                 swallow_own_confirm_clicks: int = 0,
+                 tab_hot_offset: tuple[int, int] | None = None,
+                 own_confirm_hot_offset: tuple[int, int] | None = None) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -93,6 +99,10 @@ class ScriptedGame:
         self.trade_button_never_enables = trade_button_never_enables
         self._swallow_trade_clicks = swallow_trade_clicks
         self._swallow_own_confirm_clicks = swallow_own_confirm_clicks
+        # When set, the control reacts only when clicked at centre + this offset (a position the
+        # verified-click spiral must discover); None means the exact centre works.
+        self.tab_hot_offset = tab_hot_offset
+        self.own_confirm_hot_offset = own_confirm_hot_offset
         self._own_confirmed = False
         self._captures_since_own_confirm = 0
         self._popup_active = False
@@ -220,12 +230,14 @@ class ScriptedGame:
         self._frames["items"] = out
 
     def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
-        """After the current trade window closes, present this second trade on the *fourth* capture.
+        """After the current trade window closes, present this second trade on the sixth capture.
 
-        The first three captures after closing are the closed-window frame, so both a finishing
-        ``run_once`` and the following two-consecutive-captures "window is gone" confirmation can
-        see it gone; the next capture installs the second trade, optionally starting in the summons
-        view.
+        The captures after closing are the closed-window frame, so both a finishing ``run_once``
+        (which now captures the closed frame twice: once after the click, once in its close poll) and
+        the following two-consecutive-captures "window is gone" confirmation see it gone; the next
+        capture installs the second trade, optionally starting in the summons view.  The threshold has
+        one capture of margin over the observed gone-capture count so the confirmation can never be
+        starved by an extra diagnostic capture.
         """
         if start_view not in ("items", "summons"):
             raise ValueError(f"bad view: {start_view!r}")
@@ -236,7 +248,7 @@ class ScriptedGame:
         self._record(("capture",))
         if self._gone and self._next is not None:
             self._gone_captures += 1
-            if self._gone_captures >= 4:
+            if self._gone_captures >= 6:
                 items, summons, start_view = self._next
                 self._next = None
                 self._frames = {"items": items, "summons": summons}
@@ -286,22 +298,30 @@ class ScriptedGame:
     def click(self, x: int, y: int) -> None:
         self._record(("click", x, y))
         self._set_mouse(x, y)
-        on_a_view_tab = (x, y) in (tab_rect("items").center(), tab_rect("summons").center())
-        if on_a_view_tab and self._swallow_tab_clicks > 0:
-            self._swallow_tab_clicks -= 1
-            return
-        if (x, y) == tab_rect("items").center():
-            self._view = "items"
-        elif (x, y) == tab_rect("summons").center():
-            self._view = "summons"
-        elif (x, y) == cancel_button_rect().center():
+        tab = self._tab_at(x, y)
+        if tab is not None:
+            if self._swallow_tab_clicks > 0:
+                self._swallow_tab_clicks -= 1
+                return
+            if self.tab_hot_offset is not None:
+                cx, cy = tab_rect(tab).center()
+                if (x - cx, y - cy) != self.tab_hot_offset:
+                    return  # this position misses the tab
+            self._view = tab
+        elif _in_rect(checkbox_rect("own", "items"), x, y):
+            self._own_checkbox_clicked(x, y)
+        elif _in_rect(cancel_button_rect(), x, y):
             self._close_window()
-        elif (x, y) == trade_button_rect().center():
+        elif _in_rect(trade_button_rect(), x, y):
             self._trade_clicked()
-        elif (x, y) == checkbox_rect("own", "items").center():
-            self._own_checkbox_clicked()
         else:
             self.stray_clicks.append((x, y))
+
+    def _tab_at(self, x: int, y: int) -> View | None:
+        for view in ("items", "summons"):
+            if _in_rect(tab_rect(view), x, y):
+                return view
+        return None
 
     def type_digits(self, text: str) -> None:
         self._record(("type", text))
@@ -349,12 +369,16 @@ class ScriptedGame:
             return
         self._close_window()
 
-    def _own_checkbox_clicked(self) -> None:
+    def _own_checkbox_clicked(self, x: int, y: int) -> None:
         if not self.checkbox_sticks:
             return
         if self._swallow_own_confirm_clicks > 0:
             self._swallow_own_confirm_clicks -= 1
             return
+        if self.own_confirm_hot_offset is not None:
+            cx, cy = checkbox_rect("own", "items").center()
+            if (x - cx, y - cy) != self.own_confirm_hot_offset:
+                return  # this position misses the box
         frame = self._frames["items"]
         if frame is None:
             raise RuntimeError("no items frame to tick the own checkbox in")

@@ -17,6 +17,9 @@ def sent(monkeypatch):
 @pytest.fixture
 def game(monkeypatch):
     monkeypatch.setattr(winapi, "_client_rect_screen", lambda hwnd: Rect(0, 0, *CLIENT_SIZE))
+    # The guard tests click (5, 5) with a (0, 0) client origin; report the cursor already there so
+    # the warp compensation is a no-op unless a test overrides this.
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
     return LiveGame(GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE)), "grab")
 
 
@@ -118,6 +121,45 @@ def test_client_rect_api_failure_raises(monkeypatch):
     with pytest.raises(GameWindowNotReady) as excinfo:
         winapi._client_rect_screen(123)
     assert str(excinfo.value) == "无法读取游戏窗口的客户区位置"
+
+
+def test_click_compensates_for_an_additive_cursor_warp(monkeypatch, sent, game):
+    # The game warps every commanded point by +(3, 2).  The first read is off target, so the click
+    # sends a pre-compensated move; the second read lands on the target and the button goes down.
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    state = {"cursor": (0, 0), "commands": []}
+
+    def fake_abs_move_screen(self, sx, sy):
+        state["commands"].append((sx, sy))
+        state["cursor"] = (sx + 3, sy + 2)  # additive warp
+        return winapi._mouse(0)
+
+    monkeypatch.setattr(LiveGame, "_abs_move_screen", fake_abs_move_screen)
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: state["cursor"])
+    game.click(5, 5)
+
+    assert state["commands"] == [(5, 5), (2, 3)]  # p + (p - actual)
+    assert game.last_click_offset == (0, 0)
+    assert state["cursor"] == (5, 5)              # the down happened on the target
+    downs = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTDOWN]
+    ups = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP]
+    assert len(downs) == len(ups) == 1
+
+
+def test_click_refuses_without_pressing_when_the_cursor_stays_seven_pixels_off(monkeypatch, sent, game):
+    # The cursor never follows the commands (always 7 px right of the target): three corrections are
+    # not enough, so the click fails closed without a button-down.
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (12, 5))
+    with pytest.raises(winapi.CursorWarpError) as excinfo:
+        game.click(5, 5)
+    assert game.last_click_offset == (7, 0)
+    assert "未点击" in str(excinfo.value)
+    assert len(sent) == 4  # initial move + three corrections; no down/up
+    assert all(not (i.mi.dwFlags & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP))
+               for (i,) in sent)
 
 
 class _ForegroundAfter:

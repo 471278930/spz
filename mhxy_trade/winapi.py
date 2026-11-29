@@ -5,6 +5,7 @@ Coordinates passed to LiveGame are client coordinates; GameWindow.client is in s
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -83,6 +84,16 @@ def _process_image_name(pid: int) -> str:
 
 class GameWindowNotReady(RuntimeError):
     """The game window is gone, hidden, minimized, not in front, or has no usable client area."""
+
+
+class CursorWarpError(GameWindowNotReady):
+    """The OS cursor would not settle near the requested point, so no click was sent.
+
+    梦幻西游 is reported to warp the OS cursor away from where the program moved it
+    (``SetCursorPos``) before the button-down.  A few corrective moves normally defeat that; when the
+    residual stays too large the click is refused outright so the caller's verified retry can try a
+    neighbouring point instead of clicking somewhere unknown.
+    """
 
 
 class ElevationMismatch(RuntimeError):
@@ -290,10 +301,33 @@ def _key(vk: int, up: bool) -> _INPUT:
     return i
 
 
+_user32.GetCursorPos.restype = wintypes.BOOL
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+
+
+def _get_cursor_pos() -> tuple[int, int] | None:
+    """Current OS cursor position in screen coordinates, or None when it cannot be read."""
+    pt = wintypes.POINT()
+    try:
+        if not _user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return (int(pt.x), int(pt.y))
+
+
+def _offset_exceeds(actual: tuple[int, int], target: tuple[int, int], limit: int) -> bool:
+    dx, dy = actual[0] - target[0], actual[1] - target[1]
+    return dx * dx + dy * dy > limit * limit
+
+
 class LiveGame:
     def __init__(self, win: GameWindow, method: str = "grab"):
         self.win = win
         self.method = method
+        # Signed residual (actual - intended) of the most recent click's cursor position, in screen
+        # pixels.  Exposed for diagnostics; (0, 0) before the first click or when it cannot be read.
+        self.last_click_offset: tuple[int, int] = (0, 0)
 
     @staticmethod
     def validate_digits(text: str) -> None:
@@ -318,7 +352,9 @@ class LiveGame:
 
     def _abs_move(self, x: int, y: int) -> _INPUT:
         c = self._client()
-        sx, sy = c.x + x, c.y + y
+        return self._abs_move_screen(c.x + x, c.y + y)
+
+    def _abs_move_screen(self, sx: int, sy: int) -> _INPUT:
         vx, vy = _user32.GetSystemMetrics(_SM_XVIRTUALSCREEN), _user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
         vw, vh = _user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN), _user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
         nx = ((sx - vx) * 65536 + vw // 2) // vw
@@ -330,11 +366,44 @@ class LiveGame:
         _send(self._abs_move(x, y))
 
     def click(self, x: int, y: int) -> None:
+        """Move to client (x, y), defeat the game's cursor warp, then press and release the left button.
+
+        The game is reported to keep its drawn/effective mouse position offset from the desktop
+        cursor and to warp the OS cursor (``SetCursorPos``) between our absolute move and the
+        button-down, so a click can land somewhere other than the requested point.  After each move
+        the real cursor is read back; a residual above 2 px earns a corrective move to
+        ``p + (p - actual)`` (which cancels an additive warp), for up to 3 corrections.  The final
+        residual is kept in ``last_click_offset``.  When the cursor still cannot be brought within
+        6 px the click is refused without pressing a button; a 2..6 px residual is accepted (the
+        cursor is right there, within the control).  Foreground re-checks between the move and the
+        down, and between the down and the up, are unchanged, and a loss between down and up still
+        releases the button before failing closed.
+        """
         self._require_ready()
-        _send(self._abs_move(x, y))
+        c = self._client()
+        target = (c.x + x, c.y + y)
+        _send(self._abs_move_screen(*target))
         time.sleep(0.05)
-        # Re-check between the move and the button-down: if the window left the foreground in
-        # those 50 ms, a down+up would land on whatever is now in front.
+        actual = _get_cursor_pos()
+        corrections = 0
+        while actual is not None and _offset_exceeds(actual, target, 2) and corrections < 3:
+            # Pre-compensate: if the game adds its own offset to every command, this lands on target.
+            _send(self._abs_move_screen(2 * target[0] - actual[0], 2 * target[1] - actual[1]))
+            time.sleep(0.05)
+            actual = _get_cursor_pos()
+            corrections += 1
+        if actual is None:
+            self.last_click_offset = (0, 0)
+        else:
+            dx, dy = actual[0] - target[0], actual[1] - target[1]
+            self.last_click_offset = (dx, dy)
+            if _offset_exceeds(actual, target, 2) and _offset_exceeds(actual, target, 6):
+                distance = math.hypot(dx, dy)
+                raise CursorWarpError(
+                    f"游戏把鼠标指针移到了离目标 {distance:.0f} 像素之外（偏差 {dx},{dy}），"
+                    f"校正 {corrections} 次后仍不可靠；为避免点错位置，未点击。")
+        # Re-check between the move(s) and the button-down: if the window left the foreground while
+        # we were correcting, a down+up would land on whatever is now in front.
         self._require_ready()
         _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
         time.sleep(0.05)

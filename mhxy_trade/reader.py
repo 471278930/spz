@@ -25,6 +25,7 @@ from typing import NoReturn
 
 import numpy as np
 
+from .clicking import click_verified
 from .config import Config
 from .digits import read_number
 from .imaging import save_png
@@ -43,13 +44,13 @@ class ReadError(Exception):
 
 
 # A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
-# the same instant), so a view-tab switch is clicked twice per attempt and re-verified until the
-# captured view changes.  Clicking the already-active tab is harmless: if the first click switched,
-# the second is a no-op.  After the first failed attempt one click on open ground (``warmup_point``)
-# gives the window focus, which makes the following synthetic clicks land.  Four attempts cover the
-# observed click loss without ever clicking blindly.
+# the same instant) and the game keeps its effective pointer offset from the desktop cursor, so a
+# view-tab switch is one verified attempt: click, settle, capture and require the target view, with
+# the position retried at a few spiral offsets before the attempt counts as failed.  After the first
+# failed attempt one click on open ground (``warmup_point``) gives the window focus.  Four attempts
+# of at most ``VIEW_SWITCH_TRIES`` clicks keep the total tab clicks bounded (4 x 3 = 12).
 VIEW_SWITCH_ATTEMPTS = 4
-TAB_CLICK_GAP_S = 0.15
+VIEW_SWITCH_TRIES = 3
 # The game paints the whole dialog as a solid black rectangle while it redraws (observed on a view
 # switch).  An absent window is therefore sampled this many times, ``settle_s`` apart, before the
 # read is abandoned: the first frame that shows the window wins.
@@ -183,34 +184,38 @@ class TradeReader:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
     def _switch_view(self, target: View) -> Image:
-        """Click ``target``'s tab until a fresh capture shows that view (up to 4 attempts).
+        """Click ``target``'s tab until a settled capture shows that view (up to 4 attempts).
 
-        A single trusted click is not enough: the game sometimes swallows synthetic clicks after
-        the window is activated, which made the summons rows get read out of the items view.  Each
-        attempt sends the tab click, the same click again after ``TAB_CLICK_GAP_S`` (harmless when
-        the first one worked), waits ``cfg.settle_s`` and verifies.  After the first failed attempt
-        one click on open ground (``warmup_point``) gives the game focus.  Every click goes through
-        ``_click``, so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of
-        them; the capture after each attempt proves the switch before anything is read from it.
+        A single trusted click is not enough: the game sometimes swallows synthetic clicks after the
+        window is activated, and its effective pointer can sit a few pixels off the requested point.
+        Each attempt therefore goes through ``click_verified``, which clicks, settles, captures and
+        requires ``detect_view == target``, retrying at up to ``VIEW_SWITCH_TRIES`` spiral offsets.
+        After the first failed attempt one click on open ground (``warmup_point``) gives the game
+        focus.  Every click goes through ``_guard_input``, so the fresh-presence guard, the stop
+        hotkey and ``window_ok()`` apply to all of them; the capture after each click proves the
+        switch before anything is read from it.
         """
         point = tab_rect(target).center()
         warmed_up = False
-        for attempt in range(VIEW_SWITCH_ATTEMPTS):
-            self._click(point, TAB_CLICK_GAP_S)
-            self._click(point)
-            frame = self._confirm_trade_window(self._capture())
-            if frame is None:
-                # Two consecutive captures show no trade window: it was closed during the switch
-                # and no further click may be sent.
-                raise ReadError("交易窗口已关闭，已停止输入") from None
+        verified: list[Image] = []
+
+        def matches(frame: Image) -> bool:
             try:
                 view = detect_view(frame)
             except ValueError:
-                # An unrecognizable verification frame is "not the target" for retry purposes; the
-                # trade window itself was already double-confirmed above.
-                view = None
+                # An unrecognizable verification frame is "not the target" (it is retried); the
+                # trade window itself was already confirmed by the capturing guard.
+                return False
             if view == target:
-                return frame
+                verified.append(frame)
+                return True
+            return False
+
+        for attempt in range(VIEW_SWITCH_ATTEMPTS):
+            if click_verified(self.game, *point, verify=matches, settle=self.cfg.settle_s,
+                              clock=self.clock, radius=5, tries=VIEW_SWITCH_TRIES,
+                              click=self._click_guarded, capture=self._capture_confirmed):
+                return verified[-1]
             if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
                 self._click(warmup_point())
                 warmed_up = True
@@ -230,12 +235,25 @@ class TradeReader:
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
 
-    def _click(self, point: tuple[int, int], settle_s: float | None = None) -> None:
+    def _click(self, point: tuple[int, int]) -> None:
         self._guard_input()
         self.game.click(*point)
-        # The view switch uses a short gap between its two clicks; everything else settles fully.
-        self.clock.sleep(self.cfg.settle_s if settle_s is None else settle_s)
+        self.clock.sleep(self.cfg.settle_s)
         self._require_window()
+
+    def _click_guarded(self, x: int, y: int) -> bool:
+        """One click through the full input guard, without settling (the caller settles)."""
+        self._guard_input()
+        self.game.click(x, y)
+        self._require_window()
+        return True
+
+    def _capture_confirmed(self) -> Image:
+        """Capture and double-confirm the trade window is present; raise if it truly closed."""
+        frame = self._confirm_trade_window(self._capture())
+        if frame is None:
+            raise ReadError("交易窗口已关闭，已停止输入") from None
+        return frame
 
     def _check_stop(self) -> None:
         if self.stop is not None and self.stop.is_set():
