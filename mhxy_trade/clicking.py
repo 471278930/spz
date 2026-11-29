@@ -32,12 +32,20 @@ MoveFn = Callable[[int, int], bool]
 CaptureFn = Callable[[], Image | None]
 AvoidFn = Callable[[int, int], bool]
 ParkFn = Callable[[], bool]
-RecordFn = Callable[[tuple[int, int], bool], None]
+# ``record`` receives the spiral offset, whether the verified capture matched, and the input method
+# used for that attempt ("SendInput" or "SetCursorPos").
+RecordFn = Callable[[tuple[int, int], bool, str], None]
 # Before each click an optional precheck reads the control's state after parking:
 #   "done"    -> the target is already in its expected state; succeed without clicking
 #   "proceed" -> safe to click (the control is in its not-yet-done state)
 #   "blocked" -> unreadable/unsafe; stop without clicking (fail closed)
 Precheck = Callable[[Image], Literal["done", "proceed", "blocked"]]
+
+# The two input channels alternate attempt by attempt: attempt 0 uses SendInput, attempt 1
+# SetCursorPos + mouse_event, attempt 2 SendInput, ...  The game swallows/ignores them differently,
+# so alternating raises the chance that at least one method reaches the control.
+METHOD_SENDINPUT = "SendInput"
+METHOD_SETCURSOR = "SetCursorPos"
 
 # The spiral the verified click searches (and the 交易 retries reuse): 4 px steps, radius 12 px.
 CLICK_SPIRAL_STEP = 4
@@ -103,10 +111,12 @@ def ordered_offsets(radius: int, step: int, bias: tuple[int, int]):
 
 def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle: float,
                    clock: Clock, radius: int = 12, tries: int = 8, *,
-                   click: ClickFn | None = None, capture: CaptureFn | None = None,
+                   click: ClickFn | None = None, click_alt: ClickFn | None = None,
+                   capture: CaptureFn | None = None,
                    avoid: AvoidFn | None = None, park: ParkFn | None = None,
                    move: MoveFn | None = None, precheck: Precheck | None = None,
-                   record: RecordFn | None = None) -> bool:
+                   record: RecordFn | None = None,
+                   step: int = CLICK_SPIRAL_STEP) -> bool:
     """Click at ``(x, y)`` (and nearby offsets) until ``verify`` accepts a captured frame.
 
     Every attempt has the same shape, so each click sees real pointer travel and a fresh hover::
@@ -114,27 +124,40 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
         guarded move(park) -> TRAVEL_S -> [precheck capture] -> guarded move(target) -> settle
         -> click -> settle -> guarded move(park) -> capture -> verify
 
-    ``click`` performs one click through the game's guarded input and returns False when a guard
-    refused it (the whole helper then gives up without further input).  ``move`` is the guarded move
-    to an arbitrary point; ``park`` is the guarded move to ``layout.park_point()``.  Both return
-    False when their guard refused (fail closed); without them, the helper calls ``game.move_to``
-    directly.  ``capture`` returns the frame to verify, or None when the caller could not capture
-    safely.  ``avoid`` rejects candidate points (e.g. a neighbouring destructive button).
+    ``click``/``click_alt`` perform one click through two different input channels and return False
+    when a guard refused it (the whole helper then gives up without further input).  They alternate
+    attempt by attempt: attempt 0 uses ``click`` (SendInput), attempt 1 ``click_alt``
+    (SetCursorPos + mouse_event), attempt 2 ``click`` again, and so on.  ``move`` is the guarded
+    move to an arbitrary point; ``park`` is the guarded move to ``layout.park_point()``.  Both
+    return False when their guard refused (fail closed); without them, the helper calls
+    ``game.move_to`` directly.  ``capture`` returns the frame to verify, or None when the caller
+    could not capture safely.  ``avoid`` rejects candidate points (e.g. a neighbouring destructive
+    button).
 
     ``precheck`` (used for the confirm tick box) runs after parking and the travel dwell, before the
     target move and click.  "done" succeeds without a click, so a ticked box is never clicked (a
-    click would untick it); "blocked" stops without a click.  ``record`` receives ``(offset, hit)``
-    for every verified attempt (hit False on a miss) so a caller can report the search in diagnosis.
+    click would untick it); "blocked" stops without a click.  ``record`` receives
+    ``(offset, hit, method)`` for every verified attempt (hit False on a miss, method the input
+    channel that was used) so a caller can report the search in diagnosis.
 
-    At most ``tries`` clicks are sent (default 8), and every offset stays within ``radius``; False
-    means the caller must fail closed.  The first offset tried is the game's remembered
-    ``click_bias``; a successful different offset replaces it.  Consecutive click-downs are kept at
-    least ``CLICK_SPACING_S`` apart on the injected clock, on top of the per-attempt settles.
+    At most ``tries`` clicks are sent (default 8), and every offset stays within ``radius`` on a
+    deterministic ``step``-pixel spiral; False means the caller must fail closed.  The first offset
+    tried is the game's remembered ``click_bias``; a successful different offset replaces it.
+    Consecutive click-downs are kept at least ``CLICK_SPACING_S`` apart on the injected clock, on top
+    of the per-attempt settles.
     """
     if click is None:
         def click(px: int, py: int) -> bool:
             game.click(px, py)
             return True
+    if click_alt is None:
+        alternate = getattr(game, "click_alt", None)
+        if alternate is None:
+            click_alt = click  # a fake without the alternate channel keeps the old behaviour
+        else:
+            def click_alt(px: int, py: int) -> bool:
+                alternate(px, py)
+                return True
     if move is None:
         def move(px: int, py: int) -> bool:
             game.move_to(px, py)
@@ -149,7 +172,7 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
     bias = learned_bias(game)
     sent = 0
     last_click_at: float | None = None
-    for dx, dy in ordered_offsets(radius, CLICK_SPIRAL_STEP, bias):
+    for dx, dy in ordered_offsets(radius, step, bias):
         if sent >= tries:
             break
         px, py = x + dx, y + dy
@@ -176,7 +199,9 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
             deficit = CLICK_SPACING_S - (clock.now() - last_click_at)
             if deficit > 0:
                 clock.sleep(deficit)
-        if not click(px, py):
+        method = METHOD_SENDINPUT if sent % 2 == 0 else METHOD_SETCURSOR
+        click_fn = click if method == METHOD_SENDINPUT else click_alt
+        if not click_fn(px, py):
             return False
         last_click_at = clock.now()
         sent += 1
@@ -189,7 +214,7 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
             return False
         hit = verify(frame)
         if record is not None:
-            record((dx, dy), hit)
+            record((dx, dy), hit, method)
         if hit:
             remember_bias(game, (dx, dy))
             return True

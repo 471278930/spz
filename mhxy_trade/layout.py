@@ -32,6 +32,12 @@ _TITLE_BAND = (110, 71, 493, 19)             # inside the dialog, clear of the r
 # (y<=315).  Verified on fixture 01: the 11x11 patch around it is textured grass (40+ distinct
 # colours, centre pixel (102,147,50)), i.e. scene pixels, not a flat UI surface.
 _WARMUP = (900, 580)
+# "Neutral" click point: a static, non-interactive spot inside the trade dialog, used to leave the
+# silver edit box after typing (it keeps keyboard focus and would otherwise eat the first click on
+# the confirm box).  It is the flat dialog strip below the buttons, clear of every silver box, item
+# slot, quantity box, checkbox, view tab, trade/cancel button, tooltip search rectangle and view
+# probe; fixture 01 shows unchanging dialog-background pixels there in every fixture of this view.
+_NEUTRAL = (350, 421)
 
 _SLOT_XS = (124, 180, 236)
 _SLOT_SIZE = 52
@@ -176,3 +182,14 @@ def tooltip_search_rect(slot_index: int) -> Rect:
     _check_index(slot_index)
     slot_x = _SLOT_XS[slot_index]
     return _clamped(slot_x - _TOOLTIP_LEFT_OF_SLOT, _TOOLTIP_TOP, slot_x + _TOOLTIP_RIGHT_OF_SLOT, _SLOT_Y["other"])
+
+
+def neutral_point() -> tuple[int, int]:
+    """A static, non-interactive point inside the trade dialog (client coordinates).
+
+    Clicking it after typing the amount takes keyboard focus away from the silver edit box, which
+    otherwise consumes the first synthetic click (the confirm box then never toggles).  The point
+    lies on the dialog's unchanging background strip below the buttons, clear of every control and
+    of the tooltip search rectangles, so the click cannot hit anything (see ``_NEUTRAL``).
+    """
+    return _client(_NEUTRAL[0], _NEUTRAL[1], 1, 1).center()

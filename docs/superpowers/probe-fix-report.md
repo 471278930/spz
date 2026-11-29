@@ -1743,3 +1743,77 @@ $ python -m pytest -q
 - 现场复验：重跑 `python tools/click_calibration.py`，每个动作应打印 `解析偏移：…`；若某个动作
   返回失败，报告会列出尝试过的偏移，结合 `LiveGame.last_click_offset` 判断游戏偏移规律。
 
+## Alternate input methods
+
+现场证据：视图标签用 SendInput 已能可靠切换（学习到偏移 (+0,+4)），但己方确认框在 8 个偏移上
+始终不切换；早先的输入探测显示 `SetCursorPos + mouse_event` 同样能切换交易视图，说明不同控件
+对两种输入通道的接受程度不同，且银两输入框可能仍持有键盘焦点。
+
+### 输入通道交替（`mhxy_trade/`）
+
+- `mhxy_trade/winapi.py`：新增 `LiveGame.click_alt(x, y)`。与 `click` 相同的前台/就绪检查：
+  移动前 `_require_ready()`；`SetCursorPos((screen_x, screen_y))`（pywin32 只接受一个元组）；
+  0.05 秒后读取光标残差到 `last_click_offset`；按下前再次 `_require_ready()`；
+  `mouse_event(MOUSEEVENTF_LEFTDOWN)`，0.05 秒后若 `window_ok()` 为假先
+  `mouse_event(MOUSEEVENTF_LEFTUP)` 再抛中文 `GameWindowNotReady`（失败关闭）；正常则抬起。
+  `click`（SendInput）未改动。
+- `mhxy_trade/clicking.py`：`click_verified` 新增 `click_alt` 与 `step` 参数；每次点击按已发送次数
+  交替：第 0 次 `click`（SendInput）、第 1 次 `click_alt`（SetCursorPos）、第 2 次 `click`……
+  学习偏移 `click_bias` 仍然优先；`record` 回调改为 `(offset, hit, method)`，诊断里显示每次尝试
+  用了哪种方法。没有 `click_alt` 的假对象回退到 `click`，旧测试语义不变。
+- `mhxy_trade/runner.py`：`_confirm_own` 传入两个带守卫的回调；确认框改用 2 px 步长、半径 10 px、
+  最多 20 次点击、settle 取 `min(cfg.settle_s, 0.15)`；失败详情列出「方法+偏移」对
+  （如 `(+0,+0)SendInput未命中、(+2,+0)SetCursorPos未命中`）。交易按钮路径仍是 3 个偏移与原有
+  finalize 语义，未改。
+- `mhxy_trade/reader.py`：`VIEW_SWITCH_TRIES = 2`，仍为 4 次外层尝试，因此每个视图切换最多 8 次
+  标签点击；`_switch_view` 同样交替两种输入通道。
+
+### 输入框失焦（`neutral_point`）
+
+- `mhxy_trade/layout.py`：新增 `neutral_point()`，客户区坐标 `(350, 421)`。它是交易框内按钮下方的
+  静态对话框背景条：避开所有银两框、物品格、数量框、勾选框、视图标签、交易/取消按钮、三个
+  提示搜索矩形和两个视图探测区；fixture 01–05 在该处像素完全一致。
+- `mhxy_trade/runner.py`：`_confirm_own` 在搜索确认框之前执行一次 `_defocus_after_typing()`：
+  受守卫的 `click(*neutral_point())`（SendInput）→ 0.15 秒 settle → 受守卫停车。它不计入 20 次
+  确认框尝试、不重试；只有 fill/auto 路径会发送（observe 在输入前已返回），交易按钮路径不受影响。
+- `tools/click_calibration.py`、`tools/checkbox_probe.py`：在确认框阶段前发送同样的中性点击。
+  `checkbox_probe` 改为使用生产 `click_verified`（交替输入、每区域最多 20 次、步长 2、短 settle），
+  每次点击后都先停车再读取，整个探测预计 40 秒内完成。
+
+### 测试（假对象/monkeypatch，不接触真实窗口或输入）
+
+- `tests/test_clicking.py::test_input_methods_alternate_and_click_alt_rescues_a_rejected_sendinput`：
+  假对象拒绝所有 SendInput、只在 SetCursorPos 偏移命中；第二次尝试成功，动作序列为
+  `click` → `click_alt`，诊断记录两种方法。
+- `tests/test_winapi_guards.py::test_click_alt_moves_with_a_tuple_then_presses_and_releases`：
+  monkeypatch `win32api.SetCursorPos`/`mouse_event`，断言先传一个 `(5, 5)` 元组，再按下/松开。
+  `::test_click_alt_releases_the_button_when_the_window_leaves_between_down_and_up`：按下后窗口
+  离开前台，先松开左键再抛中文错误。
+- 预算：`tests/test_runner.py::test_checkbox_budget_is_at_most_twenty_attempts`（恰好 20 次）、
+  确认框失败详情含 20 组「方法+偏移」；`tests/test_reader.py::test_every_attempt_swallowed_raises_with_one_warmup`
+  （8 次标签点击）；交易仍为 3 次、取消禁止区不变（既有测试）。
+- 失焦：`tests/test_layout.py::test_neutral_point_is_static_and_clear_of_every_control`；
+  `tests/test_runner.py::test_neutral_defocus_click_is_sent_once_between_typing_and_the_checkbox`、
+  `::test_a_checkbox_that_only_reacts_after_a_defocus_click_still_fills`、
+  `::test_no_neutral_click_in_observe_mode`、
+  `::test_neutral_click_is_not_part_of_the_trade_button_path`。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_clicking.py tests/test_winapi_guards.py tests/test_layout.py tests/test_runner.py tests/test_reader.py -q
+197 passed in 28.28s
+```
+
+```text
+$ python -m pytest -q
+534 passed in 38.27s
+```
+
+### 说明
+
+- 未新增依赖（pywin32 本就在 `pyproject.toml` 中）；所有面向操作者的消息仍为中文；测试不接触
+  真实窗口/输入。
+- 现场复验：重跑 `python tools/click_calibration.py`，确认框阶段现在应先看到一次中性点击，再以
+  SendInput/SetCursorPos 交替搜索；若仍不勾选，报告与日志会列出每次的方法+偏移。
+

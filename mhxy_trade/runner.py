@@ -16,13 +16,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .clicking import (CLICK_SPIRAL_STEP, TRAVEL_S, click_verified, learned_bias,
+from .clicking import (CLICK_SPIRAL_STEP, METHOD_SENDINPUT, TRAVEL_S, click_verified, learned_bias,
                        ordered_offsets, remember_bias, within_radius)
 from .config import Config
 from .decision import decide
 from .digits import read_number
 from .imaging import save_png
-from .layout import cancel_button_rect, checkbox_rect, park_point, silver_rect, trade_button_rect
+from .layout import (cancel_button_rect, checkbox_rect, neutral_point, park_point, silver_rect,
+                     trade_button_rect)
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
 from .reader import ReadError, TradeReader
@@ -39,8 +40,17 @@ _GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCRE
 # target is still off/unavailable.  The search radius/step absorb the game's drifting click offset;
 # the per-action click bound keeps a genuinely absent target from being clicked forever.
 CLICK_SEARCH_RADIUS = 12
-CHECKBOX_CLICK_ATTEMPTS = 8
 TRADE_BUTTON_CLICK_ATTEMPTS = 3
+# The own confirm box gets a wider, finer budget than before: the live run never toggled it across
+# eight 4 px offsets, so it is searched on a 2 px grid out to 10 px, alternating SendInput and
+# SetCursorPos, for up to 20 clicks.  A fast settle keeps the whole search under a few seconds.
+CHECKBOX_SEARCH_RADIUS = 10
+CHECKBOX_SEARCH_STEP = 2
+CHECKBOX_CLICK_ATTEMPTS = 20
+CHECKBOX_CLICK_SETTLE_S = 0.15
+# Clicking a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
+# consumes the first click on the confirm box; a short settle is enough before parking again.
+NEUTRAL_CLICK_SETTLE_S = 0.15
 # Never send a 交易 retry within this many pixels of the 取消 button's centre.
 CANCEL_FORBIDDEN_RADIUS = 12
 
@@ -269,20 +279,31 @@ class TradeRunner:
             self.clock.sleep(self._poll())
 
     def _confirm_own(self, reading: TradeReading) -> TradeOutcome | None:
-        """Tick our own confirm box with a verified click, retrying a swallowed/offset click.
+        """Leave the edit box, then tick our own confirm box with a verified click.
+
+        Typing the amount leaves the silver edit box focused; the game may consume the first click
+        elsewhere as "leave the edit box" instead of toggling the box.  One guarded SendInput click
+        on ``layout.neutral_point()`` (not counted, not retried) plus a short settle and a park
+        clears that focus before the verified search starts.
 
         Every attempt has a real pointer travel: park on open ground, dwell, move onto the box,
-        settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  A miss
-        retries at deterministic 4 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
+        settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  Input
+        methods alternate attempt by attempt (SendInput, then SetCursorPos + mouse_event).  A miss
+        retries at deterministic 2 px spiral offsets (radius 10 px, ``CHECKBOX_CLICK_ATTEMPTS``
         clicks at most), trying the game's remembered ``click_bias`` first.  Before every click it
         parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
         ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never
         toggled off.  A refused guard stops immediately; exhaustion still cancels through the
-        existing reject path with the observed states and the tried offsets saved as evidence.
+        existing reject path with the observed states and the tried method+offset pairs saved as
+        evidence.
         """
         observed: list[str] = []
-        attempts: list[tuple[tuple[int, int], bool]] = []
+        attempts: list[tuple[tuple[int, int], bool, str]] = []
         last: dict[str, object] = {"frame": None, "guard": None}
+
+        if not self._defocus_after_typing():
+            return self._input_failure(reading, reason=self._guard_reason,
+                                       frame=self._guard_frame)
 
         def click(px: int, py: int) -> bool:
             reason, frame = self._input_problem()
@@ -291,6 +312,15 @@ class TradeRunner:
                 last["guard"] = (reason, frame)
                 return False
             self.game.click(px, py)
+            return True
+
+        def click_alt(px: int, py: int) -> bool:
+            reason, frame = self._input_problem()
+            self._guard_reason, self._guard_frame = reason, frame
+            if reason is not None:
+                last["guard"] = (reason, frame)
+                return False
+            self.game.click_alt(px, py)
             return True
 
         def move(px: int, py: int) -> bool:
@@ -310,7 +340,7 @@ class TradeRunner:
             return frame
 
         def park() -> bool:
-            # Move only: the helper sleeps ``settle_s`` before it captures.
+            # Move only: the helper sleeps ``settle`` before it captures.
             if not self._park(settle=False):
                 last["guard"] = (self._guard_reason, self._guard_frame)
                 return False
@@ -329,11 +359,13 @@ class TradeRunner:
             observed.append(state)
             return state == "checked"
 
+        settle = min(float(self.cfg.settle_s), CHECKBOX_CLICK_SETTLE_S)
         if click_verified(self.game, *checkbox_rect("own", "items").center(), verify=verify,
-                          settle=self.cfg.settle_s, clock=self.clock, radius=CLICK_SEARCH_RADIUS,
-                          tries=CHECKBOX_CLICK_ATTEMPTS, click=click, capture=capture,
+                          settle=settle, clock=self.clock, radius=CHECKBOX_SEARCH_RADIUS,
+                          tries=CHECKBOX_CLICK_ATTEMPTS, step=CHECKBOX_SEARCH_STEP,
+                          click=click, click_alt=click_alt, capture=capture,
                           park=park, move=move, precheck=precheck,
-                          record=lambda offset, hit: attempts.append((offset, hit))):
+                          record=lambda offset, hit, method: attempts.append((offset, hit, method))):
             return None
         guard = last["guard"]
         if guard is not None:
@@ -350,18 +382,20 @@ class TradeRunner:
         detail = f"{detail}，{self._offset_detail(attempts)}"
         return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
 
-    def _offset_detail(self, attempts: list[tuple[tuple[int, int], bool | None]]) -> str:
-        """Chinese diagnosis of the offsets tried and the game's last cursor offset.
+    def _offset_detail(self, attempts: list[tuple[tuple[int, int], bool | None, str]]) -> str:
+        """Chinese diagnosis of the method+offset pairs tried and the game's last cursor offset.
 
-        ``attempts`` is ``(offset, hit)`` per verified click, ``hit`` None for a 交易 click that was
-        sent but cannot be verified directly.  The game's ``last_click_offset`` (the residual between
-        the requested and the effective pointer, set by ``LiveGame.click``) is appended when the
+        ``attempts`` is ``(offset, hit, method)`` per click: ``hit`` False on a miss, True on a hit,
+        None for a 交易 click that was sent but cannot be verified directly; ``method`` is the input
+        channel used ("SendInput" or "SetCursorPos").  The game's ``last_click_offset`` (the residual
+        between the requested and the effective pointer, set by ``LiveGame``) is appended when the
         game exposes it.
         """
         def outcome(hit: bool | None) -> str:
             return "发送" if hit is None else ("命中" if hit else "未命中")
 
-        tried = "、".join(f"({dx:+d},{dy:+d}){outcome(hit)}" for (dx, dy), hit in attempts)
+        tried = "、".join(f"({dx:+d},{dy:+d}){method}{outcome(hit)}"
+                          for (dx, dy), hit, method in attempts)
         parts = [f"尝试偏移：{tried or '无'}"]
         residual = getattr(self.game, "last_click_offset", None)
         parts.append(f"最后光标偏移：{residual if residual is not None else '未知'}")
@@ -435,7 +469,7 @@ class TradeRunner:
             # Re-capture before deciding: still a trade window -> guarded 取消; unknown screen -> stop.
             return self._after_finalize_timeout(
                 self._capture(), total, reading,
-                detail=self._offset_detail([(o, None) for o in clicked_offsets]))
+                detail=self._offset_detail([(o, None, METHOD_SENDINPUT) for o in clicked_offsets]))
 
         for index, ((px, py), offset) in enumerate(zip(points, offsets)):
             # Fresh pointer travel: park on open ground, dwell, then move onto the button.  The
@@ -638,6 +672,23 @@ class TradeRunner:
         if reason in ("UNKNOWN_SCREEN", "WINDOW_LOST"):
             self.stop.set()
         return self._finish("aborted", (reason,), None, reading, frame=frame)
+
+    def _defocus_after_typing(self) -> bool:
+        """Take keyboard focus away from the silver edit box before ticking the confirm box.
+
+        The amount was just typed into the edit box, which keeps focus; the game may then treat the
+        first click elsewhere as "leave the edit box" and throw it away, so the confirm box never
+        toggles.  One guarded SendInput click on the neutral, non-interactive dialog spot clears the
+        focus.  It is sent exactly once and is not part of the checkbox search: a refused guard
+        fails closed with the reason recorded for the caller.
+        """
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        if reason is not None:
+            return False
+        self.game.click(*neutral_point())
+        self.clock.sleep(NEUTRAL_CLICK_SETTLE_S)
+        return self._park()
 
     def _click(self, rect: Rect) -> bool:
         reason, frame = self._input_problem()

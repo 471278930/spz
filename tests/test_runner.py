@@ -6,8 +6,8 @@ import pytest
 
 from mhxy_trade.clicking import within_radius
 from mhxy_trade.digits import enroll_sample
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, park_point, silver_rect, tab_rect,
-                               trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_point, park_point,
+                               silver_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import ReadError, TradeReader
@@ -60,6 +60,7 @@ def one_item_trade(tmp_path, fixture_frame):
              trade_button_enable_after_captures=0, trade_button_never_enables=False,
              swallow_trade_clicks=0, swallow_own_confirm_clicks=0,
              own_confirm_hot_offset=None, tab_hot_offset=None,
+             require_defocus_for_checkbox=False,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -92,6 +93,7 @@ def one_item_trade(tmp_path, fixture_frame):
             swallow_own_confirm_clicks=swallow_own_confirm_clicks,
             own_confirm_hot_offset=own_confirm_hot_offset,
             tab_hot_offset=tab_hot_offset,
+            require_defocus_for_checkbox=require_defocus_for_checkbox,
         )
         game.set_view_frames(items=items, summons=summons)
 
@@ -318,29 +320,31 @@ def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
 
 
 def test_own_confirm_that_only_reacts_at_an_offset_takes_two_clicks(one_item_trade):
-    # The effective pointer is 4 px right: the centre click is verified as a miss, the first spiral
-    # offset ticks the box; exactly two clicks and no third (which would untick it).
-    s = one_item_trade(own_confirm_hot_offset=(4, 0))
+    # The effective pointer is 2 px right: the centre click is verified as a miss, the first 2 px
+    # spiral offset ticks the box (through the alternate input channel); exactly two clicks and no
+    # third (which would untick it).
+    s = one_item_trade(own_confirm_hot_offset=(2, 0))
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
     box = checkbox_rect("own", "items")
     clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
     cx, cy = center(box)
-    assert clicks == [("click", cx, cy), ("click", cx + 4, cy)]
+    assert clicks == [("click", cx, cy), ("click", cx + 2, cy)]
 
 
 def test_checkbox_mismatch_reports_the_tried_offsets_and_last_cursor_offset(one_item_trade, tmp_path):
-    # When the tick never sticks, the Chinese detail must name every offset tried and the game's last
-    # cursor offset (unknown on the fake, which does not expose LiveGame.last_click_offset).
+    # When the tick never sticks, the Chinese detail must name every method+offset pair tried and the
+    # game's last cursor offset (unknown on the fake, which does not expose LiveGame.last_click_offset).
     s = one_item_trade(checkbox_sticks=False)
     s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
     detail = out.reasons[1]
     assert "尝试偏移：" in detail and "最后光标偏移：" in detail
-    assert "未命中" in detail and "(+0,+0)" in detail and "(+4,+0)" in detail
-    # One 4 px spiral offset per attempt, eight attempts capped.
-    assert detail.count("未命中") == 8
+    assert "未命中" in detail and "(+0,+0)" in detail and "(+2,+0)" in detail
+    assert "SendInput" in detail and "SetCursorPos" in detail  # the input methods alternate
+    # One 2 px spiral offset per attempt, twenty attempts capped.
+    assert detail.count("未命中") == 20
 
 
 def test_every_trade_click_is_preceded_by_fresh_pointer_travel(one_item_trade):
@@ -350,6 +354,53 @@ def test_every_trade_click_is_preceded_by_fresh_pointer_travel(one_item_trade):
     click_at = actions.index(("click", *center(trade_button_rect())))
     assert actions[click_at - 2] == ("move", *park_point())             # park on open ground...
     assert actions[click_at - 1] == ("move", *center(trade_button_rect()))  # ...then onto the button
+
+
+def test_neutral_defocus_click_is_sent_once_between_typing_and_the_checkbox(one_item_trade):
+    s = one_item_trade()
+    assert s.runner(mode="fill").run_once().kind == "filled"
+    actions = s.game.actions
+    neutral = ("click", *neutral_point())
+    assert actions.count(neutral) == 1
+    type_at = max(i for i, action in enumerate(actions) if action[0] == "type")
+    neutral_at = actions.index(neutral)
+    box = checkbox_rect("own", "items")
+    first_checkbox = next(i for i, action in enumerate(actions)
+                          if action[0] == "click" and in_rect(box, action[1:]))
+    assert type_at < neutral_at < first_checkbox
+
+
+def test_a_checkbox_that_only_reacts_after_a_defocus_click_still_fills(one_item_trade):
+    # Live model: while the silver edit box keeps keyboard focus, the first click elsewhere is
+    # consumed as "leave the box".  The neutral click clears it, so the verified click still ticks.
+    s = one_item_trade(require_defocus_for_checkbox=True)
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+
+
+def test_no_neutral_click_in_observe_mode(one_item_trade):
+    s = one_item_trade()
+    assert s.runner(mode="observe").run_once().kind == "observed"
+    assert ("click", *neutral_point()) not in s.game.actions
+
+
+def test_neutral_click_is_not_part_of_the_trade_button_path(one_item_trade):
+    s = one_item_trade(after_trade="gone")
+    assert s.runner(mode="auto").run_once().kind == "completed"
+    actions = s.game.actions
+    neutral = ("click", *neutral_point())
+    assert actions.count(neutral) == 1  # one defocus click only, never retried
+    trade_at = actions.index(("click", *center(trade_button_rect())))
+    assert actions.index(neutral) < trade_at
+    assert neutral not in actions[trade_at - 2:trade_at]
+
+
+def test_checkbox_budget_is_at_most_twenty_attempts(one_item_trade):
+    s = one_item_trade(checkbox_sticks=False)
+    s.runner(mode="auto").run_once()
+    box = checkbox_rect("own", "items")
+    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
+    assert len(clicks) == 20  # the production budget, never a 21st click
 
 
 def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):

@@ -78,16 +78,24 @@ def main() -> int:
 
     clock = _RealClock()
 
-    def do(tag: str, rect, describe: str, verify, precheck=None) -> tuple[bool, object]:
-        """Click with the production verified-click helper; report the resolved offset."""
+    def do(tag: str, rect, describe: str, verify, precheck=None, *,
+           radius: int = 12, step: int = clicking.CLICK_SPIRAL_STEP, tries: int = 8,
+           settle: float = SETTLE_S) -> tuple[bool, object]:
+        """Click with the production verified-click helper; report the resolved offset and method."""
         x, y = rect.center()
         sx, sy = win.client.x + x, win.client.y + y
-        attempts: list[tuple[tuple[int, int], bool]] = []
+        attempts: list[tuple[tuple[int, int], bool, str]] = []
 
         def click(px: int, py: int) -> bool:
             if not game.window_ok():
                 return False
             game.click(px, py)
+            return True
+
+        def click_alt(px: int, py: int) -> bool:
+            if not game.window_ok():
+                return False
+            game.click_alt(px, py)
             return True
 
         def move(px: int, py: int) -> bool:
@@ -107,17 +115,19 @@ def main() -> int:
                 return None
             return game.capture()
 
-        ok = clicking.click_verified(game, x, y, verify=verify, settle=SETTLE_S, clock=clock,
-                                    click=click, capture=capture, park=park, move=move,
-                                    precheck=precheck,
-                                    record=lambda offset, hit: attempts.append((offset, hit)))
-        resolved = next((offset for offset, hit in attempts if hit), None)
+        ok = clicking.click_verified(game, x, y, verify=verify, settle=settle, clock=clock,
+                                    radius=radius, tries=tries, step=step,
+                                    click=click, click_alt=click_alt, capture=capture,
+                                    park=park, move=move, precheck=precheck,
+                                    record=lambda offset, hit, method: attempts.append(
+                                        (offset, hit, method)))
+        resolved = next((attempt for attempt in attempts if attempt[1]), None)
         if resolved is None and precheck is not None and ok:
             resolved_text = "无需点击（已是目标状态）"
         elif resolved is None:
             resolved_text = "无（全部偏移未命中）"
         else:
-            resolved_text = f"({resolved[0]:+d},{resolved[1]:+d})"
+            resolved_text = f"({resolved[0][0]:+d},{resolved[0][1]:+d})（{resolved[2]}）"
         lines.append(f"- 点击 {describe}：客户区 ({x},{y}) → 屏幕 ({sx},{sy})；"
                      f"解析偏移：{resolved_text}；结果：{'成功' if ok else '失败'}")
         return ok, shot(tag)
@@ -143,12 +153,48 @@ def main() -> int:
     _, f = do("2-items", layout.tab_rect("items"), "物品", view_is("items"))
     lines.append(f"  - 结果视图：{view(f)}（期望 items）")
 
+    def fill_own_silver(text: str) -> None:
+        """The own confirm box is disabled until our side pays something: type a small amount."""
+        r = layout.silver_rect("own")
+        game.click(r.x + r.w - 6, r.y + r.h // 2)
+        time.sleep(0.2)
+        game.press_backspaces(8)
+        time.sleep(0.1)
+        game.type_digits(text)
+        game.move_to(*layout.park_point())
+        time.sleep(0.3)
+        lines.append(f"- 已在己方银两框填入 {text}（为让确认框可用）")
+
+    def clear_own_silver() -> None:
+        r = layout.silver_rect("own")
+        game.click(r.x + r.w - 6, r.y + r.h // 2)
+        time.sleep(0.2)
+        game.press_backspaces(8)
+        game.move_to(*layout.park_point())
+        time.sleep(0.3)
+        lines.append("- 已清空己方银两框")
+
+    fill_own_silver("1")
+
+    # Leave the silver edit box before the confirm phase: while it has keyboard focus the game can
+    # consume the first click elsewhere as "leave the box" instead of toggling the checkbox.
+    if game.window_ok():
+        game.click(*layout.neutral_point())
+        time.sleep(0.15)
+        game.move_to(*layout.park_point())
+        time.sleep(0.15)
+        lines.append("- 已在交易框内的中性位置点击一次，让银两输入框失去焦点")
+
     _, f = do("3-confirm", layout.checkbox_rect("own", "items"), "己方确认框",
-              checkbox_is("checked"), checkbox_precheck("checked"))
+              checkbox_is("checked"), checkbox_precheck("checked"),
+              radius=10, step=2, tries=20, settle=0.15)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 checked）")
     _, f = do("4-unconfirm", layout.checkbox_rect("own", "items"), "己方确认框（再点一次）",
-              checkbox_is("unchecked"), checkbox_precheck("unchecked"))
+              checkbox_is("unchecked"), checkbox_precheck("unchecked"),
+              radius=10, step=2, tries=20, settle=0.15)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 unchecked）")
+
+    clear_own_silver()
 
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"

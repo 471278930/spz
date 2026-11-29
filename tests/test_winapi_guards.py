@@ -26,6 +26,7 @@ def game(monkeypatch):
 @pytest.mark.parametrize("action", [
     lambda g: g.move_to(5, 5),
     lambda g: g.click(5, 5),
+    lambda g: g.click_alt(5, 5),
     lambda g: g.type_digits("123"),
     lambda g: g.press_backspaces(3),
 ])
@@ -93,6 +94,38 @@ def test_click_releases_button_when_window_lost_between_down_and_up(monkeypatch,
     assert len(sent) == 3  # move, mouse-down, release mouse-up
     released = sent[-1][0]
     assert released.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP
+
+
+def test_click_alt_moves_with_a_tuple_then_presses_and_releases(monkeypatch, game):
+    # SetCursorPos (pywin32 takes one tuple) then mouse_event down/up; only the one move is sent.
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    calls = []
+    monkeypatch.setattr(winapi.win32api, "SetCursorPos", lambda pos: calls.append(("set", pos)) or 1)
+    monkeypatch.setattr(winapi.win32api, "mouse_event",
+                        lambda flag, dx, dy, data, extra: calls.append(("mouse", flag)))
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
+    game.click_alt(5, 5)
+    assert calls[0] == ("set", (5, 5))  # a single (x, y) tuple, not two arguments
+    assert [call[1] for call in calls[1:]] == [
+        winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
+    assert game.last_click_offset == (0, 0)
+
+
+def test_click_alt_releases_the_button_when_the_window_leaves_between_down_and_up(monkeypatch, game):
+    answers = iter([True, True, False])  # ready, ready again before the down, then lost
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    calls = []
+    monkeypatch.setattr(winapi.win32api, "SetCursorPos", lambda pos: calls.append(("set", pos)) or 1)
+    monkeypatch.setattr(winapi.win32api, "mouse_event",
+                        lambda flag, dx, dy, data, extra: calls.append(("mouse", flag)))
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
+    with pytest.raises(GameWindowNotReady) as excinfo:
+        game.click_alt(5, 5)
+    assert "左键已松开" in str(excinfo.value)
+    assert [call[1] for call in calls if call[0] == "mouse"] == [
+        winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
 
 
 def test_client_rect_zero_raises(monkeypatch):

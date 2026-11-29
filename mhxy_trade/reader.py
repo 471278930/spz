@@ -48,9 +48,10 @@ class ReadError(Exception):
 # view-tab switch is one verified attempt: click, settle, capture and require the target view, with
 # the position retried at a few spiral offsets before the attempt counts as failed.  After the first
 # failed attempt one click on open ground (``warmup_point``) gives the window focus.  Four attempts
-# of at most ``VIEW_SWITCH_TRIES`` clicks keep the total tab clicks bounded (4 x 3 = 12).
+# of at most ``VIEW_SWITCH_TRIES`` clicks keep the total tab clicks bounded (4 x 2 = 8); the shared
+# helper alternates SendInput and SetCursorPos between attempts.
 VIEW_SWITCH_ATTEMPTS = 4
-VIEW_SWITCH_TRIES = 3
+VIEW_SWITCH_TRIES = 2
 # The game paints the whole dialog as a solid black rectangle while it redraws (observed on a view
 # switch).  An absent window is therefore sampled this many times, ``settle_s`` apart, before the
 # read is abandoned: the first frame that shows the window wins.
@@ -216,7 +217,8 @@ class TradeReader:
         for attempt in range(VIEW_SWITCH_ATTEMPTS):
             if click_verified(self.game, *point, verify=matches, settle=self.cfg.settle_s,
                               clock=self.clock, radius=12, tries=VIEW_SWITCH_TRIES,
-                              click=self._click_guarded, capture=self._capture_confirmed,
+                              click=self._click_guarded, click_alt=self._click_alt_guarded,
+                              capture=self._capture_confirmed,
                               park=self._park_move, move=self._move_guarded):
                 return verified[-1]
             if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
@@ -248,6 +250,13 @@ class TradeReader:
         """One click through the full input guard, without settling (the caller settles)."""
         self._guard_input()
         self.game.click(x, y)
+        self._require_window()
+        return True
+
+    def _click_alt_guarded(self, x: int, y: int) -> bool:
+        """One SetCursorPos + mouse_event click through the same input guard."""
+        self._guard_input()
+        self.game.click_alt(x, y)
         self._require_window()
         return True
 

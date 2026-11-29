@@ -1,5 +1,6 @@
-from mhxy_trade.clicking import (CLICK_SPIRAL_STEP, CLICK_SPACING_S, TRAVEL_S, click_verified,
-                                 ordered_offsets, spiral_offsets, within_radius)
+from mhxy_trade.clicking import (CLICK_SPIRAL_STEP, CLICK_SPACING_S, METHOD_SENDINPUT,
+                                 METHOD_SETCURSOR, TRAVEL_S, click_verified, ordered_offsets,
+                                 spiral_offsets, within_radius)
 from mhxy_trade.layout import park_point
 from tests.fakes import FakeClock
 
@@ -75,6 +76,47 @@ def test_a_refused_guard_stops_without_further_clicks():
     assert not click_verified(game, 100, 100, verify=lambda p: True, settle=0, clock=clock,
                               tries=5, click=click)
     assert refused["n"] == 1 and game.clicks == []
+
+
+# ---- alternate input methods ------------------------------------------------------------------------------------
+class _SendInputRejected:
+    """Rejects every SendInput click but accepts the alternate channel at one offset."""
+
+    def __init__(self, alt_hits: tuple[int, int]) -> None:
+        self.alt_hits = alt_hits
+        self.calls: list[tuple] = []
+        self.checked = False
+        self.click_bias = (0, 0)
+
+    def move_to(self, x: int, y: int) -> None:
+        self.calls.append(("move", x, y))
+
+    def click(self, x: int, y: int) -> None:
+        self.calls.append(("click", x, y))  # SendInput is never accepted by this fake
+
+    def click_alt(self, x: int, y: int) -> None:
+        self.calls.append(("click_alt", x, y))
+        if (x - 100, y - 100) == self.alt_hits:
+            self.checked = True
+
+    def capture(self) -> bool:
+        self.calls.append(("capture",))
+        return self.checked
+
+
+def test_input_methods_alternate_and_click_alt_rescues_a_rejected_sendinput():
+    # Attempt 0 (SendInput at the centre) is rejected; attempt 1 uses SetCursorPos at the first
+    # spiral offset and hits.  The recorded actions must show the alternation, and the recorded
+    # attempt diagnostics must name each method.
+    game = _SendInputRejected((4, 0))
+    recorded: list[tuple[tuple[int, int], bool, str]] = []
+    assert click_verified(game, 100, 100, verify=lambda checked: checked, settle=0, clock=FakeClock(),
+                          radius=12, tries=4,
+                          record=lambda offset, hit, method: recorded.append((offset, hit, method)))
+    assert game.checked
+    assert [call for call in game.calls if call[0] in ("click", "click_alt")] == [
+        ("click", 100, 100), ("click_alt", 104, 100)]
+    assert recorded == [((0, 0), False, METHOD_SENDINPUT), ((4, 0), True, METHOD_SETCURSOR)]
 
 
 # ---- fresh pointer travel per attempt ---------------------------------------------------------------------------

@@ -66,7 +66,8 @@ class ScriptedGame:
                  swallow_trade_clicks: int = 0,
                  swallow_own_confirm_clicks: int = 0,
                  tab_hot_offset: tuple[int, int] | None = None,
-                 own_confirm_hot_offset: tuple[int, int] | None = None) -> None:
+                 own_confirm_hot_offset: tuple[int, int] | None = None,
+                 require_defocus_for_checkbox: bool = False) -> None:
         if after_trade not in ("gone", "popup", "same", "disabled"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -103,6 +104,10 @@ class ScriptedGame:
         # verified-click spiral must discover); None means the exact centre works.
         self.tab_hot_offset = tab_hot_offset
         self.own_confirm_hot_offset = own_confirm_hot_offset
+        # Model the live defocus problem: while the silver edit box has keyboard focus the next
+        # click elsewhere only leaves the box.  A neutral click on the dialog clears that focus.
+        self.require_defocus_for_checkbox = require_defocus_for_checkbox
+        self._edit_focused = False
         self._own_confirmed = False
         self._captures_since_own_confirm = 0
         self._popup_active = False
@@ -300,6 +305,9 @@ class ScriptedGame:
     def click(self, x: int, y: int) -> None:
         self._record(("click", x, y))
         self._set_mouse(x, y)
+        was_focused = self._edit_focused
+        # Clicking into the silver edit box focuses it; clicking anywhere else leaves it.
+        self._edit_focused = _in_rect(silver_rect("own"), x, y)
         tab = self._tab_at(x, y)
         if tab is not None:
             if self._swallow_tab_clicks > 0:
@@ -311,13 +319,17 @@ class ScriptedGame:
                     return  # this position misses the tab
             self._view = tab
         elif _in_rect(checkbox_rect("own", "items"), x, y):
-            self._own_checkbox_clicked(x, y)
+            self._own_checkbox_clicked(x, y, was_focused)
         elif _in_rect(cancel_button_rect(), x, y):
             self._close_window()
         elif _in_rect(trade_button_rect(), x, y):
             self._trade_clicked()
         else:
             self.stray_clicks.append((x, y))
+
+    def click_alt(self, x: int, y: int) -> None:
+        """The alternate input channel behaves exactly like ``click`` for the scripted game."""
+        self.click(x, y)
 
     def _tab_at(self, x: int, y: int) -> View | None:
         for view in ("items", "summons"):
@@ -327,6 +339,7 @@ class ScriptedGame:
 
     def type_digits(self, text: str) -> None:
         self._record(("type", text))
+        self._edit_focused = True  # typing keeps the edit box focused until something else is clicked
         shown = self._corrupted(text) if self.corrupt_typing else text
         # The real edit box appends: typing again after a previous amount produces its
         # concatenation, which is exactly the dangerous behaviour tests must be able to catch.
@@ -375,9 +388,11 @@ class ScriptedGame:
             return
         self._close_window()
 
-    def _own_checkbox_clicked(self, x: int, y: int) -> None:
+    def _own_checkbox_clicked(self, x: int, y: int, was_edit_focused: bool = False) -> None:
         if not self.checkbox_sticks:
             return
+        if self.require_defocus_for_checkbox and was_edit_focused:
+            return  # this click only left the silver edit box; it did not reach the box
         if self._swallow_own_confirm_clicks > 0:
             self._swallow_own_confirm_clicks -= 1
             return

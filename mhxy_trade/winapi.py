@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Callable, Literal, Protocol
 
 import numpy as np
+import win32api
+import win32con
 from PIL import ImageGrab
 
 from .model import Clock, Image, Rect
@@ -418,6 +420,39 @@ class LiveGame:
                 "游戏窗口在按下与松开鼠标左键之间离开了最前；"
                 "左键已松开，未再发送任何输入")
         _send(_mouse(_MOUSEEVENTF_LEFTUP))
+
+    def click_alt(self, x: int, y: int) -> None:
+        """Click the same client point through the alternate input channel.
+
+        ``SetCursorPos`` positions the OS cursor (pywin32 takes one ``(x, y)`` tuple), then
+        ``mouse_event`` presses and releases the left button -- the same sequence the input probe
+        found also switches the trade view.  ``click`` (SendInput) is left unchanged; the verified
+        click alternates the two because the game does not swallow both in the same way.  The
+        readiness checks are the same as ``click``: before moving, before pressing, and between the
+        press and the release (a window lost then still releases the button before failing closed).
+        The residual cursor position is kept in ``last_click_offset`` for diagnostics.
+        """
+        self._require_ready()
+        c = self._client()
+        target = (c.x + x, c.y + y)
+        win32api.SetCursorPos(target)
+        time.sleep(0.05)
+        actual = _get_cursor_pos()
+        if actual is None:
+            self.last_click_offset = (0, 0)
+        else:
+            self.last_click_offset = (actual[0] - target[0], actual[1] - target[1])
+        # Re-check between the move and the button-down: the window may have left the foreground.
+        self._require_ready()
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        time.sleep(0.05)
+        if not self.window_ok():
+            # Never leave the left button held: release it first, then fail closed.
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            raise GameWindowNotReady(
+                "游戏窗口在按下与松开鼠标左键之间离开了最前；"
+                "左键已松开，未再发送任何输入")
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
     def type_digits(self, text: str) -> None:
         self.validate_digits(text)

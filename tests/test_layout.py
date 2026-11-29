@@ -174,6 +174,36 @@ def test_warmup_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
     assert tuple(int(c) for c in f1[y, x]) == (102, 147, 50)
 
 
+def test_neutral_point_is_static_and_clear_of_every_control(fixture_frame):
+    # The defocus click must land on a static, non-interactive spot inside the trade dialog, clear
+    # of every control (including the tooltip search rectangles) so it can never hit anything.
+    x, y = layout.neutral_point()
+    dialog = dialog_rect()
+    assert dialog.x <= x < dialog.x + dialog.w and dialog.y <= y < dialog.y + dialog.h
+    rects: list[tuple[str, Rect]] = [("trade", trade_button_rect()),
+                                     ("cancel", cancel_button_rect())]
+    for view in ("items", "summons"):
+        rects.append((f"tab {view}", tab_rect(view)))
+        rects.append((f"probe {view}", view_probe_rect(view)))
+        for side in ("own", "other"):
+            rects.append((f"silver {side}", silver_rect(side)))
+            rects.append((f"checkbox {side} {view}", checkbox_rect(side, view)))
+            for i in range(3):
+                rects.append((f"slot {side} {i}", slot_rect(side, i)))
+                rects.append((f"qty {side} {i}", qty_rect(side, i)))
+    for i in range(3):
+        rects.append((f"tooltip search {i}", tooltip_search_rect(i)))
+    for name, rect in rects:
+        assert not (rect.x <= x < rect.x + rect.w and rect.y <= y < rect.y + rect.h), name
+    # Fixture 01 and the other items-view fixtures show the same plain dialog background there.
+    base = fixture_frame(1)
+    for n in (2, 3, 4, 5):
+        assert np.array_equal(base[y - 2:y + 3, x - 2:x + 3],
+                              fixture_frame(n)[y - 2:y + 3, x - 2:x + 3]), n
+    patch = base[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3)
+    assert len(np.unique(patch, axis=0)) <= 4  # a flat, unchanging dialog surface, not a control
+
+
 def test_tooltip_search_rect_covers_every_observed_tooltip():
     for slot, observed in enumerate(OBSERVED_TOOLTIPS):
         search = tooltip_search_rect(slot)
