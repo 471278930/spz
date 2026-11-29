@@ -55,7 +55,7 @@ def one_item_trade(tmp_path, fixture_frame):
 
     def make(*, after_trade="gone", corrupt_typing=False, checkbox_sticks=True,
              other_confirms=True, vanish_after_type=False, popup_after_type=False, window_ok=True,
-             lose_window_after_type=False,
+             lose_window_after_type=False, unreadable_after_type=False,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -79,6 +79,7 @@ def one_item_trade(tmp_path, fixture_frame):
             popup_after_type=popup_after_type,
             window_ok_flag=window_ok,
             lose_window_after_type=lose_window_after_type,
+            unreadable_after_type=unreadable_after_type,
             gone_frame=closed_frame(fixture_frame(4)),
             popup_frame=popup_overlay(fixture_frame(4)),
         )
@@ -201,6 +202,45 @@ def test_silver_readback_mismatch_cancels_without_confirming(one_item_trade):
 def test_checkbox_not_sticking_cancels(one_item_trade):
     s = one_item_trade(checkbox_sticks=False); out = s.runner(mode="auto").run_once()
     assert out.kind == "rejected" and s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+
+
+def test_silver_mismatch_reports_per_poll_evidence_and_saves_frame(one_item_trade, tmp_path):
+    # The box is permanently unreadable after typing: the rejection must name every poll's result,
+    # the expected total and the poll count, and keep the last frame as evidence.
+    s = one_item_trade(unreadable_after_type=True)
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "rejected" and out.reasons[0] == "SILVER_MISMATCH"
+    assert ("click", *center(checkbox_rect("own", "items"))) not in s.game.actions
+    detail = out.reasons[1]
+    assert "读回：" in detail and "期望 100" in detail
+    observed = detail.split("读回：", 1)[1].split("，期望", 1)[0].split(", ")
+    assert observed and set(observed) == {"unreadable"}
+    assert f"共 {len(observed)} 次轮询" in detail
+    dumps = list((tmp_path / "logs" / "diag").glob("silver-mismatch-*.png"))
+    assert len(dumps) == 1 and str(dumps[0]) in detail
+
+
+def test_checkbox_mismatch_reports_per_poll_evidence_and_saves_frame(one_item_trade, tmp_path):
+    # The tick never sticks: the rejection details each poll's observed state and saves the frame.
+    s = one_item_trade(checkbox_sticks=False)
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
+    detail = out.reasons[1]
+    assert "勾选状态：" in detail
+    observed = detail.split("勾选状态：", 1)[1].split("，共", 1)[0].split(", ")
+    assert observed and set(observed) == {"unchecked"}
+    assert f"共 {len(observed)} 次轮询" in detail
+    dumps = list((tmp_path / "logs" / "diag").glob("checkbox-mismatch-*.png"))
+    assert len(dumps) == 1 and str(dumps[0]) in detail
+
+
+def test_successful_fill_saves_no_diagnostics(one_item_trade, tmp_path):
+    s = one_item_trade()
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    assert s.runner(mode="fill").run_once().kind == "filled"
+    assert not (tmp_path / "logs" / "diag").exists()
 
 
 def test_other_never_confirms_times_out(one_item_trade):

@@ -54,7 +54,7 @@ class ScriptedGame:
                  after_trade: str = "gone", corrupt_typing: bool = False,
                  checkbox_sticks: bool = True, vanish_after_type: bool = False,
                  popup_after_type: bool = False, window_ok_flag: bool = True,
-                 lose_window_after_type: bool = False,
+                 lose_window_after_type: bool = False, unreadable_after_type: bool = False,
                  gone_frame: Image | None = None, popup_frame: Image | None = None) -> None:
         if after_trade not in ("gone", "popup", "same"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
@@ -70,6 +70,9 @@ class ScriptedGame:
         self.popup_after_type = popup_after_type    # an unknown popup appears right after typing
         self.window_ok_flag = window_ok_flag  # False: the game window is gone
         self.lose_window_after_type = lose_window_after_type  # game window lost mid-trade
+        # Typing succeeds visibly but the box paints something no enrolled glyph matches, so the
+        # runner's read-back is permanently "unreadable" (models the live SILVER_MISMATCH).
+        self.unreadable_after_type = unreadable_after_type
         self.gone_frame = gone_frame          # the closed-window frame (else derived from the items frame)
         self.popup_frame = popup_frame        # the unknown-popup frame (else derived from the items frame)
         # A rect the mouse cursor obstructs while the cursor is inside it (models the real cursor
@@ -279,6 +282,8 @@ class ScriptedGame:
         # The real edit box appends: typing again after a previous amount produces its
         # concatenation, which is exactly the dangerous behaviour tests must be able to catch.
         self._paint_own_silver(shown)
+        if self.unreadable_after_type:
+            self._make_own_silver_unreadable()
         if self.popup_after_type:
             self._frames["items"] = self._popup_image()
         if self.lose_window_after_type:
@@ -394,6 +399,15 @@ class ScriptedGame:
     def _paint_own_silver(self, text: str) -> None:
         """Append typed digits to what the box already shows (the real edit box may append)."""
         self._render_own_silver(self._own_silver_text + text)
+
+    def _make_own_silver_unreadable(self) -> None:
+        """Overwrite the box interior with a solid block no enrolled glyph can match."""
+        frame = self._frames["items"].copy()
+        box = silver_rect("own")
+        x = box.x + _SILVER_MARGIN_X + _FIRST_GLYPH_X
+        y = box.y + _SILVER_MARGIN_Y + _FIRST_GLYPH_Y
+        frame[y:y + 10, x:x + 30] = (255, 255, 255)
+        self._frames["items"] = frame
 
     def _render_own_silver(self, text: str) -> None:
         if self._frames["items"] is None:

@@ -1344,3 +1344,33 @@ $ python -m pytest tests/test_digits.py -q
 ### 说明
 
 - 未新增依赖；测试不接触真实窗口/输入。
+
+## Silver read-back diagnostics
+
+实盘一次 fill 运行中，己方银两框已正确填入 500（截图与后续读取均为 500），但输入后的回读在
+`step_timeout_s` 内始终未匹配，最终以 `SILVER_MISMATCH` 拒绝，且没有留下逐次轮询的证据。
+
+### 变更
+
+- `mhxy_trade/runner.py`：`_verify_silver` 每次轮询记录 `read_number` 的 `(kind, value)`；超时仍未
+  匹配时把最后一张帧保存到 `log_dir/diag/silver-mismatch-<时间戳>.png`（与 reader 相同的目录约定），
+  并在 `SILVER_MISMATCH` 之后的第二个原因里给出紧凑中文详情：读回序列、期望总额、轮询次数与截图
+  路径。`_verify_checkbox` 同样记录每次轮询的勾选状态与轮询次数，超时保存
+  `checkbox-mismatch-<时间戳>.png` 并附在 `CHECKBOX_NOT_CHECKED` 之后。两者都先做受保护的取消
+  点击，只有确认可以返回该原因时才保存证据；保存失败只显示「截图保存失败」，不掩盖原始失败。
+- `tests/fakes.py`：`ScriptedGame` 新增 `unreadable_after_type`，输入成功后把己方银两框涂成任何
+  字模都无法匹配的实心块，模拟始终 `unreadable` 的回读。
+- `tests/test_runner.py`：新增三条测试：银两始终不可读时原因包含 `SILVER_MISMATCH`、期望 100、
+  轮询次数与 `unreadable` 序列，且诊断文件存在；确认框不粘时同样断言 `CHECKBOX_NOT_CHECKED` 的
+  逐次 `unchecked` 序列与 `checkbox-mismatch-*.png`；正常 fill 成功时不生成任何诊断文件。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_runner.py -q
+45 passed in 11.73s
+```
+```text
+$ python -m pytest -q
+481 passed in 31.42s
+```

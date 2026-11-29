@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Literal, Protocol
 
 from .config import Config
 from .decision import decide
 from .digits import read_number
+from .imaging import save_png
 from .layout import cancel_button_rect, checkbox_rect, park_point, silver_rect, trade_button_rect
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
@@ -212,44 +215,68 @@ class TradeRunner:
         return self._finish("rejected", reasons, None, None)
 
     def _verify_silver(self, total: int, reading: TradeReading) -> TradeOutcome | None:
-        """Poll the own silver box until it reads ``total``; cancel (reject) on timeout."""
+        """Poll the own silver box until it reads ``total``; cancel (reject) on timeout.
+
+        Every poll's ``(kind, value)`` is kept so a mismatch can report exactly what the box showed
+        (design: per-poll evidence).  On timeout the last poll's frame is saved to ``log_dir/diag``
+        and its path is part of the Chinese detail; a failed save must not mask the mismatch abort.
+        """
         deadline = self.clock.now() + self.cfg.step_timeout_s
+        observed: list[str] = []
+        last_frame: Image | None = None
         while True:
             if self.stop.is_set():
                 return self._finish("aborted", ("STOPPED",), None, reading)
             if not self.game.window_ok():
                 return self._finish("aborted", ("WINDOW_LOST",), None, reading)
             frame = self._capture()
+            last_frame = frame
             if not trade_window_present(frame):
                 return self._finish("aborted", ("NO_WINDOW",), None, reading)
             read = read_number(silver_rect("own").crop(frame), "silver", self.store)
+            observed.append(f"{read.kind} {read.value}" if read.kind == "number" else read.kind)
             if read.kind == "number" and read.value == total:
                 return None
             if self.clock.now() >= deadline:
                 failed = self._guarded_cancel(reading)
                 if failed is not None:
                     return failed
-                return self._finish("rejected", ("SILVER_MISMATCH",), None, reading)
+                assert last_frame is not None  # a poll always captures before the deadline check
+                path = self._save_diag_frame(last_frame, "silver-mismatch")
+                detail = self._diag_detail("读回", observed, (f"期望 {total}",), path)
+                return self._finish("rejected", ("SILVER_MISMATCH", detail), None, reading)
             self.clock.sleep(self._poll())
 
     def _verify_checkbox(self, reading: TradeReading) -> TradeOutcome | None:
-        """Poll the own confirm box until it is evidently ticked; cancel (reject) on timeout."""
+        """Poll the own confirm box until it is evidently ticked; cancel (reject) on timeout.
+
+        The observed states and poll count go into the rejection detail, with the last frame saved
+        to ``log_dir/diag`` as evidence (see ``_verify_silver``).
+        """
         deadline = self.clock.now() + self.cfg.step_timeout_s
+        observed: list[str] = []
+        last_frame: Image | None = None
         while True:
             if self.stop.is_set():
                 return self._finish("aborted", ("STOPPED",), None, reading)
             if not self.game.window_ok():
                 return self._finish("aborted", ("WINDOW_LOST",), None, reading)
             frame = self._capture()
+            last_frame = frame
             if not trade_window_present(frame):
                 return self._finish("aborted", ("NO_WINDOW",), None, reading)
-            if checkbox_state(frame, "own", "items") == "checked":
+            state = checkbox_state(frame, "own", "items")
+            observed.append(state)
+            if state == "checked":
                 return None
             if self.clock.now() >= deadline:
                 failed = self._guarded_cancel(reading)
                 if failed is not None:
                     return failed
-                return self._finish("rejected", ("CHECKBOX_NOT_CHECKED",), None, reading)
+                assert last_frame is not None  # a poll always captures before the deadline check
+                path = self._save_diag_frame(last_frame, "checkbox-mismatch")
+                detail = self._diag_detail("勾选状态", observed, (), path)
+                return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
             self.clock.sleep(self._poll())
 
     def _finalize(self, total: int, reading: TradeReading) -> TradeOutcome:
@@ -337,6 +364,32 @@ class TradeRunner:
         frame = self.game.capture()
         self._last_frame = frame
         return frame
+
+    def _save_diag_frame(self, frame: Image, prefix: str) -> Path | None:
+        """Save a diagnostic frame under ``log_dir/diag`` like the reader does; None when not saved.
+
+        A diagnostic write must never change the safe abort, so any failure (permissions, disk) is
+        swallowed and only reported as a missing path in the rejection detail.
+        """
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        diag_dir = Path(self.cfg.log_dir) / "diag"
+        path = diag_dir / f"{prefix}-{stamp}.png"
+        try:
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            save_png(frame, path)
+        except Exception:  # noqa: BLE001 - the diagnostic must never mask the real failure
+            return None
+        return path
+
+    @staticmethod
+    def _diag_detail(label: str, observed: list[str], extras: tuple[str, ...],
+                     path: Path | None) -> str:
+        """Compact Chinese evidence: observed sequence, extras, poll count and saved screenshot."""
+        parts = [f"{label}：{', '.join(observed) if observed else '无'}"]
+        parts.extend(extras)
+        parts.append(f"共 {len(observed)} 次轮询")
+        parts.append(f"截图 {path}" if path is not None else "截图保存失败")
+        return "，".join(parts)
 
     def _input_problem(self) -> tuple[str | None, Image | None]:
         """Fresh proof that input is safe *right now*; ``(None, frame)`` means go.
