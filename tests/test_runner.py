@@ -155,6 +155,35 @@ class _ClockStop:
         self._set = True
 
 
+def _record_trade_click_time(scenario, key="t"):
+    """Wrap the fake's click so the clock time of the first 交易 click is recorded in ``key``."""
+    marker = {key: None}
+    real_click = scenario.game.click
+
+    def click(x, y):
+        if marker[key] is None and in_rect(trade_button_rect(), (x, y)):
+            marker[key] = scenario.clock.now()
+        real_click(x, y)
+
+    scenario.game.click = click
+    return marker
+
+
+class _StopAfterTradeClick:
+    """A stop event that trips ``delay`` seconds after the first 交易 click."""
+
+    def __init__(self, clock, marker, delay):
+        self.clock = clock
+        self.marker = marker
+        self.delay = delay
+
+    def is_set(self):
+        return self.marker["t"] is not None and self.clock.now() >= self.marker["t"] + self.delay
+
+    def set(self):
+        pass
+
+
 class _ForegroundAfter:
     """Wraps a ScriptedGame: window_ok() turns True only after `ready_after` polls (None: never)."""
 
@@ -230,8 +259,9 @@ def test_swallowed_trade_click_is_retried_until_the_window_closes(one_item_trade
 
 
 def test_trade_click_retries_stop_after_three_attempts(one_item_trade):
-    # The window never closes and the button stays enabled: the runner tries three offsets, then falls
-    # back to the existing timeout/cancel path.  It never sends a fourth 交易 click.
+    # The window never closes and the button stays enabled: the runner tries three offsets, then waits
+    # the full finalize timeout before falling back to the existing cancel path.  It never sends a
+    # fourth 交易 click.
     s = one_item_trade(after_trade="same")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled"
@@ -239,6 +269,35 @@ def test_trade_click_retries_stop_after_three_attempts(one_item_trade):
                     if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
     assert len(trade_clicks) == 3
     assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+
+
+def test_slow_counterparty_after_the_trade_click_is_not_cancelled(one_item_trade):
+    # Our 交易 click lands, the button greys out, and the other side takes 25 s to click theirs.  The
+    # runner must give it the full finalize timeout: one click, then completed, never 取消.
+    s = one_item_trade(after_trade="disabled")
+    s.cfg = replace(s.cfg, step_timeout_s=1, finalize_timeout_s=40, settle_s=0.05)
+    marker = _record_trade_click_time(s)
+    s.game.close_trade_window_when(
+        lambda g: marker["t"] is not None and s.clock.now() - marker["t"] >= 25)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    trade_clicks = [a for a in s.game.actions
+                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
+    assert len(trade_clicks) == 1
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+
+
+def test_stop_during_the_final_counterparty_wait_aborts_without_cancelling(one_item_trade):
+    s = one_item_trade(after_trade="disabled")
+    s.cfg = replace(s.cfg, step_timeout_s=1, finalize_timeout_s=40, settle_s=0.05)
+    marker = _record_trade_click_time(s)
+    s.stop = _StopAfterTradeClick(s.clock, marker, delay=1.5)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("STOPPED",)
+    trade_clicks = [a for a in s.game.actions
+                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
+    assert len(trade_clicks) == 1
+    assert ("click", *center(cancel_button_rect())) not in s.game.actions
 
 
 def test_swallowed_checkbox_click_is_retried_and_succeeds_with_two_clicks(one_item_trade):

@@ -1579,3 +1579,49 @@ $ python -m pytest -q
 - 需要现场复验：真实运行时观察 `LiveGame.last_click_offset`（可临时打印），确认游戏偏移是否近似
   加性；若是，校正后残差应收敛到 2 px 内。若游戏偏移不是加性（每次命令被固定挪到同一位置），
   3 次校正后仍会偏，此时 > 6 px 的点击会以中文 `CursorWarpError` 拒绝，需再测量偏移规律。
+
+## Finalize wait semantics
+
+评审指出上一版 `_finalize` 改变了交易点击后的等待语义：原实现会等完整 `finalize_timeout_s`
+（默认 30 秒）再取消，而当时每个偏移只等 `step_timeout_s`，3 个偏移后约 15 秒即取消——慢一点的
+对手方会被误取消，即使我们的点击已经成功。
+
+### 变更（`mhxy_trade/runner.py::_finalize`）
+
+- 点击前仍要求交易按钮为 `enabled`（灰显/未知绝不点击），偏移仍来自 `clicking.spiral_offsets`，
+  且永远避开取消按钮中心 8 px。
+- 每次交易点击后先轮询 `step_timeout_s`（`settle_s` 间隔，尊重 `stop` 与 `window_ok`）：
+  - 窗口关闭 → `completed`；
+  - 仍开着且按钮**仍为 `enabled`**（什么都没变，点击大概率被吞）→ 只有在还有下一个偏移时才重试；
+  - 按钮变为 `disabled`/`unknown`（说明我们的确认已登记，正在等对手方）→ **不再点击**，直接进入最终等待。
+- 最后一次（或按钮状态改变后的）交易点击后，最多等待 `cfg.finalize_timeout_s`（不再只等
+  `step_timeout_s`）让窗口关闭；超时后才走原有路径：重新截图 → 仍是交易窗口则受保护的 `取消` 并
+  返回 `cancelled`（`FINALIZE_TIMEOUT`）；无法识别视图则 `stop` + `aborted`（`UNKNOWN_SCREEN`）。
+- 最终等待期间同样检查 `stop`（`STOPPED`，不再发送任何点击）与游戏窗口（`WINDOW_LOST`）。
+- 其余守卫、诊断、光标偏移补偿与 `click_verified`（视图标签、己方确认框）保持不变。
+
+### 测试（假对象，无真实窗口/输入）
+
+- `tests/fakes.py`：`after_trade="disabled"` 模拟我方交易点击成功后按钮变灰、窗口继续等待对手方；
+  新交易入队时清除该状态。
+- `tests/test_runner.py`
+  - `test_slow_counterparty_after_the_trade_click_is_not_cancelled`：按钮变灰后对手方在第 25 秒关窗，
+    `finalize_timeout_s=40` → `completed`，恰好 1 次交易点击，绝无取消点击。
+  - `test_stop_during_the_final_counterparty_wait_aborts_without_cancelling`：按钮变灰后最终等待期间
+    触发停止热键 → `aborted`（`STOPPED`），1 次交易点击，无取消点击。
+  - `test_swallowed_trade_click_is_retried_until_the_window_closes`：第一次被吞、第二次命中关窗 →
+    2 次交易点击并 `completed`。
+  - `test_trade_click_retries_stop_after_three_attempts`：窗口始终开着且按钮始终可用 → 3 个偏移后
+    等满最终超时，再取消并 `cancelled`，绝不发第 4 次交易点击。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_runner.py tests/test_clicking.py tests/test_reader.py tests/test_winapi_guards.py tests/test_cli.py -q
+174 passed in 27.89s
+```
+
+```text
+$ python -m pytest -q
+514 passed in 38.10s
+```

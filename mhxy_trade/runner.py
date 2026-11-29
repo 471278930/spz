@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .clicking import click_verified, within_radius
+from .clicking import click_verified, spiral_offsets, within_radius
 from .config import Config
 from .decision import decide
 from .digits import read_number
@@ -318,70 +318,88 @@ class TradeRunner:
         return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
 
     def _finalize(self, total: int, reading: TradeReading) -> TradeOutcome:
-        """Auto mode: wait until 交易 is enabled, then verified-click it until the window closes.
+        """Auto mode: wait until 交易 is enabled, click it, and wait out the counterparty.
 
         The button is grey until both sides have confirmed; clicking it then does nothing.  Polling its
         exact state before every click (and never clicking while it is grey/unknown) prevents the
-        "click did not land" failures operators saw.  After each click the window is polled up to
-        ``step_timeout_s`` (not the full finalize timeout); while it stays open the next spiral offset
-        (up to ``TRADE_BUTTON_CLICK_ATTEMPTS``) gets the click, but never within 8 px of the 取消
-        button's centre, so a retry can never cancel the trade by accident.  A window that outlives
-        every offset falls back to the existing timeout/cancel path.
+        "click did not land" failures operators saw.
+
+        A click is not retried blindly.  After each click the window is polled for ``step_timeout_s``:
+        only if it is still open *and* the button still reads ``enabled`` (nothing changed, so the
+        click was probably swallowed) does the next spiral offset get a click.  If the button changed
+        state (e.g. it greys out when our confirmation registers), the trade is simply waiting for the
+        other side, so no more clicks are sent.  After the last contemplated click the window is given
+        the full ``finalize_timeout_s`` to close (a slow counterparty is legitimate), polling every
+        ``settle_s`` and honouring the stop event and the game window.  Only when that final wait times
+        out does the existing timeout/cancel path run.  A spiral offset is never within 8 px of the
+        取消 button's centre.
         """
         not_ready = self._wait_trade_button_enabled(reading)
         if not_ready is not None:
             return not_ready
 
+        centre_x, centre_y = trade_button_rect().center()
         cancel_centre = cancel_button_rect().center()
-        last: dict[str, object] = {"frame": None, "outcome": None}
+        points: list[tuple[int, int]] = []
+        for dx, dy in spiral_offsets(5):
+            point = (centre_x + dx, centre_y + dy)
+            if within_radius(point, cancel_centre, 8):
+                continue
+            points.append(point)
+            if len(points) >= TRADE_BUTTON_CLICK_ATTEMPTS:
+                break
 
-        def click(px: int, py: int) -> bool:
-            reason, frame = self._input_problem()
-            self._guard_reason, self._guard_frame = reason, frame
-            if reason is not None:
-                last["outcome"] = self._input_failure(reading, reason=reason, frame=frame)
-                return False
-            if trade_button_state(frame) != "enabled":
-                # The button turned grey/unknown (popup, redraw, other side changed): never click.
-                last["frame"] = frame
-                last["outcome"] = self._after_finalize_timeout(frame, total, reading)
-                return False
-            self.game.click(px, py)
-            return True
+        last: dict[str, object] = {"frame": None, "outcome": None}
 
         def capture() -> Image:
             frame = self._capture()
             last["frame"] = frame
             return frame
 
-        def verify_closed(frame: Image) -> bool:
-            deadline = self.clock.now() + self.cfg.step_timeout_s
+        def poll(deadline: float) -> str:
+            """Poll until the window closes, stop/window loss, or ``deadline``; returns a status."""
             while True:
                 if self.stop.is_set():
                     last["outcome"] = self._finish("aborted", ("STOPPED",), None, reading)
-                    return True
+                    return "stop"
                 if not self.game.window_ok():
                     last["outcome"] = self._finish("aborted", ("WINDOW_LOST",), None, reading)
-                    return True
+                    return "stop"
                 frame = capture()
                 if not trade_window_present(frame):
                     last["outcome"] = self._finish("completed", (), total, reading)
-                    return True
+                    return "closed"
                 if self.clock.now() >= deadline:
-                    return False
+                    return "timeout"
                 self.clock.sleep(self._poll())
 
-        click_verified(self.game, *trade_button_rect().center(), verify=verify_closed,
-                       settle=self.cfg.settle_s, clock=self.clock,
-                       tries=TRADE_BUTTON_CLICK_ATTEMPTS, click=click, capture=capture,
-                       avoid=lambda px, py: within_radius((px, py), cancel_centre, 8))
-        outcome = last["outcome"]
-        if outcome is not None:
-            return outcome  # type: ignore[return-value]
-        frame = last["frame"]
-        if frame is None:  # pragma: no cover - every sent click captures before it can finish
-            return self._input_failure(reading)
-        return self._after_finalize_timeout(frame, total, reading)  # type: ignore[arg-type]
+        def after_final_timeout() -> TradeOutcome:
+            # Re-capture before deciding: still a trade window -> guarded 取消; unknown screen -> stop.
+            return self._after_finalize_timeout(self._capture(), total, reading)
+
+        for index, (px, py) in enumerate(points):
+            reason, frame = self._input_problem()
+            self._guard_reason, self._guard_frame = reason, frame
+            if reason is not None:
+                return self._input_failure(reading, reason=reason, frame=frame)
+            if trade_button_state(frame) != "enabled":
+                # The button turned grey/unknown (popup, redraw, other side changed): never click.
+                last["frame"] = frame
+                return self._after_finalize_timeout(frame, total, reading)
+            self.game.click(px, py)
+            clicked_at = self.clock.now()
+            if poll(clicked_at + self.cfg.step_timeout_s) != "timeout":
+                return last["outcome"]  # type: ignore[return-value]
+            still_enabled = (last["frame"] is not None
+                             and trade_button_state(last["frame"]) == "enabled")  # type: ignore[arg-type]
+            if index + 1 < len(points) and still_enabled:
+                continue  # "nothing changed": the click was swallowed, try the next offset
+            # Either this was the last contemplated click, or the button changed (slow opponent):
+            # give the window the full finalize timeout before the timeout/cancel path.
+            if poll(clicked_at + self.cfg.finalize_timeout_s) != "timeout":
+                return last["outcome"]  # type: ignore[return-value]
+            return after_final_timeout()
+        return after_final_timeout()
 
     def _wait_trade_button_enabled(self, reading: TradeReading) -> TradeOutcome | None:
         """Poll 交易 until it is exactly ``enabled``; cancel without any click on timeout.

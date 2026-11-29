@@ -67,7 +67,7 @@ class ScriptedGame:
                  swallow_own_confirm_clicks: int = 0,
                  tab_hot_offset: tuple[int, int] | None = None,
                  own_confirm_hot_offset: tuple[int, int] | None = None) -> None:
-        if after_trade not in ("gone", "popup", "same"):
+        if after_trade not in ("gone", "popup", "same", "disabled"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
         self.calls: list[tuple] = []          # every Game call, including capture/window_ok
@@ -106,6 +106,7 @@ class ScriptedGame:
         self._own_confirmed = False
         self._captures_since_own_confirm = 0
         self._popup_active = False
+        self._trade_pending = False          # after_trade == "disabled": window waits, button greys out
         self._frames: dict[View, Image | None] = {"items": None, "summons": None}
         self._view: View = "items"
         self._hover: dict[int, Image] = {}
@@ -261,6 +262,7 @@ class ScriptedGame:
                 self._own_confirmed = False
                 self._captures_since_own_confirm = 0
                 self._popup_active = False
+                self._trade_pending = False
                 self.trades_presented += 1
         if not self._gone:
             if self._close_when is not None and self._close_when(self):
@@ -363,6 +365,10 @@ class ScriptedGame:
             return
         if self.after_trade == "same":
             return
+        if self.after_trade == "disabled":
+            # Our 交易 registered: the button greys out and the window waits for the other side.
+            self._trade_pending = True
+            return
         if self.after_trade == "popup":
             self._frames["items"] = self._popup_image()
             self._popup_active = True
@@ -395,7 +401,8 @@ class ScriptedGame:
         """Paint the real 交易 button state: grey until our confirm is ticked (and any fake delay elapsed)."""
         if self._popup_active:
             return
-        enabled = (self._own_confirmed and not self.trade_button_never_enables
+        enabled = (self._own_confirmed and not self._trade_pending
+                   and not self.trade_button_never_enables
                    and self._captures_since_own_confirm >= self.trade_button_enable_after_captures)
         assets = load_assets()
         paste(frame, trade_button_rect(),
