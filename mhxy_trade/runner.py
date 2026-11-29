@@ -47,6 +47,10 @@ TRADE_BUTTON_CLICK_ATTEMPTS = TRADE_CLICK_ATTEMPTS
 CHECKBOX_SEARCH_RADIUS = SEARCH_RADIUS
 CHECKBOX_SEARCH_STEP = FINE_SPIRAL_STEP
 CHECKBOX_CLICK_SETTLE_S = RETRY_SETTLE_S
+# Live evidence: every attempt on our own confirm box lands 1-2 px up-left of the intended point,
+# so the first click is deliberately shifted down-right.  The view tabs and 交易 button are accurate
+# and pass no initial offset (their first click stays at the bias/spiral origin).
+CHECKBOX_CLICK_INITIAL_OFFSET = (2, 2)
 # Clicking a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
 # consumes the first click on the confirm box; a short settle is enough before parking again.
 NEUTRAL_CLICK_SETTLE_S = 0.15
@@ -289,7 +293,9 @@ class TradeRunner:
         settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  Input
         methods alternate attempt by attempt (SendInput, then SetCursorPos + mouse_event).  A miss
         retries at deterministic 2 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
-        clicks at most), trying the game's remembered ``click_bias`` first.  Before every click it
+        clicks at most), trying the game's remembered ``click_bias`` first.  The very first attempt
+        is shifted by ``CHECKBOX_CLICK_INITIAL_OFFSET`` because live attempts on this box land 1-2 px
+        up-left of the requested point.  Before every click it
         parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
         ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never
         toggled off.  A refused guard stops immediately; exhaustion still cancels through the
@@ -362,6 +368,7 @@ class TradeRunner:
         if click_verified(self.game, *checkbox_rect("own", "items").center(), verify=verify,
                           settle=settle, clock=self.clock, radius=CHECKBOX_SEARCH_RADIUS,
                           tries=CHECKBOX_CLICK_ATTEMPTS, step=CHECKBOX_SEARCH_STEP,
+                          initial_offset=CHECKBOX_CLICK_INITIAL_OFFSET,
                           click=click, click_alt=click_alt, capture=capture,
                           park=park, move=move, precheck=precheck,
                           record=lambda offset, hit, method: attempts.append((offset, hit, method))):

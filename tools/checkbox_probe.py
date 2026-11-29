@@ -9,8 +9,9 @@ with 1 (the confirm box may be disabled when our side pays nothing), clicks a ne
 point inside the dialog to leave the edit box, then searches the production way: the
 shared verified-click helper alternates SendInput and SetCursorPos + mouse_event, at most
 30 attempts per region on a 2 px spiral out to 12 px, always parking the pointer and
-reading the checkbox after every click.  It tries the confirm box first and, if that
-fails, the “确认” caption below it.
+reading the checkbox after every click.  The first click is shifted (2, 2) down-right, exactly
+like production, because live attempts land 1–2 px up-left of the requested point.  It tries
+the confirm box first and, if that fails, the “确认” caption below it.
 
 Results go to docs/superpowers/checkbox-probe.md.
 """
@@ -24,8 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import clicking, imaging, layout, ui_state, winapi  # noqa: E402
-from mhxy_trade.runner import (CHECKBOX_CLICK_ATTEMPTS, CHECKBOX_CLICK_SETTLE_S,  # noqa: E402
-                               CHECKBOX_SEARCH_RADIUS, CHECKBOX_SEARCH_STEP)
+from mhxy_trade.runner import (CHECKBOX_CLICK_ATTEMPTS, CHECKBOX_CLICK_INITIAL_OFFSET,  # noqa: E402
+                               CHECKBOX_CLICK_SETTLE_S, CHECKBOX_SEARCH_RADIUS,
+                               CHECKBOX_SEARCH_STEP)
 
 WAIT_S = 60
 REPORT = ROOT / "docs" / "superpowers" / "checkbox-probe.md"
@@ -36,6 +38,8 @@ ATTEMPTS = CHECKBOX_CLICK_ATTEMPTS
 STEP = CHECKBOX_SEARCH_STEP
 RADIUS = CHECKBOX_SEARCH_RADIUS
 SETTLE_S = CHECKBOX_CLICK_SETTLE_S
+# The same down-right first-click compensation production sends to this box.
+INITIAL_OFFSET = CHECKBOX_CLICK_INITIAL_OFFSET
 
 
 class _RealClock:
@@ -136,6 +140,7 @@ def main() -> int:
         attempts: list[tuple[tuple[int, int], bool, str]] = []
         ok = clicking.click_verified(game, bx, by, verify=checked, settle=SETTLE_S, clock=clock,
                                     radius=RADIUS, tries=ATTEMPTS, step=STEP,
+                                    initial_offset=INITIAL_OFFSET,
                                     click=click, click_alt=click_alt, capture=capture,
                                     park=park, move=move, precheck=precheck,
                                     record=lambda offset, hit, method: attempts.append(

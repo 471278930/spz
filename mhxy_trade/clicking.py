@@ -112,11 +112,24 @@ def remember_bias(game, offset: tuple[int, int]) -> None:
         game.click_bias = offset
 
 
-def ordered_offsets(radius: int, step: int, bias: tuple[int, int]):
-    """The learned ``bias`` first, then the deterministic spiral without a duplicate bias."""
-    yield bias
+def ordered_offsets(radius: int, step: int, bias: tuple[int, int],
+                    initial_offset: tuple[int, int] | None = None):
+    """``initial_offset`` first when given, then the learned ``bias``, then the spiral.
+
+    Each offset appears at most once, so a per-call compensation that equals a spiral point (or the
+    learned bias) is not clicked again.  Without ``initial_offset`` the order is exactly the learned
+    ``bias`` followed by the deterministic spiral, as before.
+    """
+    seen: set[tuple[int, int]] = set()
+    if initial_offset is not None:
+        seen.add(initial_offset)
+        yield initial_offset
+    if bias not in seen:
+        seen.add(bias)
+        yield bias
     for offset in spiral_offsets(radius, step):
-        if offset != bias:
+        if offset not in seen:
+            seen.add(offset)
             yield offset
 
 
@@ -142,7 +155,8 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
                    avoid: AvoidFn | None = None, park: ParkFn | None = None,
                    move: MoveFn | None = None, precheck: Precheck | None = None,
                    record: RecordFn | None = None,
-                   step: int = CLICK_SPIRAL_STEP) -> bool:
+                   step: int = CLICK_SPIRAL_STEP,
+                   initial_offset: tuple[int, int] | None = None) -> bool:
     """Click at ``(x, y)`` (and nearby offsets) until ``verify`` accepts a captured frame.
 
     Every attempt has the same shape, so each click sees real pointer travel and a fresh hover::
@@ -168,7 +182,9 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
 
     At most ``tries`` clicks are sent (default 8), and every offset stays within ``radius`` on a
     deterministic ``step``-pixel spiral; False means the caller must fail closed.  The first offset
-    tried is the game's remembered ``click_bias``; a successful different offset replaces it.
+    tried is the game's remembered ``click_bias``; a successful different offset replaces it.  A
+    per-call ``initial_offset`` (live evidence that this control consistently lands up-left) is tried
+    before the bias, and a hit there is remembered as the new ``click_bias`` like any other offset.
     Consecutive click-downs are kept at least ``CLICK_SPACING_S`` apart on the injected clock, on top
     of the per-attempt settles.
     """
@@ -198,7 +214,7 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
     bias = learned_bias(game)
     sent = 0
     last_click_at: float | None = None
-    for dx, dy in ordered_offsets(radius, step, bias):
+    for dx, dy in ordered_offsets(radius, step, bias, initial_offset):
         if sent >= tries:
             break
         px, py = x + dx, y + dy

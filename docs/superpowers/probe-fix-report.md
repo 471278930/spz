@@ -1873,3 +1873,51 @@ $ python -m pytest -q
 - 现场复验：重跑 `python tools/checkbox_probe.py` 与 `python tools/click_calibration.py`，确认
   确认框/标签在 30/12 次预算内完成；若仍失败，报告会列出尝试次数与每次的方法+偏移。
 
+## Checkbox click micro-offset
+
+现场证据：操作者观察到己方确认框的每次尝试都落在目标点左上方 1–2 px（最终仍能勾上），
+而视图标签和「交易」按钮点击准确、不得改动。
+
+### 变更（file:line）
+
+- `mhxy_trade/clicking.py:115-131` `ordered_offsets(radius, step, bias, initial_offset=None)`：
+  先产出可选的 `initial_offset`，再产出学习到的 `bias`，最后是原螺旋，并对重复偏移去重；
+  不传 `initial_offset` 时顺序与原来完全一致。
+- `mhxy_trade/clicking.py:159,217` `click_verified` 新增可选关键字参数
+  `initial_offset: tuple[int, int] | None = None`；给定后第一次点击在 `target + initial_offset`。
+  命中后仍由 `remember_bias` 写入 `game.click_bias`。
+- `mhxy_trade/runner.py:53` 新增 `CHECKBOX_CLICK_INITIAL_OFFSET = (2, 2)`；`runner.py:371`
+  己方确认框调用传入该值（右下补偿）。
+- 视图标签（`reader.py` 的 `_switch_view`）与交易按钮（`runner.py::_finalize`）的调用不传
+  `initial_offset`，首次点击仍按学习偏移/螺旋原点进行。precheck 只读取，未改动。
+- `tools/checkbox_probe.py:28,42,143` 直接引用生产的初始偏移并传入 `click_verified`，
+  探测与生产一致。
+
+### 覆盖测试
+
+- `tests/test_clicking.py:345` 首个点击位于 `target+(2,2)`，只接受该偏移的假对象恰好 1 次点击，
+  并学习 `click_bias == (2, 2)`。
+- `tests/test_clicking.py:357` 顺序为 `initial_offset` → 学习偏移 → 螺旋。
+- `tests/test_clicking.py:369` 不传 `initial_offset` 时首次点击仍是原点（标签/交易行为不变）。
+- `tests/test_clicking.py:378` 失败详情仍逐条列出尝试（含 `(+2,+2)SendInput未命中`）。
+- `tests/test_runner.py` 确认框首个点击点更新为 `centre+(2,2)`；失败详情包含 `(+2,+2)` 且排在最前；
+  `tests/test_probe_foreground.py:123-133` 断言探测工具的初始偏移与生产一致且为 `(2, 2)`。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_clicking.py tests/test_runner.py tests/test_reader.py tests/test_probe_foreground.py -q
+131 passed in 28.09s
+```
+
+```text
+$ python -m pytest -q
+537 passed in 37.84s
+```
+
+### 说明
+
+- 学习偏移是共享的：确认框在 `(2,2)` 成功后，之后的交易搜索也会先从那一点开始（交易调用本身
+  仍未传 `initial_offset`）；交易按钮 70×23，2 px 偏移仍在按钮内。
+- 预算、输入方式交替、失焦点击、守卫与 finalize 语义均未改动；未新增依赖；测试不接触真实窗口/输入。
+
