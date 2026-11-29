@@ -25,12 +25,13 @@ from typing import NoReturn
 
 import numpy as np
 
-from .clicking import click_verified
+from .clicking import (FINE_SPIRAL_STEP, RETRY_SETTLE_S, SEARCH_RADIUS, VIEW_CLICK_ATTEMPTS,
+                       click_verified, describe_attempts)
 from .config import Config
 from .digits import read_number
 from .imaging import save_png
 from .layout import (park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect,
-                     title_band_rect, warmup_point)
+                     title_band_rect)
 from .model import Clock, Game, Image, ItemSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
@@ -45,13 +46,12 @@ class ReadError(Exception):
 
 # A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
 # the same instant) and the game keeps its effective pointer offset from the desktop cursor, so a
-# view-tab switch is one verified attempt: click, settle, capture and require the target view, with
-# the position retried at a few spiral offsets before the attempt counts as failed.  After the first
-# failed attempt one click on open ground (``warmup_point``) gives the window focus.  Four attempts
-# of at most ``VIEW_SWITCH_TRIES`` clicks keep the total tab clicks bounded (4 x 2 = 8); the shared
-# helper alternates SendInput and SetCursorPos between attempts.
-VIEW_SWITCH_ATTEMPTS = 4
-VIEW_SWITCH_TRIES = 2
+# view-tab switch is searched with the shared verified-click helper: up to ``VIEW_CLICK_ATTEMPTS``
+# clicks on a fine 2 px spiral out to 12 px, trying the remembered click offset first and alternating
+# SendInput and SetCursorPos between attempts.  Every attempt starts with a fresh park -> tab travel.
+# ``RETRY_SETTLE_S`` keeps the burst tight; the game drops individual clicks randomly, so the budget
+# matches what live runs need (the same tab click has needed one try in one run and ~20 in another).
+VIEW_SWITCH_TRIES = VIEW_CLICK_ATTEMPTS
 # The game paints the whole dialog as a solid black rectangle while it redraws (observed on a view
 # switch).  An absent window is therefore sampled this many times, ``settle_s`` apart, before the
 # read is abandoned: the first frame that shows the window wins.
@@ -185,22 +185,21 @@ class TradeReader:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
     def _switch_view(self, target: View) -> Image:
-        """Click ``target``'s tab until a settled capture shows that view (up to 4 attempts).
+        """Click ``target``'s tab until a settled capture shows that view (up to 12 attempts).
 
-        A single trusted click is not enough: the game sometimes swallows synthetic clicks after the
+        A single trusted click is not enough: the game randomly swallows synthetic clicks after the
         window is activated, and its effective pointer can sit a few pixels off the requested point.
-        Each attempt therefore goes through ``click_verified``, which clicks, parks the game's
-        pointer on open ground, settles, and only then captures to require ``detect_view == target``,
-        retrying at up to ``VIEW_SWITCH_TRIES`` spiral offsets (radius 12 px, the game's click offset
-        drifts).  The last offset that worked is tried first on the next action.  After the first
-        failed attempt one click on open ground (``warmup_point``) gives the game focus.  Every click
-        and every park goes through ``_guard_input``, so the fresh-presence guard, the stop hotkey and
-        ``window_ok()`` apply to all of them; the capture after each click proves the switch before
-        anything is read from it.
+        Each attempt goes through ``click_verified``, which parks the game's pointer on open ground,
+        dwells, moves onto the tab, clicks, parks again and only then captures to require
+        ``detect_view == target``.  Up to ``VIEW_SWITCH_TRIES`` attempts walk the fine 2 px spiral
+        (radius 12 px); the last offset that worked is tried first and the input channel alternates
+        between SendInput and SetCursorPos.  Every click, move and park goes through ``_guard_input``,
+        so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of them; the
+        capture after each click proves the switch before anything is read from it.
         """
         point = tab_rect(target).center()
-        warmed_up = False
         verified: list[Image] = []
+        attempts: list[tuple[tuple[int, int], bool, str]] = []
 
         def matches(frame: Image) -> bool:
             try:
@@ -214,18 +213,18 @@ class TradeReader:
                 return True
             return False
 
-        for attempt in range(VIEW_SWITCH_ATTEMPTS):
-            if click_verified(self.game, *point, verify=matches, settle=self.cfg.settle_s,
-                              clock=self.clock, radius=12, tries=VIEW_SWITCH_TRIES,
-                              click=self._click_guarded, click_alt=self._click_alt_guarded,
-                              capture=self._capture_confirmed,
-                              park=self._park_move, move=self._move_guarded):
-                return verified[-1]
-            if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
-                self._click(warmup_point())
-                warmed_up = True
+        if click_verified(self.game, *point, verify=matches, settle=RETRY_SETTLE_S,
+                          clock=self.clock, radius=SEARCH_RADIUS, tries=VIEW_SWITCH_TRIES,
+                          step=FINE_SPIRAL_STEP,
+                          click=self._click_guarded, click_alt=self._click_alt_guarded,
+                          capture=self._capture_confirmed,
+                          park=self._park_move, move=self._move_guarded,
+                          record=lambda offset, hit, method: attempts.append(
+                              (offset, hit, method))):
+            return verified[-1]
         label = _VIEW_LABELS[target]
-        raise ReadError(f"连续 {VIEW_SWITCH_ATTEMPTS} 次点击“{label}”后，交易窗口仍未切换到{label}视图")
+        raise ReadError(f"连续 {VIEW_SWITCH_TRIES} 次点击“{label}”后，交易窗口仍未切换到{label}视图；"
+                        f"{describe_attempts(attempts)}")
 
     # ---- Game helpers ---------------------------------------------------------------------------------------
     def _capture(self) -> Image:
@@ -237,12 +236,6 @@ class TradeReader:
     def _move(self, point: tuple[int, int]) -> None:
         self._guard_input()
         self.game.move_to(*point)
-        self.clock.sleep(self.cfg.settle_s)
-        self._require_window()
-
-    def _click(self, point: tuple[int, int]) -> None:
-        self._guard_input()
-        self.game.click(*point)
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
 

@@ -1,6 +1,8 @@
-from mhxy_trade.clicking import (CLICK_SPIRAL_STEP, CLICK_SPACING_S, METHOD_SENDINPUT,
-                                 METHOD_SETCURSOR, TRAVEL_S, click_verified, ordered_offsets,
-                                 spiral_offsets, within_radius)
+from mhxy_trade.clicking import (CHECKBOX_CLICK_ATTEMPTS, CLICK_SPIRAL_STEP, CLICK_SPACING_S,
+                                 FINE_SPIRAL_STEP, METHOD_SENDINPUT, METHOD_SETCURSOR,
+                                 RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS, TRAVEL_S,
+                                 VIEW_CLICK_ATTEMPTS, click_verified, describe_attempts,
+                                 ordered_offsets, spiral_offsets, within_radius)
 from mhxy_trade.layout import park_point
 from tests.fakes import FakeClock
 
@@ -214,7 +216,20 @@ def test_click_downs_are_spaced_on_the_injected_clock():
     assert click_verified(game, 100, 100, verify=lambda checked: checked, settle=0.01, clock=clock)
     assert len(times) == 3
     assert all(b - a >= CLICK_SPACING_S - 1e-9 for a, b in zip(times, times[1:]))
-    assert TRAVEL_S == 0.15
+    assert CLICK_SPACING_S == 0.15 and TRAVEL_S == 0.15
+
+
+def test_shared_retry_budgets_and_diagnosis_format():
+    # The live game drops individual synthetic clicks, so the tab and confirm searches share these
+    # exact budgets; the diagnosis names the attempt count and every method+offset pair, in Chinese.
+    assert (VIEW_CLICK_ATTEMPTS, CHECKBOX_CLICK_ATTEMPTS, TRADE_CLICK_ATTEMPTS) == (12, 30, 6)
+    assert (SEARCH_RADIUS, FINE_SPIRAL_STEP, RETRY_SETTLE_S) == (12, 2, 0.12)
+    detail = describe_attempts([((0, 0), False, METHOD_SENDINPUT),
+                                ((2, 0), False, METHOD_SETCURSOR),
+                                ((4, 0), True, METHOD_SENDINPUT)])
+    assert detail == ("尝试 3 次，偏移：(+0,+0)SendInput未命中、(+2,+0)SetCursorPos未命中、"
+                      "(+4,+0)SendInput命中")
+    assert describe_attempts([]) == "尝试 0 次，偏移：无"
 
 
 # ---- confirm tick box: parking, learned bias and drift ----------------------------------------------------------

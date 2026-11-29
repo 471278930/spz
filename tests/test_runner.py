@@ -255,22 +255,25 @@ def test_swallowed_trade_click_is_retried_until_the_window_closes(one_item_trade
     assert out.kind == "completed"
     trade_clicks = [a for a in s.game.actions
                     if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 2 and len(trade_clicks) <= 3
+    assert len(trade_clicks) == 2 and len(trade_clicks) <= 6
     assert trade_clicks[0] == ("click", *center(trade_button_rect()))
     assert trade_clicks[1] != trade_clicks[0]  # the retry moved to a spiral offset
 
 
-def test_trade_click_retries_stop_after_three_attempts(one_item_trade):
-    # The window never closes and the button stays enabled: the runner tries three offsets, then waits
+def test_trade_click_retries_stop_after_six_attempts(one_item_trade):
+    # The window never closes and the button stays enabled: the runner tries six offsets, then waits
     # the full finalize timeout before falling back to the existing cancel path.  It never sends a
-    # fourth 交易 click.
+    # seventh 交易 click.
     s = one_item_trade(after_trade="same")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled"
     trade_clicks = [a for a in s.game.actions
                     if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 3
+    assert len(trade_clicks) == 6
     assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+    detail = out.reasons[1]
+    assert "尝试 6 次，偏移：" in detail
+    assert "(+0,+0)SendInput发送" in detail
 
 
 def test_slow_counterparty_after_the_trade_click_is_not_cancelled(one_item_trade):
@@ -340,11 +343,11 @@ def test_checkbox_mismatch_reports_the_tried_offsets_and_last_cursor_offset(one_
     out = s.runner(mode="auto").run_once()
     assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
     detail = out.reasons[1]
-    assert "尝试偏移：" in detail and "最后光标偏移：" in detail
+    assert "尝试 30 次，偏移：" in detail and "最后光标偏移：" in detail
     assert "未命中" in detail and "(+0,+0)" in detail and "(+2,+0)" in detail
     assert "SendInput" in detail and "SetCursorPos" in detail  # the input methods alternate
-    # One 2 px spiral offset per attempt, twenty attempts capped.
-    assert detail.count("未命中") == 20
+    # One 2 px spiral offset per attempt, thirty attempts capped.
+    assert detail.count("未命中") == 30
 
 
 def test_every_trade_click_is_preceded_by_fresh_pointer_travel(one_item_trade):
@@ -395,12 +398,12 @@ def test_neutral_click_is_not_part_of_the_trade_button_path(one_item_trade):
     assert neutral not in actions[trade_at - 2:trade_at]
 
 
-def test_checkbox_budget_is_at_most_twenty_attempts(one_item_trade):
+def test_checkbox_budget_is_at_most_thirty_attempts(one_item_trade):
     s = one_item_trade(checkbox_sticks=False)
     s.runner(mode="auto").run_once()
     box = checkbox_rect("own", "items")
     clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
-    assert len(clicks) == 20  # the production budget, never a 21st click
+    assert len(clicks) == 30  # the production budget, never a 31st click
 
 
 def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):

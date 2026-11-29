@@ -8,8 +8,9 @@ settles, clicks, settles, parks again and only then captures the frame the calle
 travel and the dwell make the game register a fresh hover instead of silently swallowing a burst of
 clicks delivered at (nearly) the same position.
 
-On a miss it retries at deterministic 4 px spiral offsets around the original point (radius 12 px),
-so a small position error is absorbed without ever clicking blindly.  The game's click offset drifts
+On a miss it retries at deterministic spiral offsets around the original point (callers choose a
+4 px or fine 2 px step, radius 12 px), so a small position error is absorbed without ever clicking
+blindly.  The game's click offset drifts
 over a session (it was observed to move up-right after a few actions and to differ between runs), so
 the search is deliberately wide and remembers the last offset that worked in ``game.click_bias``:
 that offset is tried first on every new action and replaced whenever a different one succeeds.
@@ -49,10 +50,20 @@ METHOD_SETCURSOR = "SetCursorPos"
 
 # The spiral the verified click searches (and the 交易 retries reuse): 4 px steps, radius 12 px.
 CLICK_SPIRAL_STEP = 4
+# The fine 2 px spiral used for the view tabs and the own-confirm box, where a miss is most likely.
+FINE_SPIRAL_STEP = 2
+SEARCH_RADIUS = 12
+# Per-control retry budgets shared by production and the probe tools, so a probe mirrors the bot.
+VIEW_CLICK_ATTEMPTS = 12
+CHECKBOX_CLICK_ATTEMPTS = 30
+TRADE_CLICK_ATTEMPTS = 6
+# The live game randomly drops synthetic clicks and applies a random small offset, so the tab and
+# confirm searches settle briefly between attempts and still get a full park -> target travel.
+RETRY_SETTLE_S = 0.12
 # A real pointer travel from the park point before each click, with a hover dwell...
 TRAVEL_S = 0.15
 # ...and at least this long between two click-downs (the per-attempt settles are on top).
-CLICK_SPACING_S = 0.25
+CLICK_SPACING_S = 0.15
 
 
 def spiral_offsets(radius: int, step: int = CLICK_SPIRAL_STEP) -> list[tuple[int, int]]:
@@ -107,6 +118,21 @@ def ordered_offsets(radius: int, step: int, bias: tuple[int, int]):
     for offset in spiral_offsets(radius, step):
         if offset != bias:
             yield offset
+
+
+def describe_attempts(attempts) -> str:
+    """Chinese, compact diagnosis of every ``(offset, hit, method)`` attempt.
+
+    ``hit`` is False on a miss, True on a hit and None for a click that was sent but cannot be
+    verified directly (the 交易 button).  The count makes an exhausted budget explicit, and the list
+    names the input channel and offset of every try so the operator can see what was searched.
+    """
+    def outcome(hit: bool | None) -> str:
+        return "发送" if hit is None else ("命中" if hit else "未命中")
+
+    tried = "、".join(f"({dx:+d},{dy:+d}){method}{outcome(hit)}"
+                      for (dx, dy), hit, method in attempts)
+    return f"尝试 {len(attempts)} 次，偏移：{tried or '无'}"
 
 
 def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle: float,

@@ -16,8 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .clicking import (CLICK_SPIRAL_STEP, METHOD_SENDINPUT, TRAVEL_S, click_verified, learned_bias,
-                       ordered_offsets, remember_bias, within_radius)
+from .clicking import (CHECKBOX_CLICK_ATTEMPTS, CLICK_SPIRAL_STEP, FINE_SPIRAL_STEP, METHOD_SENDINPUT,
+                       RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS, TRAVEL_S, click_verified,
+                       describe_attempts, learned_bias, ordered_offsets, remember_bias, within_radius)
 from .config import Config
 from .decision import decide
 from .digits import read_number
@@ -39,15 +40,13 @@ _GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCRE
 # the state it was in.  Re-clicking is safe because we only do it when the verified state says the
 # target is still off/unavailable.  The search radius/step absorb the game's drifting click offset;
 # the per-action click bound keeps a genuinely absent target from being clicked forever.
-CLICK_SEARCH_RADIUS = 12
-TRADE_BUTTON_CLICK_ATTEMPTS = 3
-# The own confirm box gets a wider, finer budget than before: the live run never toggled it across
-# eight 4 px offsets, so it is searched on a 2 px grid out to 10 px, alternating SendInput and
-# SetCursorPos, for up to 20 clicks.  A fast settle keeps the whole search under a few seconds.
-CHECKBOX_SEARCH_RADIUS = 10
-CHECKBOX_SEARCH_STEP = 2
-CHECKBOX_CLICK_ATTEMPTS = 20
-CHECKBOX_CLICK_SETTLE_S = 0.15
+CLICK_SEARCH_RADIUS = SEARCH_RADIUS
+TRADE_BUTTON_CLICK_ATTEMPTS = TRADE_CLICK_ATTEMPTS
+# The own confirm box is the most failure-prone control: a live run never toggled it across eight
+# 4 px offsets, so it gets the shared fine 2 px spiral out to 12 px and 30 alternating clicks.
+CHECKBOX_SEARCH_RADIUS = SEARCH_RADIUS
+CHECKBOX_SEARCH_STEP = FINE_SPIRAL_STEP
+CHECKBOX_CLICK_SETTLE_S = RETRY_SETTLE_S
 # Clicking a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
 # consumes the first click on the confirm box; a short settle is enough before parking again.
 NEUTRAL_CLICK_SETTLE_S = 0.15
@@ -289,7 +288,7 @@ class TradeRunner:
         Every attempt has a real pointer travel: park on open ground, dwell, move onto the box,
         settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  Input
         methods alternate attempt by attempt (SendInput, then SetCursorPos + mouse_event).  A miss
-        retries at deterministic 2 px spiral offsets (radius 10 px, ``CHECKBOX_CLICK_ATTEMPTS``
+        retries at deterministic 2 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
         clicks at most), trying the game's remembered ``click_bias`` first.  Before every click it
         parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
         ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never
@@ -359,7 +358,7 @@ class TradeRunner:
             observed.append(state)
             return state == "checked"
 
-        settle = min(float(self.cfg.settle_s), CHECKBOX_CLICK_SETTLE_S)
+        settle = CHECKBOX_CLICK_SETTLE_S
         if click_verified(self.game, *checkbox_rect("own", "items").center(), verify=verify,
                           settle=settle, clock=self.clock, radius=CHECKBOX_SEARCH_RADIUS,
                           tries=CHECKBOX_CLICK_ATTEMPTS, step=CHECKBOX_SEARCH_STEP,
@@ -383,20 +382,16 @@ class TradeRunner:
         return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
 
     def _offset_detail(self, attempts: list[tuple[tuple[int, int], bool | None, str]]) -> str:
-        """Chinese diagnosis of the method+offset pairs tried and the game's last cursor offset.
+        """Chinese diagnosis of the attempts tried and the game's last cursor offset.
 
         ``attempts`` is ``(offset, hit, method)`` per click: ``hit`` False on a miss, True on a hit,
         None for a 交易 click that was sent but cannot be verified directly; ``method`` is the input
-        channel used ("SendInput" or "SetCursorPos").  The game's ``last_click_offset`` (the residual
-        between the requested and the effective pointer, set by ``LiveGame``) is appended when the
-        game exposes it.
+        channel used ("SendInput" or "SetCursorPos").  The count and the compact method+offset list
+        make an exhausted budget explicit.  The game's ``last_click_offset`` (the residual between
+        the requested and the effective pointer, set by ``LiveGame``) is appended when the game
+        exposes it.
         """
-        def outcome(hit: bool | None) -> str:
-            return "发送" if hit is None else ("命中" if hit else "未命中")
-
-        tried = "、".join(f"({dx:+d},{dy:+d}){method}{outcome(hit)}"
-                          for (dx, dy), hit, method in attempts)
-        parts = [f"尝试偏移：{tried or '无'}"]
+        parts = [describe_attempts(attempts)]
         residual = getattr(self.game, "last_click_offset", None)
         parts.append(f"最后光标偏移：{residual if residual is not None else '未知'}")
         return "，".join(parts)

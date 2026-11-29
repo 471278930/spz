@@ -1817,3 +1817,59 @@ $ python -m pytest -q
 - 现场复验：重跑 `python tools/click_calibration.py`，确认框阶段现在应先看到一次中性点击，再以
   SendInput/SetCursorPos 交替搜索；若仍不勾选，报告与日志会列出每次的方法+偏移。
 
+## Click retry budgets
+
+现场证据：游戏会随机吞掉合成点击、并施加随机小偏移——同一次“召唤兽”标签点击在 A 运行首次就成功，
+B 运行却要试约 20 个位置；22×22 的确认框比 70×23 的标签更容易失败。旧的预算（标签 4、确认框 20、
+交易 3）对标签明显偏小。
+
+### 变更
+
+- `mhxy_trade/clicking.py`
+  - 共享预算常量：`VIEW_CLICK_ATTEMPTS = 12`、`CHECKBOX_CLICK_ATTEMPTS = 30`、
+    `TRADE_CLICK_ATTEMPTS = 6`、`SEARCH_RADIUS = 12`、`FINE_SPIRAL_STEP = 2`、
+    `RETRY_SETTLE_S = 0.12`。
+  - 两次按下之间的最小间隔 `CLICK_SPACING_S` 由 0.25 秒降到 0.15 秒（每次尝试的 settle 另计）。
+  - 新增 `describe_attempts()`：中文紧凑诊断「尝试 N 次，偏移：(+dx,+dy)方法未命中、…」，
+    `命中`/`未命中`/`发送` 区分验证结果。
+- `mhxy_trade/reader.py::_switch_view`
+  - 视图标签改为一次共享验证点击：12 次尝试、2 px 螺旋半径 12 px、学习偏移优先、SendInput 与
+    SetCursorPos 交替、每次点击前都有新的 park→标签行程、每次尝试 settle 0.12 秒。
+  - 失败时抛出的 `ReadError` 附带尝试次数与每个（方法, 偏移）组合。旧的“首次失败后预热一次点击”
+    被移除（真实指针行程 + 双通道交替已覆盖同一问题）。
+- `mhxy_trade/runner.py::_confirm_own`
+  - 己方确认框：30 次尝试、2 px 螺旋半径 12 px、settle 0.12 秒，其余（学习偏移优先、双通道交替、
+    每次行程、点击前先停车读状态）不变。
+  - 失败详情改为「尝试 30 次，偏移：…，最后光标偏移：…」。
+- `mhxy_trade/runner.py::_finalize`
+  - 交易按钮：6 次尝试，仍只在按钮 `enabled` 时点击，仍避开取消按钮中心 12 px，最后一次点击后
+    仍等满 `finalize_timeout_s`；失败详情附带尝试次数与发送过的偏移。
+- `tools/checkbox_probe.py`、`tools/click_calibration.py`
+  - 预算改为直接引用生产常量（30/12/2/0.12 与 12/12/2/0.12），探测结果与生产一致。
+  - 本仓库不存在 `tools/checkpoint_probe`；视图标签与确认框的探测由上述两个工具覆盖。
+- 保留项：已勾选的确认框绝不点击；交易重试绝不靠近取消；确认框前仍有中性失焦点击；所有输入守卫
+  （stop、`window_ok()`、交易窗口存在、视图可识别）不变。
+
+### 测试
+
+- `tests/test_clicking.py`：共享预算常量与 `describe_attempts()` 中文格式；点击间隔 ≥0.15 秒。
+- `tests/test_reader.py`：标签 12 次预算且失败详情列出 12 组方法+偏移；单次吞点击后按 +2 px 重试；
+  stop 热键在第二次点击前生效；12 次全部无法识别时恰好 12 次点击；偏移 (4,0) 热区沿 2 px 螺旋命中。
+- `tests/test_runner.py`：确认框恰好 30 次、详情「尝试 30 次」；交易恰好 6 次、详情「尝试 6 次」，
+  仍以取消结束。
+- `tests/test_probe_foreground.py`：两个探测工具的预算常量与生产一致。
+
+```text
+$ python -m pytest tests/test_clicking.py tests/test_runner.py tests/test_reader.py tests/test_probe_foreground.py -q
+127 passed in 28.00s
+
+$ python -m pytest -q
+533 passed in 37.60s
+```
+
+### 说明
+
+- 未新增依赖；所有面向操作者的消息仍为中文；测试不接触真实窗口/输入。
+- 现场复验：重跑 `python tools/checkbox_probe.py` 与 `python tools/click_calibration.py`，确认
+  确认框/标签在 30/12 次预算内完成；若仍失败，报告会列出尝试次数与每次的方法+偏移。
+

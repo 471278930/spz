@@ -8,7 +8,7 @@ It waits up to 60 seconds for the game window to be in front, fills the own silv
 with 1 (the confirm box may be disabled when our side pays nothing), clicks a neutral
 point inside the dialog to leave the edit box, then searches the production way: the
 shared verified-click helper alternates SendInput and SetCursorPos + mouse_event, at most
-20 attempts per region on a 2 px spiral out to 10 px, always parking the pointer and
+30 attempts per region on a 2 px spiral out to 12 px, always parking the pointer and
 reading the checkbox after every click.  It tries the confirm box first and, if that
 fails, the “确认” caption below it.
 
@@ -24,16 +24,18 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import clicking, imaging, layout, ui_state, winapi  # noqa: E402
+from mhxy_trade.runner import (CHECKBOX_CLICK_ATTEMPTS, CHECKBOX_CLICK_SETTLE_S,  # noqa: E402
+                               CHECKBOX_SEARCH_RADIUS, CHECKBOX_SEARCH_STEP)
 
 WAIT_S = 60
 REPORT = ROOT / "docs" / "superpowers" / "checkbox-probe.md"
 OUT = ROOT / "probe_out"
-# The production checkbox budget: 2 px steps out to 10 px, alternating input methods, at most 20
-# clicks per region with a fast settle so the whole probe finishes in well under a minute.
-ATTEMPTS = 20
-STEP = 2
-RADIUS = 10
-SETTLE_S = 0.15
+# The production checkbox budget (imported, so the probe can never drift): fine 2 px spiral out to
+# 12 px, alternating input methods, at most 30 clicks per region with the fast retry settle.
+ATTEMPTS = CHECKBOX_CLICK_ATTEMPTS
+STEP = CHECKBOX_SEARCH_STEP
+RADIUS = CHECKBOX_SEARCH_RADIUS
+SETTLE_S = CHECKBOX_CLICK_SETTLE_S
 
 
 class _RealClock:

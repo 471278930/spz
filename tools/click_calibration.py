@@ -24,11 +24,21 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mhxy_trade import clicking, imaging, layout, ui_state, winapi  # noqa: E402
+from mhxy_trade import runner as runner_module  # noqa: E402
 
 WAIT_S = 60
-# Mirrors the production settle for the live helper (config.toml settles around this); calibration
-# must exercise the same click path the bot uses, including its park/travel/verify sequence.
-SETTLE_S = 0.2
+# Mirrors the production retry budget for the live helper: view tabs and the confirm box are searched
+# on the same fine spiral with the same attempt counts, so calibration exercises the bot's path.
+SETTLE_S = clicking.RETRY_SETTLE_S
+# Production view-tab budget: 12 verified attempts on the fine 2 px spiral out to 12 px.
+VIEW_TRIES = clicking.VIEW_CLICK_ATTEMPTS
+VIEW_RADIUS = clicking.SEARCH_RADIUS
+VIEW_STEP = clicking.FINE_SPIRAL_STEP
+# Production own-confirm budget: 30 attempts on the same fine spiral, most failure-prone control.
+CHECKBOX_TRIES = runner_module.CHECKBOX_CLICK_ATTEMPTS
+CHECKBOX_RADIUS = runner_module.CHECKBOX_SEARCH_RADIUS
+CHECKBOX_STEP = runner_module.CHECKBOX_SEARCH_STEP
+CHECKBOX_SETTLE_S = runner_module.CHECKBOX_CLICK_SETTLE_S
 REPORT = ROOT / "docs" / "superpowers" / "click-calibration.md"
 OUT = ROOT / "probe_out"
 
@@ -79,7 +89,7 @@ def main() -> int:
     clock = _RealClock()
 
     def do(tag: str, rect, describe: str, verify, precheck=None, *,
-           radius: int = 12, step: int = clicking.CLICK_SPIRAL_STEP, tries: int = 8,
+           radius: int = VIEW_RADIUS, step: int = VIEW_STEP, tries: int = VIEW_TRIES,
            settle: float = SETTLE_S) -> tuple[bool, object]:
         """Click with the production verified-click helper; report the resolved offset and method."""
         x, y = rect.center()
@@ -187,11 +197,13 @@ def main() -> int:
 
     _, f = do("3-confirm", layout.checkbox_rect("own", "items"), "己方确认框",
               checkbox_is("checked"), checkbox_precheck("checked"),
-              radius=10, step=2, tries=20, settle=0.15)
+              radius=CHECKBOX_RADIUS, step=CHECKBOX_STEP, tries=CHECKBOX_TRIES,
+              settle=CHECKBOX_SETTLE_S)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 checked）")
     _, f = do("4-unconfirm", layout.checkbox_rect("own", "items"), "己方确认框（再点一次）",
               checkbox_is("unchecked"), checkbox_precheck("unchecked"),
-              radius=10, step=2, tries=20, settle=0.15)
+              radius=CHECKBOX_RADIUS, step=CHECKBOX_STEP, tries=CHECKBOX_TRIES,
+              settle=CHECKBOX_SETTLE_S)
     lines.append(f"  - 勾选状态：{ui_state.checkbox_state(f, 'own', 'items')}（期望 unchecked）")
 
     clear_own_silver()
