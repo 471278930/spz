@@ -338,7 +338,9 @@ def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):
                     if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
     assert len(trade_clicks) == 2
     cancel_centre = center(cancel_button_rect())
-    assert all(not within_radius(a[1:], cancel_centre, 8) for a in trade_clicks)
+    trade_centre = center(trade_button_rect())
+    assert all(not within_radius(a[1:], cancel_centre, 12) for a in trade_clicks)
+    assert all(within_radius(a[1:], trade_centre, 12) for a in trade_clicks)
 
 
 

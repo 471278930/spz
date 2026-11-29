@@ -328,6 +328,10 @@ class LiveGame:
         # Signed residual (actual - intended) of the most recent click's cursor position, in screen
         # pixels.  Exposed for diagnostics; (0, 0) before the first click or when it cannot be read.
         self.last_click_offset: tuple[int, int] = (0, 0)
+        # Offset from the requested point at which a verified click last reached its control; the
+        # click offset drifts during a session, so click_verified tries this first and updates it.
+        # Shared across every control of this game window (see clicking.click_verified).
+        self.click_bias: tuple[int, int] = (0, 0)
 
     @staticmethod
     def validate_digits(text: str) -> None:

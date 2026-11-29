@@ -188,12 +188,14 @@ class TradeReader:
 
         A single trusted click is not enough: the game sometimes swallows synthetic clicks after the
         window is activated, and its effective pointer can sit a few pixels off the requested point.
-        Each attempt therefore goes through ``click_verified``, which clicks, settles, captures and
-        requires ``detect_view == target``, retrying at up to ``VIEW_SWITCH_TRIES`` spiral offsets.
-        After the first failed attempt one click on open ground (``warmup_point``) gives the game
-        focus.  Every click goes through ``_guard_input``, so the fresh-presence guard, the stop
-        hotkey and ``window_ok()`` apply to all of them; the capture after each click proves the
-        switch before anything is read from it.
+        Each attempt therefore goes through ``click_verified``, which clicks, parks the game's
+        pointer on open ground, settles, and only then captures to require ``detect_view == target``,
+        retrying at up to ``VIEW_SWITCH_TRIES`` spiral offsets (radius 12 px, the game's click offset
+        drifts).  The last offset that worked is tried first on the next action.  After the first
+        failed attempt one click on open ground (``warmup_point``) gives the game focus.  Every click
+        and every park goes through ``_guard_input``, so the fresh-presence guard, the stop hotkey and
+        ``window_ok()`` apply to all of them; the capture after each click proves the switch before
+        anything is read from it.
         """
         point = tab_rect(target).center()
         warmed_up = False
@@ -213,8 +215,9 @@ class TradeReader:
 
         for attempt in range(VIEW_SWITCH_ATTEMPTS):
             if click_verified(self.game, *point, verify=matches, settle=self.cfg.settle_s,
-                              clock=self.clock, radius=5, tries=VIEW_SWITCH_TRIES,
-                              click=self._click_guarded, capture=self._capture_confirmed):
+                              clock=self.clock, radius=12, tries=VIEW_SWITCH_TRIES,
+                              click=self._click_guarded, capture=self._capture_confirmed,
+                              park=self._park_move):
                 return verified[-1]
             if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
                 self._click(warmup_point())
@@ -245,6 +248,18 @@ class TradeReader:
         """One click through the full input guard, without settling (the caller settles)."""
         self._guard_input()
         self.game.click(x, y)
+        self._require_window()
+        return True
+
+    def _park_move(self) -> bool:
+        """Move to the safe park point through the input guard (no settle; the helper settles).
+
+        ``click_verified`` calls this after every click and before each verification capture, so the
+        game's own pointer is off the tab and cannot change what the capture shows.  A refused guard
+        raises ``ReadError`` exactly like a refused click; it never returns False.
+        """
+        self._guard_input()
+        self.game.move_to(*park_point())
         self._require_window()
         return True
 

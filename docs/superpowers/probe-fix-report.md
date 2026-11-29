@@ -1625,3 +1625,53 @@ $ python -m pytest tests/test_runner.py tests/test_clicking.py tests/test_reader
 $ python -m pytest -q
 514 passed in 38.10s
 ```
+
+## Closed-loop clicks with drift
+
+### 结论
+
+- **先停车再验证。** 共享的 `click_verified` 每次点击后都先把指针移到 `layout.park_point()`
+  （经调用方的输入守卫）、等待 `settle_s`，然后才截图交给验证器。确认框之前会被游戏自己画出的
+  指针挡住而读成 `unknown`，现在不会了；标签页/交易按钮同样先停车，行为不变。
+- **漂移容忍搜索。** 每个动作在半径 12 px、步长 2 px 的确定性螺旋内搜索，并记住上一次成功的
+  偏移 `game.click_bias`（默认 `(0,0)`）：新动作先试它，再走螺旋；不同偏移成功时更新。
+  每个动作的点击数有上限（确认框 10 次），目标确实不存在时快速失败。
+- **勾选安全。** 每次尝试前先停车并读状态：`checked` → 直接成功并**绝不点击**（避免反选）；
+  `unchecked` → 可点；`unknown` → 停止（fail closed）。因此不可能把已勾选的框点掉。
+- **交易按钮。** 保留 `enabled` 闸门；偏移仍在半径 12 内，但绝不进入取消按钮中心 12 px；
+  每次点击后先停车再做按钮状态截图；`finalize_timeout_s` 的最终等待语义保持 0bc846a 的行为。
+- **读取器标签页。** 使用同一 helper、验证前先停车；首次尝试失败后的 warm-up 点击行为不变。
+
+### 变更（file:line）
+
+- `mhxy_trade/clicking.py`：新增 `ordered_offsets()`（bias 优先）、`learned_bias()`、
+  `remember_bias()`；`click_verified` 默认 `radius=12, tries=10`，新增 `park`/`precheck` 参数，
+  每次点击执行 `park → settle → capture → verify`，成功时按偏移更新 `click_bias`。
+- `mhxy_trade/winapi.py`：`LiveGame.click_bias` 初始化为 `(0, 0)`。
+- `mhxy_trade/runner.py`：新增 `CLICK_SEARCH_RADIUS=12`、`CHECKBOX_CLICK_ATTEMPTS=10`、
+  `CANCEL_FORBIDDEN_RADIUS=12`；`_confirm_own` 使用 precheck 并在 helper 内停车；
+  `_finalize` 用 bias 优先的半径 12 螺旋，点击后 `_park_if_window_present()` 再轮询按钮状态，
+  成功时记住偏移；`_park(settle=False)` 供 helper 统一等待 `settle_s`。
+- `mhxy_trade/reader.py`：`_switch_view` 传 `radius=12` 和经守卫的 `_park_move`，验证截图前先停车；
+  warm-up 语义不变。
+
+### 测试（假对象，无真实窗口/输入）
+
+- `tests/test_clicking.py`：新增 (6,-4) 热区被螺旋找到且每次验证截图前都已停车（动作顺序断言）、
+  已勾选时零点击、`click_bias` 在下一个动作中优先、两次动作间偏移漂移仍都成功、半径/点击上限。
+- `tests/test_runner.py`：交易重试点既不进入取消按钮 12 px 内，也都在交易按钮 12 px 内。
+- `tests/test_reader.py`：因每次点击后新增一次守卫停车捕获，更新了受影响的捕获序号；bias 学会后
+  物品页切换一次命中的断言。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_clicking.py tests/test_runner.py tests/test_reader.py -q
+106 passed in 27.02s
+```
+
+```text
+$ python -m pytest -q
+519 passed in 34.80s
+```
+
