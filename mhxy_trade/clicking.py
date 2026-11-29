@@ -2,17 +2,23 @@
 
 A synthetic click can be swallowed by the window manager when the game window was just activated,
 and the game itself keeps its effective pointer slightly offset from the desktop cursor.  Either way
-one click at one point is not proof that the control was hit.  ``click_verified`` clicks, parks the
-pointer, lets the UI settle, captures, and accepts the click only when the caller's ``verify``
-predicate says the target reached its expected state.  On a miss it retries at deterministic 2 px
-spiral offsets around the original point, so a small position error is absorbed without ever clicking
-blindly.
+one click at one point is not proof that the control was hit.  ``click_verified`` gives every attempt
+a *real pointer travel*: it parks the pointer on open ground, dwells briefly, moves onto the target,
+settles, clicks, settles, parks again and only then captures the frame the caller verifies.  The
+travel and the dwell make the game register a fresh hover instead of silently swallowing a burst of
+clicks delivered at (nearly) the same position.
 
-The game's click offset drifts over a session (it was observed to move up-right after a few actions
-and to differ between runs), so the search is deliberately wide (radius 12 px) and remembers the last
-offset that worked in ``game.click_bias``: that offset is tried first on every new action and replaced
-whenever a different one succeeds.  Parking after each click matters for controls the game draws its
-own pointer on -- the confirm tick box otherwise reads ``unknown`` because the pointer covers it.
+On a miss it retries at deterministic 4 px spiral offsets around the original point (radius 12 px),
+so a small position error is absorbed without ever clicking blindly.  The game's click offset drifts
+over a session (it was observed to move up-right after a few actions and to differ between runs), so
+the search is deliberately wide and remembers the last offset that worked in ``game.click_bias``:
+that offset is tried first on every new action and replaced whenever a different one succeeds.
+Parking after each click matters for controls the game draws its own pointer on -- the confirm tick
+box otherwise reads ``unknown`` because the pointer covers it.
+
+Two safety details keep the burst from turning into a double action: consecutive click-downs are
+spaced at least ``CLICK_SPACING_S`` apart, and a caller's ``precheck`` runs after the initial park so
+a tick box that is already checked succeeds without ever being clicked again.
 """
 from __future__ import annotations
 
@@ -22,17 +28,26 @@ from .layout import park_point
 from .model import Clock, Image
 
 ClickFn = Callable[[int, int], bool]
+MoveFn = Callable[[int, int], bool]
 CaptureFn = Callable[[], Image | None]
 AvoidFn = Callable[[int, int], bool]
 ParkFn = Callable[[], bool]
+RecordFn = Callable[[tuple[int, int], bool], None]
 # Before each click an optional precheck reads the control's state after parking:
 #   "done"    -> the target is already in its expected state; succeed without clicking
 #   "proceed" -> safe to click (the control is in its not-yet-done state)
 #   "blocked" -> unreadable/unsafe; stop without clicking (fail closed)
 Precheck = Callable[[Image], Literal["done", "proceed", "blocked"]]
 
+# The spiral the verified click searches (and the 交易 retries reuse): 4 px steps, radius 12 px.
+CLICK_SPIRAL_STEP = 4
+# A real pointer travel from the park point before each click, with a hover dwell...
+TRAVEL_S = 0.15
+# ...and at least this long between two click-downs (the per-attempt settles are on top).
+CLICK_SPACING_S = 0.25
 
-def spiral_offsets(radius: int, step: int = 2) -> list[tuple[int, int]]:
+
+def spiral_offsets(radius: int, step: int = CLICK_SPIRAL_STEP) -> list[tuple[int, int]]:
     """Deterministic offsets around the origin, nearest ring first.
 
     ``(0, 0)`` first, then each ring of magnitude ``step, 2*step, ... <= radius``: the four axis
@@ -87,30 +102,42 @@ def ordered_offsets(radius: int, step: int, bias: tuple[int, int]):
 
 
 def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle: float,
-                   clock: Clock, radius: int = 12, tries: int = 10, *,
+                   clock: Clock, radius: int = 12, tries: int = 8, *,
                    click: ClickFn | None = None, capture: CaptureFn | None = None,
                    avoid: AvoidFn | None = None, park: ParkFn | None = None,
-                   precheck: Precheck | None = None) -> bool:
+                   move: MoveFn | None = None, precheck: Precheck | None = None,
+                   record: RecordFn | None = None) -> bool:
     """Click at ``(x, y)`` (and nearby offsets) until ``verify`` accepts a captured frame.
 
-    ``click`` performs one click through the game's guarded input and returns False when a guard
-    refused it (the whole helper then gives up without further input).  ``capture`` returns the
-    frame to verify, or None when the caller could not capture safely.  ``avoid`` rejects candidate
-    points (e.g. a neighbouring destructive button).  After every click the pointer is moved to
-    ``park`` (the safe park point), ``settle`` elapses, and only then is the verification frame
-    captured: the game draws its own pointer at the cursor, and a pointer resting on a tick box makes
-    its state read ``unknown``.  ``park`` returns False when its guard refused the move (fail
-    closed); without one, the helper moves ``game.move_to`` to ``layout.park_point()``.
+    Every attempt has the same shape, so each click sees real pointer travel and a fresh hover::
 
-    ``precheck`` (used for the confirm tick box) runs after parking, before each click.  "done"
-    succeeds without a click, so a ticked box is never clicked (a click would untick it); "blocked"
-    stops without a click.  At most ``tries`` clicks are sent, and every offset stays within
-    ``radius``; False means the caller must fail closed.  The first offset tried is the game's
-    remembered ``click_bias``; a successful different offset replaces it.
+        guarded move(park) -> TRAVEL_S -> [precheck capture] -> guarded move(target) -> settle
+        -> click -> settle -> guarded move(park) -> capture -> verify
+
+    ``click`` performs one click through the game's guarded input and returns False when a guard
+    refused it (the whole helper then gives up without further input).  ``move`` is the guarded move
+    to an arbitrary point; ``park`` is the guarded move to ``layout.park_point()``.  Both return
+    False when their guard refused (fail closed); without them, the helper calls ``game.move_to``
+    directly.  ``capture`` returns the frame to verify, or None when the caller could not capture
+    safely.  ``avoid`` rejects candidate points (e.g. a neighbouring destructive button).
+
+    ``precheck`` (used for the confirm tick box) runs after parking and the travel dwell, before the
+    target move and click.  "done" succeeds without a click, so a ticked box is never clicked (a
+    click would untick it); "blocked" stops without a click.  ``record`` receives ``(offset, hit)``
+    for every verified attempt (hit False on a miss) so a caller can report the search in diagnosis.
+
+    At most ``tries`` clicks are sent (default 8), and every offset stays within ``radius``; False
+    means the caller must fail closed.  The first offset tried is the game's remembered
+    ``click_bias``; a successful different offset replaces it.  Consecutive click-downs are kept at
+    least ``CLICK_SPACING_S`` apart on the injected clock, on top of the per-attempt settles.
     """
     if click is None:
         def click(px: int, py: int) -> bool:
             game.click(px, py)
+            return True
+    if move is None:
+        def move(px: int, py: int) -> bool:
+            game.move_to(px, py)
             return True
     if capture is None:
         capture = game.capture
@@ -121,16 +148,18 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
 
     bias = learned_bias(game)
     sent = 0
-    for dx, dy in ordered_offsets(radius, 2, bias):
+    last_click_at: float | None = None
+    for dx, dy in ordered_offsets(radius, CLICK_SPIRAL_STEP, bias):
         if sent >= tries:
             break
         px, py = x + dx, y + dy
         if avoid is not None and avoid(px, py):
             continue
+        # 1. Start every attempt from open ground, dwell briefly, then read the control if asked.
+        if not park():
+            return False
+        clock.sleep(TRAVEL_S)
         if precheck is not None:
-            if not park():
-                return False
-            clock.sleep(settle)
             frame = capture()
             if frame is None:
                 return False
@@ -139,16 +168,29 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
                 return True
             if state == "blocked":
                 return False
-        if not click(px, py):
-            return False
-        sent += 1
-        if not park():
+        # 2. Real pointer travel onto the target, a hover dwell, then the click.
+        if not move(px, py):
             return False
         clock.sleep(settle)
+        if last_click_at is not None:
+            deficit = CLICK_SPACING_S - (clock.now() - last_click_at)
+            if deficit > 0:
+                clock.sleep(deficit)
+        if not click(px, py):
+            return False
+        last_click_at = clock.now()
+        sent += 1
+        clock.sleep(settle)
+        # 3. Park off the control before capturing, so the game's drawn pointer cannot hide it.
+        if not park():
+            return False
         frame = capture()
         if frame is None:
             return False
-        if verify(frame):
+        hit = verify(frame)
+        if record is not None:
+            record((dx, dy), hit)
+        if hit:
             remember_bias(game, (dx, dy))
             return True
     return False

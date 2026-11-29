@@ -16,8 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from .clicking import (click_verified, learned_bias, ordered_offsets, remember_bias,
-                       within_radius)
+from .clicking import (CLICK_SPIRAL_STEP, TRAVEL_S, click_verified, learned_bias,
+                       ordered_offsets, remember_bias, within_radius)
 from .config import Config
 from .decision import decide
 from .digits import read_number
@@ -39,7 +39,7 @@ _GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCRE
 # target is still off/unavailable.  The search radius/step absorb the game's drifting click offset;
 # the per-action click bound keeps a genuinely absent target from being clicked forever.
 CLICK_SEARCH_RADIUS = 12
-CHECKBOX_CLICK_ATTEMPTS = 10
+CHECKBOX_CLICK_ATTEMPTS = 8
 TRADE_BUTTON_CLICK_ATTEMPTS = 3
 # Never send a 交易 retry within this many pixels of the 取消 button's centre.
 CANCEL_FORBIDDEN_RADIUS = 12
@@ -271,16 +271,17 @@ class TradeRunner:
     def _confirm_own(self, reading: TradeReading) -> TradeOutcome | None:
         """Tick our own confirm box with a verified click, retrying a swallowed/offset click.
 
-        ``click_verified`` searches the box centre and deterministic 2 px spiral offsets (radius
-        12 px, ``CHECKBOX_CLICK_ATTEMPTS`` clicks at most), trying the game's remembered
-        ``click_bias`` first.  After every click it parks the pointer off the box, settles, captures
-        and requires ``checkbox_state == "checked"``; a miss tries the next offset.  Before every
-        click it parks and reads the box first: ``checked`` succeeds without clicking (a click would
-        untick it), ``unchecked`` is safe to click, anything else fails closed -- so a checked box is
-        never toggled off.  A refused guard stops immediately; exhaustion still cancels through the
-        existing reject path with the observed states saved as evidence.
+        Every attempt has a real pointer travel: park on open ground, dwell, move onto the box,
+        settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  A miss
+        retries at deterministic 4 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
+        clicks at most), trying the game's remembered ``click_bias`` first.  Before every click it
+        parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
+        ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never
+        toggled off.  A refused guard stops immediately; exhaustion still cancels through the
+        existing reject path with the observed states and the tried offsets saved as evidence.
         """
         observed: list[str] = []
+        attempts: list[tuple[tuple[int, int], bool]] = []
         last: dict[str, object] = {"frame": None, "guard": None}
 
         def click(px: int, py: int) -> bool:
@@ -290,6 +291,16 @@ class TradeRunner:
                 last["guard"] = (reason, frame)
                 return False
             self.game.click(px, py)
+            return True
+
+        def move(px: int, py: int) -> bool:
+            # Move only: the helper settles before it clicks.
+            reason, frame = self._input_problem()
+            self._guard_reason, self._guard_frame = reason, frame
+            if reason is not None:
+                last["guard"] = (reason, frame)
+                return False
+            self.game.move_to(px, py)
             return True
 
         def capture() -> Image:
@@ -321,7 +332,8 @@ class TradeRunner:
         if click_verified(self.game, *checkbox_rect("own", "items").center(), verify=verify,
                           settle=self.cfg.settle_s, clock=self.clock, radius=CLICK_SEARCH_RADIUS,
                           tries=CHECKBOX_CLICK_ATTEMPTS, click=click, capture=capture,
-                          park=park, precheck=precheck):
+                          park=park, move=move, precheck=precheck,
+                          record=lambda offset, hit: attempts.append((offset, hit))):
             return None
         guard = last["guard"]
         if guard is not None:
@@ -335,7 +347,25 @@ class TradeRunner:
             return failed
         path = self._save_diag_frame(frame, "checkbox-mismatch")  # type: ignore[arg-type]
         detail = self._diag_detail("勾选状态", observed, (), path)
+        detail = f"{detail}，{self._offset_detail(attempts)}"
         return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
+
+    def _offset_detail(self, attempts: list[tuple[tuple[int, int], bool | None]]) -> str:
+        """Chinese diagnosis of the offsets tried and the game's last cursor offset.
+
+        ``attempts`` is ``(offset, hit)`` per verified click, ``hit`` None for a 交易 click that was
+        sent but cannot be verified directly.  The game's ``last_click_offset`` (the residual between
+        the requested and the effective pointer, set by ``LiveGame.click``) is appended when the
+        game exposes it.
+        """
+        def outcome(hit: bool | None) -> str:
+            return "发送" if hit is None else ("命中" if hit else "未命中")
+
+        tried = "、".join(f"({dx:+d},{dy:+d}){outcome(hit)}" for (dx, dy), hit in attempts)
+        parts = [f"尝试偏移：{tried or '无'}"]
+        residual = getattr(self.game, "last_click_offset", None)
+        parts.append(f"最后光标偏移：{residual if residual is not None else '未知'}")
+        return "，".join(parts)
 
     def _finalize(self, total: int, reading: TradeReading) -> TradeOutcome:
         """Auto mode: wait until 交易 is enabled, click it, and wait out the counterparty.
@@ -351,10 +381,12 @@ class TradeRunner:
         other side, so no more clicks are sent.  After the last contemplated click the window is given
         the full ``finalize_timeout_s`` to close (a slow counterparty is legitimate), polling every
         ``settle_s`` and honouring the stop event and the game window.  Only when that final wait times
-        out does the existing timeout/cancel path run.  Offsets come from the same radius-12 2 px
+        out does the existing timeout/cancel path run.  Offsets come from the same radius-12 4 px
         spiral (the remembered ``click_bias`` first), and a spiral offset is never within 12 px of the
-        取消 button's centre.  After every click the pointer is parked before the captures that read
-        the button's state, so a pointer resting on it cannot make the state read ``unknown``.
+        取消 button's centre.  Every attempt gets fresh pointer travel (park, dwell, move onto the
+        button) so the click is more likely to register, and after every click the pointer is parked
+        before the captures that read the button's state, so a pointer resting on it cannot make the
+        state read ``unknown``.
         """
         not_ready = self._wait_trade_button_enabled(reading)
         if not_ready is not None:
@@ -365,7 +397,7 @@ class TradeRunner:
         bias = learned_bias(self.game)
         points: list[tuple[int, int]] = []
         offsets: list[tuple[int, int]] = []
-        for dx, dy in ordered_offsets(CLICK_SEARCH_RADIUS, 2, bias):
+        for dx, dy in ordered_offsets(CLICK_SEARCH_RADIUS, CLICK_SPIRAL_STEP, bias):
             point = (centre_x + dx, centre_y + dy)
             if within_radius(point, cancel_centre, CANCEL_FORBIDDEN_RADIUS):
                 continue
@@ -375,6 +407,7 @@ class TradeRunner:
                 break
 
         last: dict[str, object] = {"frame": None, "outcome": None}
+        clicked_offsets: list[tuple[int, int]] = []
 
         def capture() -> Image:
             frame = self._capture()
@@ -400,9 +433,17 @@ class TradeRunner:
 
         def after_final_timeout() -> TradeOutcome:
             # Re-capture before deciding: still a trade window -> guarded 取消; unknown screen -> stop.
-            return self._after_finalize_timeout(self._capture(), total, reading)
+            return self._after_finalize_timeout(
+                self._capture(), total, reading,
+                detail=self._offset_detail([(o, None) for o in clicked_offsets]))
 
         for index, ((px, py), offset) in enumerate(zip(points, offsets)):
+            # Fresh pointer travel: park on open ground, dwell, then move onto the button.  The
+            # parked capture proves the button is still enabled; the pointer is off it, so its
+            # state is readable.
+            if not self._park(settle=False):
+                return self._input_failure(reading)
+            self.clock.sleep(TRAVEL_S)
             reason, frame = self._input_problem()
             self._guard_reason, self._guard_frame = reason, frame
             if reason is not None:
@@ -411,8 +452,12 @@ class TradeRunner:
                 # The button turned grey/unknown (popup, redraw, other side changed): never click.
                 last["frame"] = frame
                 return self._after_finalize_timeout(frame, total, reading)
+            self.game.move_to(px, py)
+            self.clock.sleep(self.cfg.settle_s)
             self.game.click(px, py)
+            clicked_offsets.append(offset)
             clicked_at = self.clock.now()
+            self.clock.sleep(self.cfg.settle_s)
             # The pointer now rests on the button; park before the captures that read its state, so
             # the game's drawn pointer cannot turn "enabled" into "unknown".  A closed window needs
             # no park (and the guard then refuses one), so this is a no-op on success.
@@ -470,7 +515,8 @@ class TradeRunner:
             self.clock.sleep(self._poll())
 
     def _after_finalize_timeout(self, frame: Image, total: int,
-                                reading: TradeReading) -> TradeOutcome:
+                                reading: TradeReading,
+                                detail: str | None = None) -> TradeOutcome:
         """Still a trade window: cancel and give up.  Any other screen: stop all input, don't click."""
         if self._view_of(frame) is None:
             self.stop.set()
@@ -478,7 +524,8 @@ class TradeRunner:
         failed = self._guarded_cancel(reading)
         if failed is not None:
             return failed
-        return self._finish("cancelled", ("FINALIZE_TIMEOUT",), None, reading)
+        reasons = ("FINALIZE_TIMEOUT", detail) if detail else ("FINALIZE_TIMEOUT",)
+        return self._finish("cancelled", reasons, None, reading)
 
     # ---- run_forever helpers --------------------------------------------------------------------------------
     def _wait_for_window(self) -> bool:

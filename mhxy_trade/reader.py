@@ -217,7 +217,7 @@ class TradeReader:
             if click_verified(self.game, *point, verify=matches, settle=self.cfg.settle_s,
                               clock=self.clock, radius=12, tries=VIEW_SWITCH_TRIES,
                               click=self._click_guarded, capture=self._capture_confirmed,
-                              park=self._park_move):
+                              park=self._park_move, move=self._move_guarded):
                 return verified[-1]
             if not warmed_up and attempt + 1 < VIEW_SWITCH_ATTEMPTS:
                 self._click(warmup_point())
@@ -254,12 +254,24 @@ class TradeReader:
     def _park_move(self) -> bool:
         """Move to the safe park point through the input guard (no settle; the helper settles).
 
-        ``click_verified`` calls this after every click and before each verification capture, so the
-        game's own pointer is off the tab and cannot change what the capture shows.  A refused guard
-        raises ``ReadError`` exactly like a refused click; it never returns False.
+        ``click_verified`` calls this before every target move (so the click starts from open ground)
+        and after every click (before each verification capture).  The game's own pointer is thus off
+        the tab and cannot change what the capture shows.  A refused guard raises ``ReadError``
+        exactly like a refused click; it never returns False.
         """
         self._guard_input()
         self.game.move_to(*park_point())
+        self._require_window()
+        return True
+
+    def _move_guarded(self, x: int, y: int) -> bool:
+        """Move onto ``(x, y)`` through the input guard (no settle; the helper settles).
+
+        This gives every tab click real pointer travel from the park point, so the game sees a fresh
+        hover instead of a burst of clicks at one position.  A refused guard raises ``ReadError``.
+        """
+        self._guard_input()
+        self.game.move_to(x, y)
         self._require_window()
         return True
 

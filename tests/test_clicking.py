@@ -1,6 +1,9 @@
-from mhxy_trade.clicking import click_verified, ordered_offsets, spiral_offsets, within_radius
+from mhxy_trade.clicking import (CLICK_SPIRAL_STEP, CLICK_SPACING_S, TRAVEL_S, click_verified,
+                                 ordered_offsets, spiral_offsets, within_radius)
 from mhxy_trade.layout import park_point
 from tests.fakes import FakeClock
+
+PARK = park_point()
 
 
 class _ClickGame:
@@ -22,10 +25,13 @@ class _ClickGame:
 
 
 def test_first_click_misses_then_the_first_offset_hits():
-    game = _ClickGame({(102, 100)})
+    game = _ClickGame({(104, 100)})
     clock = FakeClock()
     assert click_verified(game, 100, 100, verify=lambda p: p in game.hits, settle=0, clock=clock)
-    assert game.clicks == [(100, 100), (102, 100)]  # exactly two clicks
+    assert game.clicks == [(100, 100), (104, 100)]  # exactly two clicks
+    # Every click is preceded by a real pointer travel: park, then the target.
+    assert game.moves[:2] == [PARK, (100, 100)]
+    assert game.moves[2] == PARK  # ...and parked again before the verification capture
 
 
 def test_all_offsets_miss_returns_false_after_the_bound():
@@ -33,26 +39,27 @@ def test_all_offsets_miss_returns_false_after_the_bound():
     clock = FakeClock()
     assert not click_verified(game, 100, 100, verify=lambda p: False, settle=0,
                               clock=clock, radius=5, tries=5)
-    assert game.clicks == [(100, 100), (102, 100), (100, 102), (98, 100), (100, 98)]
+    assert game.clicks == [(100, 100), (104, 100), (100, 104), (96, 100), (100, 96)]
     assert all(within_radius(p, (100, 100), 5) for p in game.clicks)
 
 
 def test_a_forbidden_zone_is_never_clicked_and_offsets_stay_within_radius():
-    game = _ClickGame({(98, 100)})
+    game = _ClickGame({(96, 100)})
     clock = FakeClock()
-    forbidden = (102, 100)
+    forbidden = (104, 100)
     assert click_verified(game, 100, 100, verify=lambda p: p in game.hits, settle=0,
                           clock=clock, radius=5, tries=5,
                           avoid=lambda px, py: within_radius((px, py), forbidden, 1))
     assert forbidden not in game.clicks
-    assert game.clicks == [(100, 100), (100, 102), (98, 100)]  # (102, 100) skipped
+    assert game.clicks == [(100, 100), (100, 104), (96, 100)]  # (104, 100) skipped
     assert all(within_radius(p, (100, 100), 5) for p in game.clicks)
 
 
 def test_spiral_offsets_are_deterministic_and_bounded():
-    offsets = spiral_offsets(5)
-    assert offsets[:5] == [(0, 0), (2, 0), (0, 2), (-2, 0), (0, -2)]
-    assert all(abs(dx) <= 5 and abs(dy) <= 5 for dx, dy in offsets)
+    offsets = spiral_offsets(12)
+    assert offsets[:5] == [(0, 0), (4, 0), (0, 4), (-4, 0), (0, -4)]
+    assert CLICK_SPIRAL_STEP == 4
+    assert all(abs(dx) <= 12 and abs(dy) <= 12 for dx, dy in offsets)
     assert len(set(offsets)) == len(offsets)
 
 
@@ -70,7 +77,105 @@ def test_a_refused_guard_stops_without_further_clicks():
     assert refused["n"] == 1 and game.clicks == []
 
 
-# ---- confirm tick box: parking, learned bias and drift --------------------------------------------------------
+# ---- fresh pointer travel per attempt ---------------------------------------------------------------------------
+class _SwallowFirstClicks:
+    """Swallows the first ``swallow`` clicks, then accepts the next one (state flips to checked)."""
+
+    def __init__(self, swallow: int = 2) -> None:
+        self.calls: list[tuple] = []
+        self.swallowed = swallow
+        self.checked = False
+
+    def move_to(self, x: int, y: int) -> None:
+        self.calls.append(("move", x, y))
+
+    def click(self, x: int, y: int) -> None:
+        self.calls.append(("click", x, y))
+        if self.swallowed > 0:
+            self.swallowed -= 1
+            return
+        self.checked = True
+
+    def capture(self) -> bool:
+        self.calls.append(("capture",))
+        return self.checked
+
+    @property
+    def clicks(self) -> list[tuple[int, int]]:
+        return [call[1:] for call in self.calls if call[0] == "click"]
+
+
+def test_swallowed_clicks_are_retried_after_a_park_travel_sequence():
+    # The game swallows the first two clicks; only the third, after a fresh park -> target travel,
+    # registers.  Every attempt must be: move(park) -> move(target) -> click -> move(park) -> capture.
+    game = _SwallowFirstClicks(swallow=2)
+    clock = FakeClock()
+    assert click_verified(game, 100, 100, verify=lambda checked: checked, settle=0, clock=clock)
+    assert len(game.clicks) == 3
+    offsets = [(0, 0), (4, 0), (0, 4)]
+    expected: list[tuple] = []
+    for dx, dy in offsets:
+        expected += [("move", *PARK), ("move", 100 + dx, 100 + dy),
+                     ("click", 100 + dx, 100 + dy), ("move", *PARK), ("capture",)]
+    assert game.calls == expected
+
+
+class _NeedsTravel:
+    """Accepts a click only when the immediately preceding move came from the park point."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.checked = False
+        self._parked = False
+        self._came_from_park = False
+
+    def move_to(self, x: int, y: int) -> None:
+        self.calls.append(("move", x, y))
+        if (x, y) == PARK:
+            self._parked = True
+        else:
+            self._came_from_park = self._parked
+            self._parked = False
+
+    def click(self, x: int, y: int) -> None:
+        self.calls.append(("click", x, y))
+        if self._came_from_park:
+            self.checked = True
+
+    def capture(self) -> bool:
+        self.calls.append(("capture",))
+        return self.checked
+
+    @property
+    def clicks(self) -> list[tuple[int, int]]:
+        return [call[1:] for call in self.calls if call[0] == "click"]
+
+
+def test_a_click_that_requires_travel_succeeds_on_the_first_attempt():
+    game = _NeedsTravel()
+    clock = FakeClock()
+    assert click_verified(game, 100, 100, verify=lambda checked: checked, settle=0, clock=clock)
+    assert game.clicks == [(100, 100)]  # one click, because the travel made it land
+    assert game.calls[:3] == [("move", *PARK), ("move", 100, 100), ("click", 100, 100)]
+
+
+def test_click_downs_are_spaced_on_the_injected_clock():
+    times: list[float] = []
+    clock = FakeClock()
+
+    class _Recorder(_SwallowFirstClicks):
+        def click(self, x: int, y: int) -> None:
+            times.append(clock.now())
+            super().click(x, y)
+
+    game = _Recorder(swallow=2)
+    assert click_verified(game, 100, 100, verify=lambda checked: checked, settle=0.01, clock=clock)
+    assert len(times) == 3
+    assert all(b - a >= CLICK_SPACING_S - 1e-9 for a, b in zip(times, times[1:]))
+    assert TRAVEL_S == 0.15
+
+
+# ---- confirm tick box: parking, learned bias and drift ----------------------------------------------------------
 CX, CY = 100, 100
 
 
@@ -130,51 +235,50 @@ def _search(game: _CheckboxGame, tries: int = 10) -> bool:
 
 
 def test_checkbox_hot_offset_is_found_after_bias_and_spiral_and_is_parked_before_capture():
-    # The box reacts only at (6, -4); the search must try the (0, 0) bias and then the spiral until
+    # The box reacts only at (8, -8); the search must try the (0, 0) bias and then the spiral until
     # that ring, and park the pointer before *every* state capture (precheck and verification).
-    game = _CheckboxGame((6, -4))
-    all_offsets = list(ordered_offsets(12, 2, (0, 0)))
-    expected = all_offsets[:all_offsets.index((6, -4)) + 1]
+    game = _CheckboxGame((8, -8))
+    all_offsets = list(ordered_offsets(12, CLICK_SPIRAL_STEP, (0, 0)))
+    expected = all_offsets[:all_offsets.index((8, -8)) + 1]
     assert _search(game, tries=len(all_offsets))  # enough budget to reach the far offset
     assert game.clicks == [(CX + dx, CY + dy) for dx, dy in expected]
-    park = park_point()
     for index, call in enumerate(game.calls):
         if call[0] == "capture":
-            assert index > 0 and game.calls[index - 1] == ("move", *park)
+            assert index > 0 and game.calls[index - 1] == ("move", *PARK)
 
 
 def test_an_already_checked_checkbox_is_never_clicked():
     game = _CheckboxGame((0, 0), checked=True)
     assert _search(game)
     assert game.clicks == []  # the precheck saw "checked" and stopped before any click
-    assert game.calls == [("move", *park_point()), ("capture",)]
+    assert game.calls == [("move", *PARK), ("capture",)]
 
 
 def test_learned_click_bias_is_tried_first_on_the_next_action():
-    game = _CheckboxGame((2, 0))
+    game = _CheckboxGame((4, 0))
     assert _search(game)
-    assert game.clicks == [(CX, CY), (CX + 2, CY)]  # bias (0, 0) first, then the spiral hits
-    assert game.click_bias == (2, 0)
+    assert game.clicks == [(CX, CY), (CX + 4, CY)]  # bias (0, 0) first, then the spiral hits
+    assert game.click_bias == (4, 0)
     game.reset()
     assert _search(game)
-    assert game.clicks == [(CX + 2, CY)]  # the learned offset is the very first click now
+    assert game.clicks == [(CX + 4, CY)]  # the learned offset is the very first click now
 
 
 def test_click_offset_drift_between_two_actions_is_absorbed_by_the_search():
-    game = _CheckboxGame((2, 0))
+    game = _CheckboxGame((4, 0))
     assert _search(game)
-    assert game.click_bias == (2, 0)
-    game.reset(hot=(0, 2))  # the working offset drifted between the two actions
+    assert game.click_bias == (4, 0)
+    game.reset(hot=(0, 4))  # the working offset drifted between the two actions
     assert _search(game)
-    # Learned bias (2, 0) misses, then the spiral's (0, 0) misses and (0, 2) lands.
-    assert game.clicks == [(CX + 2, CY), (CX, CY), (CX, CY + 2)]
-    assert game.click_bias == (0, 2)
+    # Learned bias (4, 0) misses, then the spiral's (0, 0) misses and (0, 4) lands.
+    assert game.clicks == [(CX + 4, CY), (CX, CY), (CX, CY + 4)]
+    assert game.click_bias == (0, 4)
 
 
 def test_the_search_is_bounded_and_never_leaves_the_radius():
     game = _CheckboxGame((12, 12))  # reachable in the spiral, but far beyond the click bound
-    assert not _search(game, tries=10)
-    assert len(game.clicks) == 10
+    assert not _search(game, tries=8)
+    assert len(game.clicks) == 8
     assert all(max(abs(x - CX), abs(y - CY)) <= 12 for x, y in game.clicks)
-    assert all((x - CX) % 2 == 0 and (y - CY) % 2 == 0 for x, y in game.clicks)
-
+    assert all((x - CX) % CLICK_SPIRAL_STEP == 0 and (y - CY) % CLICK_SPIRAL_STEP == 0
+               for x, y in game.clicks)

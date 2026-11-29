@@ -318,15 +318,38 @@ def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
 
 
 def test_own_confirm_that_only_reacts_at_an_offset_takes_two_clicks(one_item_trade):
-    # The effective pointer is 2 px right: the centre click is verified as a miss, the spiral offset
-    # ticks the box; exactly two clicks and no third (which would untick it).
-    s = one_item_trade(own_confirm_hot_offset=(2, 0))
+    # The effective pointer is 4 px right: the centre click is verified as a miss, the first spiral
+    # offset ticks the box; exactly two clicks and no third (which would untick it).
+    s = one_item_trade(own_confirm_hot_offset=(4, 0))
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
     box = checkbox_rect("own", "items")
     clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
     cx, cy = center(box)
-    assert clicks == [("click", cx, cy), ("click", cx + 2, cy)]
+    assert clicks == [("click", cx, cy), ("click", cx + 4, cy)]
+
+
+def test_checkbox_mismatch_reports_the_tried_offsets_and_last_cursor_offset(one_item_trade, tmp_path):
+    # When the tick never sticks, the Chinese detail must name every offset tried and the game's last
+    # cursor offset (unknown on the fake, which does not expose LiveGame.last_click_offset).
+    s = one_item_trade(checkbox_sticks=False)
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
+    detail = out.reasons[1]
+    assert "尝试偏移：" in detail and "最后光标偏移：" in detail
+    assert "未命中" in detail and "(+0,+0)" in detail and "(+4,+0)" in detail
+    # One 4 px spiral offset per attempt, eight attempts capped.
+    assert detail.count("未命中") == 8
+
+
+def test_every_trade_click_is_preceded_by_fresh_pointer_travel(one_item_trade):
+    s = one_item_trade(after_trade="gone")
+    assert s.runner(mode="auto").run_once().kind == "completed"
+    actions = s.game.actions
+    click_at = actions.index(("click", *center(trade_button_rect())))
+    assert actions[click_at - 2] == ("move", *park_point())             # park on open ground...
+    assert actions[click_at - 1] == ("move", *center(trade_button_rect()))  # ...then onto the button
 
 
 def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):

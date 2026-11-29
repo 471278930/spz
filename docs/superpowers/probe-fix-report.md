@@ -1675,3 +1675,71 @@ $ python -m pytest -q
 519 passed in 34.80s
 ```
 
+## Fresh pointer travel per click
+
+两次现场宽螺旋点击探测（召唤兽标签）给出互相矛盾的结论：A 次在偏移 (0,0) 首次点击即成功；B 次在
+20 个位置全部失败，只在 (-8,+4) 成功。偏移并不稳定——游戏更像是在短时间内于几乎同一位置收到
+多枚合成点击时**吞掉**其中一些（没有真实指针移动、没有新的悬停）。因此共享的验证点击助手改为
+“每次尝试都有真实指针行程”，并配合更保守的节奏。
+
+### 变更（file:line）
+
+- `mhxy_trade/clicking.py`
+  - 新增常量 `CLICK_SPIRAL_STEP = 4`、`TRAVEL_S = 0.15`、`CLICK_SPACING_S = 0.25`；
+    `spiral_offsets` 默认步长改为 4（半径 12）。
+  - `click_verified` 每次尝试固定为：受守卫的 `move_to(park_point())` → `sleep(0.15)` →
+    （可选）precheck 截图 → 受守卫的 `move_to(target)` → `sleep(settle)` → click →
+    `sleep(settle)` → 受守卫的 `move_to(park_point())` → capture → verify。新增 `move`（任意点
+    受守卫移动，返回 False 即 fail closed）与 `record(offset, hit)` 参数；两次点击按下之间强制
+    至少 0.25 秒（在 settle 之外）。默认 `tries=8`，仍先试 `click_bias` 再走螺旋。
+  - precheck 语义不变（`done` 不点击、`blocked` 不点击），因此已勾选确认框绝不被反选。
+- `mhxy_trade/runner.py`
+  - `CHECKBOX_CLICK_ATTEMPTS = 8`；`_confirm_own` 传入受守卫的 `move` 和 `record`，失败详情为
+    原有逐次勾选状态 + `尝试偏移：(+0,+0)未命中、…` + `最后光标偏移：…`（读
+    `LiveGame.last_click_offset`，假对象没有时为“未知”）。
+  - `_finalize` 每次交易点击前同样先 `_park` → 睡 0.15 秒 → 在停车状态下重新确认按钮仍为
+    `enabled` → 移到按钮 → settle → 点击；偏移改用 4 px 螺旋（仍最多 3 个、仍避开取消按钮
+    12 px）。最终超时的 `FINALIZE_TIMEOUT` 详情附带已发送的偏移与最后光标偏移。
+- `mhxy_trade/reader.py`：`_switch_view` 传入新的 `_move_guarded`，使每个标签点击同样有真实
+  指针行程；预热、4 次尝试 × 3 个偏移的上限与所有守卫保持不变。
+- `tools/click_calibration.py`：四个校准动作（召唤兽 / 物品 / 勾选 / 取消勾选）全部改走
+  生产用的 `click_verified`，并在报告中逐项打印解析出的偏移（`解析偏移：(dx,dy)`，已处于目标
+  状态时打印“无需点击”）。
+
+### 测试（全部使用假对象，不接触真实窗口/输入）
+
+- `tests/test_clicking.py`
+  - `test_swallowed_clicks_are_retried_after_a_park_travel_sequence`：假对象吞掉前两次点击，第三次
+    成功；断言每次尝试精确为 `move(park) → move(target) → click → move(park) → capture`，恰好
+    3 次点击。
+  - `test_a_click_that_requires_travel_succeeds_on_the_first_attempt`：只有“上一步来自停车点”的
+    点击才生效；首次尝试即成功，恰好 1 次点击。
+  - `test_click_downs_are_spaced_on_the_injected_clock`：三次点击按下间隔均 ≥ 0.25 秒。
+  - 既有 bias 优先、螺旋边界、禁止区、已勾选不点击等测试按 4 px 螺旋更新。
+- `tests/test_runner.py`
+  - `test_checkbox_mismatch_reports_the_tried_offsets_and_last_cursor_offset`：失败详情包含 8 个
+    未命中偏移与“最后光标偏移”。
+  - `test_every_trade_click_is_preceded_by_fresh_pointer_travel`：交易点击前两步是
+    `move(park)`、`move(交易按钮)`。
+  - 仅按偏移生效的确认框改用 4 px 偏移（`(4,0)`）。
+- `tests/test_reader.py`：标签热区改用 4 px；因每次尝试新增停车/移动守卫截图，验证截图索引与
+  预热/停止阈值按新序列更新。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_clicking.py tests/test_runner.py tests/test_reader.py -q
+111 passed in 26.36s
+```
+
+```text
+$ python -m pytest -q
+524 passed in 37.26s
+```
+
+### 说明
+
+- 未新增依赖；所有面向操作者的消息仍为中文；测试全程不接触真实窗口/输入。
+- 现场复验：重跑 `python tools/click_calibration.py`，每个动作应打印 `解析偏移：…`；若某个动作
+  返回失败，报告会列出尝试过的偏移，结合 `LiveGame.last_click_offset` 判断游戏偏移规律。
+
