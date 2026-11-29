@@ -1921,3 +1921,59 @@ $ python -m pytest -q
   仍未传 `initial_offset`）；交易按钮 70×23，2 px 偏移仍在按钮内。
 - 预算、输入方式交替、失焦点击、守卫与 finalize 语义均未改动；未新增依赖；测试不接触真实窗口/输入。
 
+## Interpolated pointer path
+
+现场证据：几分钟前还能生效的点击，在后续一次运行中完全不被游戏接收（在 ±4 px、SendInput 与
+SetCursorPos+mouse_event 两种通道、共 12 次已验证尝试全部被忽略；画面停留在「物品」，交易窗口
+明明已打开）。最可能的原因是：游戏在看到多次自动化活动后，会拒绝把指针瞬移到目标的合成输入。
+
+### 变更（file:line）
+
+- `mhxy_trade/winapi.py:49` 新增路径参数：`_PATH_MOVES_MIN, _PATH_MOVES_MAX = 6, 10`、
+  每步 `10–25 ms`、驻留 `60–120 ms` 的随机区间。
+- `mhxy_trade/winapi.py:385-416` `LiveGame._sleep` / `_move_point` / `_travel_to`：从
+  `GetCursorPos` 读取当前位置，向目标插值出 6–10 个绝对移动点（最后一个点精确等于目标），
+  每点后短随机停顿；所有点都夹取到客户区内；当前位置不可读时退化为单次移动。
+- `mhxy_trade/winapi.py:418-425` 新增 `LiveGame.move_path_to`：供 `click_verified` 的
+  park→target 新鲜移动使用，停车本身仍用单次跳转的 `move_to`。
+- `mhxy_trade/winapi.py:427-476` `click` 用 `_travel_to` 走路径、驻留后再读回纠偏；原有
+  偏移补偿、`last_click_offset`、`CursorWarpError`、按下前/松开前守护与失败释放全部保留。
+- `mhxy_trade/winapi.py:478-508` `click_alt` 同样走路径（每个点用 `SetCursorPos`，最后一点
+  精确等于目标），按键仍用 `mouse_event`。
+- `mhxy_trade/clicking.py:203-211` `click_verified` 的默认 `move` 优先调用
+  `game.move_path_to`（不存在时回退 `move_to`），使 park→target 不再瞬移。
+- `LiveGame.__init__` 新增可选 `clock` 参数（默认 `None` 用真实时间），用于测试观测停顿。
+
+### 覆盖测试
+
+- `tests/test_winapi_guards.py:246` 点击发送 6–10 个移动事件、最后一点精确为目标，且所有
+  按键事件都在整条路径之后。
+- `tests/test_winapi_guards.py:262` 路径步停顿落在 `10–25 ms`、驻留落在 `60–120 ms`，
+  按下/松开间 `0.05 s` 保持不变。
+- `tests/test_winapi_guards.py:272` 路径后窗口失焦时，在按下之前停止且不发送任何按键。
+- `tests/test_winapi_guards.py:285` 指针从客户区外出发时，所有插值点仍夹在客户区内。
+- `tests/test_winapi_guards.py:294` `click_alt` 用 `SetCursorPos` 走路径（末点为目标），
+  按键用 `mouse_event`。
+- `tests/test_winapi_guards.py:165,190` 原有纠偏/拒绝测试改为按路径语义断言（末段路径点 →
+  纠偏点，共 3 次纠偏、不发送按键）。
+- `tests/test_clicking.py:225` `click_verified` 的 park→target 走 `move_path_to`，停车仍走
+  `move_to`。
+
+### 命令与输出
+
+```text
+$ python -m pytest tests/test_winapi_guards.py tests/test_clicking.py -q
+52 passed in 0.23s
+```
+
+```text
+$ python -m pytest -q
+543 passed in 37.85s
+```
+
+### 说明
+
+- 未新增依赖；面向操作者的消息仍为中文；测试不接触真实窗口/输入。
+- 偏移、学习偏差、预算、输入方式交替、失焦点击、按钮门控、禁区与 finalize 语义均未改动。
+- 路径点被夹取到客户区：实时指针在客户区外时，最前面的插值点会贴在客户区边缘，随后平滑进入目标。
+

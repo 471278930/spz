@@ -203,6 +203,34 @@ def test_a_click_that_requires_travel_succeeds_on_the_first_attempt():
     assert game.calls[:3] == [("move", *PARK), ("move", 100, 100), ("click", 100, 100)]
 
 
+class _PathAwareGame:
+    """A game that exposes move_path_to: parking stays direct, the park->target travel is a path."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def move_to(self, x: int, y: int) -> None:
+        self.calls.append(("move", x, y))
+
+    def move_path_to(self, x: int, y: int) -> None:
+        self.calls.append(("path", x, y))
+
+    def click(self, x: int, y: int) -> None:
+        self.calls.append(("click", x, y))
+
+    def capture(self) -> bool:
+        return True
+
+
+def test_the_fresh_travel_uses_the_interpolated_path_when_available():
+    # Park may stay a direct move_to, but the park -> target move must end with the paced path, not
+    # a teleport (LiveGame.move_path_to); a fake without it keeps using move_to as before.
+    game = _PathAwareGame()
+    assert click_verified(game, 100, 100, verify=lambda frame: True, settle=0, clock=FakeClock())
+    assert game.calls[:3] == [("move", *PARK), ("path", 100, 100), ("click", 100, 100)]
+    assert ("move", 100, 100) not in game.calls  # the target travel never teleports
+
+
 def test_click_downs_are_spaced_on_the_injected_clock():
     times: list[float] = []
     clock = FakeClock()

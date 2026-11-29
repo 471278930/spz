@@ -202,7 +202,13 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
                 return True
     if move is None:
         def move(px: int, py: int) -> bool:
-            game.move_to(px, py)
+            # The fresh park -> target travel must not teleport: prefer a paced interpolated path
+            # when the game exposes one (LiveGame.move_path_to); fakes without it keep move_to.
+            path_move = getattr(game, "move_path_to", None)
+            if path_move is not None:
+                path_move(px, py)
+            else:
+                game.move_to(px, py)
             return True
     if capture is None:
         capture = game.capture

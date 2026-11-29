@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import random
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -40,6 +41,14 @@ _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _KEYEVENTF_KEYUP = 0x0002
 _VK_BACK = 0x08
 _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+
+# The game stops registering synthetic clicks that teleport the pointer straight onto the target
+# after it has seen repeated automated activity.  A click therefore travels from the current cursor
+# position to the target in short interpolated absolute moves with a small pause between them, then
+# dwells on the target: the pointer arrives the way a hand would, instead of jumping.
+_PATH_MOVES_MIN, _PATH_MOVES_MAX = 6, 10
+_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S = 0.010, 0.025
+_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S = 0.060, 0.120
 
 
 @dataclass(frozen=True)
@@ -324,9 +333,11 @@ def _offset_exceeds(actual: tuple[int, int], target: tuple[int, int], limit: int
 
 
 class LiveGame:
-    def __init__(self, win: GameWindow, method: str = "grab"):
+    def __init__(self, win: GameWindow, method: str = "grab", clock: Clock | None = None):
         self.win = win
         self.method = method
+        # Optional injected clock (tests use it to observe the paced sleeps); without one, real time.
+        self._clock = clock
         # Signed residual (actual - intended) of the most recent click's cursor position, in screen
         # pixels.  Exposed for diagnostics; (0, 0) before the first click or when it cannot be read.
         self.last_click_offset: tuple[int, int] = (0, 0)
@@ -371,31 +382,74 @@ class LiveGame:
         self._require_ready()
         _send(self._abs_move(x, y))
 
+    def _sleep(self, seconds: float) -> None:
+        (self._clock.sleep if self._clock is not None else time.sleep)(seconds)
+
+    def _move_point(self, point: tuple[int, int], *, setcursor: bool) -> None:
+        if setcursor:
+            win32api.SetCursorPos(point)
+        else:
+            _send(self._abs_move_screen(*point))
+
+    def _travel_to(self, target: tuple[int, int], client: Rect, *, setcursor: bool = False) -> None:
+        """Walk the pointer from the current cursor position to ``target`` in a paced path.
+
+        The path is 6-10 interpolated absolute moves (the last one exactly ``target``), each followed
+        by a short randomized pause; every point is clamped to the game's client area.  Without a
+        readable cursor position it falls back to a single move, since there is nothing to start from.
+        """
+        start = _get_cursor_pos()
+        if start is None:
+            self._move_point(target, setcursor=setcursor)
+            return
+        steps = random.randint(_PATH_MOVES_MIN, _PATH_MOVES_MAX)
+        max_x, max_y = client.x + client.w - 1, client.y + client.h - 1
+        for i in range(1, steps + 1):
+            if i == steps:
+                point = target
+            else:
+                fraction = i / steps
+                point = (round(start[0] + (target[0] - start[0]) * fraction),
+                         round(start[1] + (target[1] - start[1]) * fraction))
+            point = (min(max(point[0], client.x), max_x), min(max(point[1], client.y), max_y))
+            self._move_point(point, setcursor=setcursor)
+            self._sleep(random.uniform(_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S))
+
+    def move_path_to(self, x: int, y: int) -> None:
+        """Move to client (x, y) along the paced interpolated path (used for a fresh park -> target).
+
+        Parking itself can stay a single ``move_to`` jump; this is the travel that must not teleport.
+        """
+        self._require_ready()
+        c = self._client()
+        self._travel_to((c.x + x, c.y + y), c)
+
     def click(self, x: int, y: int) -> None:
         """Move to client (x, y), defeat the game's cursor warp, then press and release the left button.
 
         The game is reported to keep its drawn/effective mouse position offset from the desktop
         cursor and to warp the OS cursor (``SetCursorPos``) between our absolute move and the
-        button-down, so a click can land somewhere other than the requested point.  After each move
-        the real cursor is read back; a residual above 2 px earns a corrective move to
-        ``p + (p - actual)`` (which cancels an additive warp), for up to 3 corrections.  The final
-        residual is kept in ``last_click_offset``.  When the cursor still cannot be brought within
-        6 px the click is refused without pressing a button; a 2..6 px residual is accepted (the
-        cursor is right there, within the control).  Foreground re-checks between the move and the
-        down, and between the down and the up, are unchanged, and a loss between down and up still
-        releases the button before failing closed.
+        button-down, so a click can land somewhere other than the requested point.  The pointer is
+        first walked to the target in a paced interpolated path (``_travel_to``) and dwells there
+        briefly.  After that the real cursor is read back; a residual above 2 px earns a corrective
+        move to ``p + (p - actual)`` (which cancels an additive warp), for up to 3 corrections.  The
+        final residual is kept in ``last_click_offset``.  When the cursor still cannot be brought
+        within 6 px the click is refused without pressing a button; a 2..6 px residual is accepted
+        (the cursor is right there, within the control).  Foreground re-checks between the move and
+        the down, and between the down and the up, are unchanged, and a loss between down and up
+        still releases the button before failing closed.
         """
         self._require_ready()
         c = self._client()
         target = (c.x + x, c.y + y)
-        _send(self._abs_move_screen(*target))
-        time.sleep(0.05)
+        self._travel_to(target, c)
+        self._sleep(random.uniform(_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S))
         actual = _get_cursor_pos()
         corrections = 0
         while actual is not None and _offset_exceeds(actual, target, 2) and corrections < 3:
             # Pre-compensate: if the game adds its own offset to every command, this lands on target.
             _send(self._abs_move_screen(2 * target[0] - actual[0], 2 * target[1] - actual[1]))
-            time.sleep(0.05)
+            self._sleep(0.05)
             actual = _get_cursor_pos()
             corrections += 1
         if actual is None:
@@ -412,7 +466,7 @@ class LiveGame:
         # we were correcting, a down+up would land on whatever is now in front.
         self._require_ready()
         _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
-        time.sleep(0.05)
+        self._sleep(0.05)
         if not self.window_ok():
             # Never leave the left button held: release it first, then fail closed.
             _send(_mouse(_MOUSEEVENTF_LEFTUP))
@@ -424,19 +478,19 @@ class LiveGame:
     def click_alt(self, x: int, y: int) -> None:
         """Click the same client point through the alternate input channel.
 
-        ``SetCursorPos`` positions the OS cursor (pywin32 takes one ``(x, y)`` tuple), then
-        ``mouse_event`` presses and releases the left button -- the same sequence the input probe
-        found also switches the trade view.  ``click`` (SendInput) is left unchanged; the verified
-        click alternates the two because the game does not swallow both in the same way.  The
-        readiness checks are the same as ``click``: before moving, before pressing, and between the
-        press and the release (a window lost then still releases the button before failing closed).
-        The residual cursor position is kept in ``last_click_offset`` for diagnostics.
+        ``SetCursorPos`` walks the pointer to the target along the same paced interpolated path,
+        then ``mouse_event`` presses and releases the left button -- the same sequence the input
+        probe found also switches the trade view.  ``click`` (SendInput) is left unchanged; the
+        verified click alternates the two because the game does not swallow both in the same way.
+        The readiness checks are the same as ``click``: before moving, before pressing, and between
+        the press and the release (a window lost then still releases the button before failing
+        closed).  The residual cursor position is kept in ``last_click_offset`` for diagnostics.
         """
         self._require_ready()
         c = self._client()
         target = (c.x + x, c.y + y)
-        win32api.SetCursorPos(target)
-        time.sleep(0.05)
+        self._travel_to(target, c, setcursor=True)
+        self._sleep(random.uniform(_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S))
         actual = _get_cursor_pos()
         if actual is None:
             self.last_click_offset = (0, 0)
@@ -445,7 +499,7 @@ class LiveGame:
         # Re-check between the move and the button-down: the window may have left the foreground.
         self._require_ready()
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        time.sleep(0.05)
+        self._sleep(0.05)
         if not self.window_ok():
             # Never leave the left button held: release it first, then fail closed.
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
