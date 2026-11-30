@@ -266,6 +266,33 @@ def test_a_refused_press_is_reported_as_refused():
     assert result.outcome == "REFUSED"
 
 
+def test_press_in_place_presses_when_the_pointer_has_not_moved():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    pressed = []
+    game = SimpleNamespace(pointer_client=world.read_pointer, press=lambda: pressed.append(world.pointer))
+    aimer = make_aimer(world)
+    result = aimer.aim_press(game, RECT, capture=world.capture, move=world.move,
+                             press=lambda: aimer.press_in_place(game))
+    assert result.outcome == "pressed" and pressed == [world.pointer]
+
+
+def test_press_in_place_refuses_when_the_pointer_moved_after_the_last_measurement():
+    # Someone nudged the mouse (or the game warped it) between the final measurement and the press:
+    # the measured tip no longer says where the click would land, so nothing may be pressed.
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    pressed = []
+    game = SimpleNamespace(pointer_client=world.read_pointer, press=lambda: pressed.append(world.pointer))
+    aimer = make_aimer(world)
+
+    def press_after_a_nudge() -> bool:
+        world.pointer = (world.pointer[0] + 60, world.pointer[1])
+        return aimer.press_in_place(game)
+
+    result = aimer.aim_press(game, RECT, capture=world.capture, move=world.move, press=press_after_a_nudge)
+    assert pressed == []
+    assert result.outcome == "NOT_CONVERGED"            # an aim failure to retry, not a guard refusal
+
+
 def test_log_without_a_last_result_or_a_log_does_nothing(tmp_path):
     world = World([(12, -5)], reroll=False, start=(335, 111))
     make_aimer(world).log("x")                                    # no AimLog

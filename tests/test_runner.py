@@ -1161,3 +1161,68 @@ def test_a_grey_button_is_never_aimed_at(one_item_trade, tmp_path):
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled" and out.reasons[0] == "TRADE_BUTTON_DISABLED"
     assert _trade_presses(s.game) == []
+
+
+# ---- the last gate before a 交易 press: stop, window loss, close, glitches and a nudged mouse --------------------
+def _on_nth_capture_with_tip_on_the_trade_button(scenario, nth, action):
+    """Run ``action(game)`` just before the nth capture taken while the sprite tip sits on 交易.
+
+    With one offset and one correction move, capture 1 and 2 are the two agreeing final
+    measurements of the aim, and capture 3 is the input guard's own capture right before the press.
+    """
+    game, world = scenario.game, scenario.game.cursor_world
+    real, seen, centre = game.capture, [0], trade_button_rect().center()
+
+    def capture():
+        if world.tip(game.pointer_client()) == centre:
+            seen[0] += 1
+            if seen[0] == nth:
+                action(game)
+        return real()
+
+    game.capture = capture
+
+
+def _lose_window(game):
+    game.window_ok_flag = False
+
+
+@pytest.mark.parametrize("nth,action_name", [(2, "stop"), (2, "window_lost"), (3, "closed")])
+def test_nothing_is_pressed_when_the_run_is_cut_off_at_the_last_gate(one_item_trade, tmp_path, nth, action_name):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    action = {"stop": lambda g: s.stop.set(), "window_lost": _lose_window,
+              "closed": lambda g: g.close_trade_window_when(lambda _: True)}[action_name]
+    _on_nth_capture_with_tip_on_the_trade_button(s, nth, action)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted"
+    assert _trade_presses(s.game) == []
+    assert len(s.game.press_points) == PRESSES_BEFORE_TRADE
+
+
+def test_a_nudged_mouse_never_presses_the_cancel_button_instead_of_trade(one_item_trade, tmp_path):
+    # Between the last measurement and the press the pointer is moved so that the sprite tip would
+    # land on 取消.  Pressing there would close the window, which the runner reads as "completed".
+    s = one_item_trade(after_trade="gone", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    cx, cy = cancel_button_rect().center()
+
+    def nudge(game):
+        game.move_to(cx - FAR[0], cy - FAR[1])
+
+    _on_nth_capture_with_tip_on_the_trade_button(s, 3, nudge)
+    out = s.runner(mode="auto").run_once()
+    assert not any(in_rect(cancel_button_rect(), p) for p in s.game.press_points)
+    assert out.kind == "completed" and len(_trade_presses(s.game)) == 1     # the next attempt re-aimed
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_one_transient_absent_frame_does_not_stop_an_aimed_trade_press(one_item_trade, tmp_path, nth):
+    # A single grab can miss the window while it is still open (tearing / redraw).  The reader
+    # already samples again; the aimed guards, which now run on every measurement, must too.
+    s = one_item_trade(after_trade="gone", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    _on_nth_capture_with_tip_on_the_trade_button(
+        s, nth, lambda g: g.make_trade_window_absent_on_captures(g.capture_count + 1))
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed" and len(_trade_presses(s.game)) == 1

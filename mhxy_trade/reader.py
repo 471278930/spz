@@ -375,9 +375,10 @@ class TradeReader:
     def _press_guarded(self) -> bool:
         """Press the left button where the pointer is, through the input guard (aimed mode)."""
         self._guard_input()
-        self.game.press()
+        assert self.aimer is not None
+        pressed = self.aimer.press_in_place(self.game)
         self._require_window()
-        return True
+        return pressed
 
     def _capture_confirmed(self) -> Image:
         """Capture and double-confirm the trade window is present; raise if it truly closed."""

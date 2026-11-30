@@ -29,7 +29,7 @@ from .layout import (cancel_button_rect, checkbox_rect, neutral_point, neutral_r
                      silver_rect, trade_button_rect)
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
-from .reader import AimCursorLost, ReadError, TradeReader
+from .reader import TRADE_WINDOW_SAMPLES, AimCursorLost, ReadError, TradeReader
 from .templates import TemplateStore
 from .ui_state import checkbox_state, detect_view, trade_button_state, trade_window_present
 
@@ -795,7 +795,25 @@ class TradeRunner:
         coordinates would land in the game world.  The predicate is the same one the cancel guard
         has always used: not stopped, game window healthy, a fresh capture still shows the trade
         window, and its view is detectable.
+
+        Aimed clicking runs this guard on every measurement, move and press (10-20 times a click),
+        so one transiently black or half-drawn grab would otherwise end an otherwise good click.
+        With an aimer an apparently absent window or unrecognisable view is therefore sampled again
+        (``TRADE_WINDOW_SAMPLES`` in all, ``settle_s`` apart, like the reader's double-check);
+        only a problem that persists through every sample refuses.  A stop or a lost game window
+        refuses at once, and the legacy path (no aimer) takes exactly one sample as before.
         """
+        reason, frame = self._input_problem_once()
+        if self.aimer is None:
+            return reason, frame
+        for _ in range(TRADE_WINDOW_SAMPLES - 1):
+            if reason not in ("NO_WINDOW", "UNKNOWN_SCREEN"):
+                break
+            self.clock.sleep(self.cfg.settle_s)
+            reason, frame = self._input_problem_once()
+        return reason, frame
+
+    def _input_problem_once(self) -> tuple[str | None, Image | None]:
         if self.stop.is_set():
             return "STOPPED", self._last_frame
         if not self.game.window_ok():
@@ -881,8 +899,8 @@ class TradeRunner:
     def _aim_press(self) -> bool:
         if not self._aim_guard():
             return False
-        self.game.press()
-        return True
+        assert self.aimer is not None
+        return self.aimer.press_in_place(self.game)
 
     def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS) -> str:
         """Aim the cursor tip at ``rect`` and press once, without verifying the result.

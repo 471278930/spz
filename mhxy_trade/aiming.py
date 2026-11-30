@@ -209,6 +209,8 @@ class Aimer:
         self.clock = clock
         self._log = log
         self.last: AimResult | None = None
+        self._armed: tuple[int, int] | None = None     # where the pointer was when the tip was last measured
+        self._drifted = False
 
     def aim_press(self, game, rect: Rect, *, capture: Callable[[], Image | None],
                   move: Callable[[int, int], bool], press: Callable[[], bool]) -> AimResult:
@@ -217,13 +219,39 @@ class Aimer:
         ``capture``, ``move`` and ``press`` are the caller's guarded callbacks; ``press`` returns
         False when its guard refused.  The result is kept in ``self.last`` (and not logged: the
         caller logs it with ``log`` once it knows whether the click hit).
+
+        The caller's ``press`` should end in ``press_in_place``: its own guard takes a fresh capture
+        after the last measurement, and a pointer moved in that gap (a hand on the mouse, a game
+        warp) makes the measured tip stale.  Such a press is not sent and the aim counts as
+        ``NOT_CONVERGED`` (worth another attempt), not as a refusal.
         """
         result = aim(rect, finder=self.finder, capture=capture, pointer=game.pointer_client,
                      move=move, sleep=self.clock.sleep)
         if result.outcome == OUTCOME_AIMED:
-            result = replace(result, outcome=OUTCOME_PRESSED if press() else OUTCOME_REFUSED)
+            self._armed, self._drifted = result.pointer, False
+            try:
+                pressed = press()
+            finally:
+                self._armed = None
+            if pressed:
+                outcome = OUTCOME_PRESSED
+            else:
+                outcome = OUTCOME_NOT_CONVERGED if self._drifted else OUTCOME_REFUSED
+            result = replace(result, outcome=outcome)
         self.last = result
         return result
+
+    def press_in_place(self, game) -> bool:
+        """Press the left button now -- but only if the pointer is still where the tip was measured.
+
+        Meant to be the last step of a caller's guarded ``press`` callback, after its guard.  False
+        (nothing pressed) when the pointer moved since the measurement.
+        """
+        if self._armed is not None and game.pointer_client() != self._armed:
+            self._drifted = True
+            return False
+        game.press()
+        return True
 
     def log(self, control: str, hit: bool | None = None) -> None:
         if self._log is not None and self.last is not None:

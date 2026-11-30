@@ -540,6 +540,27 @@ def test_a_swallowed_aimed_press_is_retried_with_a_fresh_aim(enrolled, fixture_f
     assert in_rect(items, game.press_points[2])
 
 
+def test_a_nudged_mouse_does_not_press_where_the_tip_was_not_measured(enrolled, fixture_frame, tmp_path):
+    # The pointer is moved in the gap between the final measurement and the press: the press must be
+    # withheld and the aim redone, never sent at the stale position.
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    centre = tab_rect("summons").center()
+    real, seen = game.capture, [0]
+
+    def capture():
+        if game.cursor_world.tip(game.pointer_client()) == centre:
+            seen[0] += 1
+            if seen[0] == 3:                              # the guard's own capture before the press
+                game.move_to(600 - FAR[0], 300 - FAR[1])
+        return real()
+
+    game.capture = capture
+    r = aimed_reader(game, enrolled, tmp_path).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert game.stray_clicks == []
+    assert all(in_rect(tab_rect("summons"), p) or in_rect(tab_rect("items"), p) for p in game.press_points)
+
+
 def test_cursor_never_found_raises_aim_cursor_lost_and_sets_stop(enrolled, fixture_frame, tmp_path):
     game = aimed_game(fixture_frame, CursorWorld(sprite_visible=False))
     stop = threading.Event()
