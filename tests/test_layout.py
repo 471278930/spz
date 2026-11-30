@@ -174,6 +174,22 @@ def test_warmup_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
     assert tuple(int(c) for c in f1[y, x]) == (102, 147, 50)
 
 
+def test_neutral_rect_is_static_clear_and_big_enough(fixture_frame):
+    # The aimed defocus click needs a target the tip can sit well inside (a 1x1 point cannot take the
+    # 3 px margin): a flat strip of the dialog that no control, tooltip or probe touches.
+    rect = layout.neutral_rect()
+    assert rect.w >= 12 and rect.h >= 12
+    first = rect.crop(fixture_frame(1))
+    for n in range(2, 7):
+        assert np.array_equal(rect.crop(fixture_frame(n)), first), n
+    dialog = dialog_rect()
+    assert dialog.x <= rect.x and rect.x + rect.w <= dialog.x + dialog.w
+    assert dialog.y <= rect.y and rect.y + rect.h <= dialog.y + dialog.h
+    for name, other in _every_rect():
+        if name != "dialog":
+            assert not _intersects(rect, other), name
+
+
 def test_neutral_point_is_static_and_clear_of_every_control(fixture_frame):
     # The defocus click must land on a static, non-interactive spot inside the trade dialog, clear
     # of every control (including the tooltip search rectangles) so it can never hit anything.

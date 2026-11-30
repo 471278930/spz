@@ -4,11 +4,11 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from mhxy_trade.aiming import Aimer, AimLog, SpriteFinder
+from mhxy_trade.aiming import AimResult, Aimer, AimLog, SpriteFinder
 from mhxy_trade.clicking import within_radius
 from mhxy_trade.digits import enroll_sample
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_point, park_point,
-                               silver_rect, tab_rect, trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_point, neutral_rect,
+                               park_point, silver_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, AimCursorLost, ReadError, TradeReader)
@@ -990,3 +990,70 @@ def test_an_aim_cursor_lost_read_error_stops_the_run_without_any_click(one_item_
     assert out.kind == "aborted" and out.reasons == ("AIM_CURSOR_LOST", message)
     assert s.stop.is_set()
     assert not any(a[0] in ("click", "press") for a in s.game.actions)
+
+
+# ---- aimed clicks: defocus and the own confirm box -----------------------------------------------------------------
+def test_aimed_confirm_ticks_the_box_with_a_17px_offset(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+    regions = [silver_rect("own"), neutral_rect(), checkbox_rect("own", "items")]
+    assert [in_rect(r, p) for r, p in zip(regions, s.game.press_points[-3:])] == [True, True, True]
+    # the silver box and the neutral strip are not hit-tested controls in the fake: both are 'strays'
+    assert len(s.game.stray_clicks) == 2
+    assert in_rect(silver_rect("own"), s.game.stray_clicks[0]) and in_rect(neutral_rect(), s.game.stray_clicks[1])
+
+
+def test_a_swallowed_confirm_press_is_retried_until_it_ticks(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]), swallow_own_confirm_clicks=1)
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+    box = checkbox_rect("own", "items")
+    assert sum(in_rect(box, p) for p in s.game.press_points) == 2
+
+
+def test_confirm_exhaustion_cancels_and_lists_the_aim_attempts(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]), swallow_own_confirm_clicks=99)
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
+    assert "尝试 4 次" in out.reasons[1] and "已点击但未命中" in out.reasons[1]
+    assert in_rect(cancel_button_rect(), s.game.press_points[-1])
+    assert list((tmp_path / "logs" / "diag").glob("checkbox-mismatch-*.png"))
+
+
+def test_confirm_with_a_vanished_cursor_stops_the_run_without_cancelling(one_item_trade, tmp_path):
+    # Two tab presses, the silver box and the defocus click use the first four presses; then the
+    # sprite is gone (a skin change), so every confirm attempt finds no cursor.
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], hide_after_presses=4))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "aborted" and out.reasons[0] == "AIM_CURSOR_LOST"
+    assert "找不到游戏光标" in out.reasons[1] and "尝试 4 次" in out.reasons[1]
+    assert s.stop.is_set() and len(s.game.press_points) == 4
+
+
+class _StubAimer:
+    """An aimer whose aim always ends the same way (no pressing, no logging)."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def aim_press(self, game, rect, *, capture, move, press):
+        return AimResult(self.outcome, rect.center(), None, None, ())
+
+    def log(self, control, hit=None):
+        pass
+
+
+def test_the_defocus_step_is_skipped_when_it_cannot_be_aimed(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld())
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    runner = s.runner(mode="fill")
+    runner.aimer = _StubAimer("NOT_CONVERGED")
+    assert runner._defocus_after_typing() is True            # best effort: carry on
+    assert s.game.press_points == []
+    runner.aimer = _StubAimer("REFUSED")
+    assert runner._defocus_after_typing() is False           # a guard refusal still fails closed

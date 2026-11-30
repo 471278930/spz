@@ -15,8 +15,8 @@ import numpy as np
 from mhxy_trade.assets import load_assets
 from mhxy_trade.config import Config
 from mhxy_trade.imaging import paste
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, qty_rect, silver_rect,
-                               slot_rect, summon_row_rect, tab_rect, trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, neutral_rect, qty_rect,
+                               silver_rect, slot_rect, summon_row_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
 from tests.helpers import paint_cursor
 
@@ -48,7 +48,8 @@ NATIVE_CURSOR_TIPS = {1: (668, 259), 2: (664, 357), 3: (405, 285), 4: (508, 255)
 
 # Every control the aimed clicks target (the runner tests extend this as controls are aimed at).
 AIM_CONTROL_RECTS: list[Rect] = [tab_rect("items"), tab_rect("summons"), checkbox_rect("own", "items"),
-                                 silver_rect("own"), trade_button_rect(), cancel_button_rect()]
+                                 silver_rect("own"), trade_button_rect(), cancel_button_rect(),
+                                 neutral_rect()]
 
 
 class CursorWorld:

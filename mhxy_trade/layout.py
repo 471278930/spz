@@ -38,6 +38,10 @@ _WARMUP = (900, 580)
 # slot, quantity box, checkbox, view tab, trade/cancel button, tooltip search rectangle and view
 # probe; fixture 01 shows unchanging dialog-background pixels there in every fixture of this view.
 _NEUTRAL = (350, 421)
+# The same strip as a target for the aimed defocus click: a 1x1 point cannot take the tip's safety
+# margin.  Rows y=414..425, x=107..606 are pixel-identical across fixtures 01-06 and below the buttons
+# (which end at y=412) and above the dialog's bottom edge (y=428).
+_NEUTRAL_RECT = (310, 414, 100, 12)
 
 _SLOT_XS = (124, 180, 236)
 _SLOT_SIZE = 52
@@ -182,6 +186,11 @@ def tooltip_search_rect(slot_index: int) -> Rect:
     _check_index(slot_index)
     slot_x = _SLOT_XS[slot_index]
     return _clamped(slot_x - _TOOLTIP_LEFT_OF_SLOT, _TOOLTIP_TOP, slot_x + _TOOLTIP_RIGHT_OF_SLOT, _SLOT_Y["other"])
+
+
+def neutral_rect() -> Rect:
+    """The static, non-interactive strip of the dialog the aimed defocus click aims at (client coordinates)."""
+    return _client(*_NEUTRAL_RECT)
 
 
 def neutral_point() -> tuple[int, int]:
