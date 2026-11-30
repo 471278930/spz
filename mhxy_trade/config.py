@@ -30,6 +30,7 @@ _KEYS = {
     "data_dir",
     "log_dir",
     "tooltip_lines",
+    "aim_clicks",
 }
 
 
@@ -53,6 +54,9 @@ class Config:
     log_dir: Path = Path("logs")
     # Per-item tooltip lines to compare; empty means the default (0, -1).
     tooltip_lines: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    # Click by steering the game's own cursor sprite onto the control (mhxy_trade.aiming) instead of
+    # clicking at the OS pointer.  Off until `tools/aim_check.py` passes on the live game.
+    aim_clicks: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -84,6 +88,8 @@ class Config:
             value = getattr(self, name)
             if not isinstance(value, Path) or not str(value):
                 raise ConfigError(f"配置项 {name} 必须是路径（当前 {value!r}）")
+        if type(self.aim_clicks) is not bool:
+            raise ConfigError(f"配置项 aim_clicks 必须是 true 或 false（当前 {self.aim_clicks!r}）")
         if not isinstance(self.tooltip_lines, dict):
             raise ConfigError("配置项 tooltip_lines 必须是表（物品名 -> 行号列表）")
         for name, lines in self.tooltip_lines.items():
@@ -134,6 +140,7 @@ class Config:
             data_dir=Path(_str_or_default(data, "data_dir", "data")),
             log_dir=Path(_str_or_default(data, "log_dir", "logs")),
             tooltip_lines=tooltip_lines,
+            aim_clicks=data.get("aim_clicks", False),
         )
 
 

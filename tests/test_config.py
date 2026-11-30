@@ -166,6 +166,30 @@ def test_direct_non_finite_timeout_is_refused(value):
     assert "foreground_wait_s" in str(e.value)
 
 
+def test_aim_clicks_defaults_to_off_and_loads_true(tmp_path):
+    assert Config.load(write(tmp_path, 'mode = "observe"\n')).aim_clicks is False
+    assert Config.load(write(tmp_path, 'mode = "observe"\naim_clicks = true\n')).aim_clicks is True
+
+
+@pytest.mark.parametrize("literal", ["1", '"true"', "0", "2.5"])
+def test_aim_clicks_must_be_a_real_boolean(tmp_path, literal):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, f'mode = "observe"\naim_clicks = {literal}\n'))
+    assert "aim_clicks" in str(e.value)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_direct_non_boolean_aim_clicks_is_refused(value):
+    with pytest.raises(ConfigError) as e:
+        Config(mode="observe", aim_clicks=value)
+    assert "aim_clicks" in str(e.value)
+
+
+def test_the_example_config_documents_aim_clicks():
+    text = (Path(__file__).resolve().parent.parent / "config.example.toml").read_text(encoding="utf-8")
+    assert "# aim_clicks = false" in text
+
+
 def test_invalid_toml_is_wrapped_as_config_error(tmp_path):
     with pytest.raises(ConfigError):
         Config.load(write(tmp_path, "mode = observe\n"))
