@@ -1,0 +1,363 @@
+"""Live check of the aimed clicks: does steering the game's cursor tip really hit its controls first time?
+
+Run from your own (administrator) terminal with the trade window open on the 物品 view:
+
+    python tools/aim_check.py
+
+It waits up to 60 seconds for the game window to be in front, then runs the production startup
+self-check (the sprite must be found at the park point) and measures, one aimed click at a time,
+with the production click sequence (park -> dwell -> walk onto the control -> closed-loop aim ->
+press in place -> park -> verify), a single attempt per click:
+
+  1. the two view tabs: 20 clicks, 物品 <-> 召唤兽 (verified by the view that shows afterwards);
+  2. the neutral strip the defocus click uses: 10 clicks (nothing to verify: counted when the tip
+     was found and converged, which is the first real measurement of that spot);
+  3. your own confirm box: your own silver box is filled with 1 first, then 20 clicks that tick and
+     untick it (verified by the box state), and the box and the silver box are put back afterwards.
+
+It only ever clicks the tabs, the own silver box, the neutral strip and the own confirm box: never
+the trade button and never the cancel button.  Ctrl+C stops it.  Every click is also logged by the
+production aim log (logs/<date>/aim.jsonl).  The result is appended to docs/superpowers/aim-check.md;
+"通过" means every tab click and every confirm-box click hit on the first attempt.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from mhxy_trade import layout, ui_state, winapi  # noqa: E402
+from mhxy_trade.aiming import (OUTCOME_CURSOR_NOT_FOUND, OUTCOME_NOT_CONVERGED,  # noqa: E402
+                               OUTCOME_PRESSED, OUTCOME_REFUSED, AimSetupError, build_aimer)
+from mhxy_trade.clicking import click_verified  # noqa: E402
+from mhxy_trade.config import Config  # noqa: E402
+from mhxy_trade.model import Rect  # noqa: E402
+from mhxy_trade.runner import CHECKBOX_CLICK_SETTLE_S  # noqa: E402
+
+WAIT_S = 60
+REPORT = ROOT / "docs" / "superpowers" / "aim-check.md"
+TAB_CLICKS = 20
+NEUTRAL_CLICKS = 10
+BOX_CLICKS = 20
+MAX_REFUSED_IN_A_ROW = 3
+SILVER_CLEAR_BACKSPACES = 8
+OUTCOME_ZH = {
+    OUTCOME_PRESSED: "已点击但未命中",
+    OUTCOME_CURSOR_NOT_FOUND: "找不到游戏光标",
+    OUTCOME_NOT_CONVERGED: "瞄准未收敛",
+    OUTCOME_REFUSED: "被守卫拒绝",
+    "none": "没有开始瞄准（停车被拒绝）",
+}
+
+
+class Abort(RuntimeError):
+    pass
+
+
+class _RealClock:
+    def now(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+# --- the verdict (pure) ----------------------------------------------------------------------
+def _ratio(hits: int, total: int) -> str:
+    percent = "0%" if total == 0 else f"{100 * hits / total:.0f}%"
+    return f"{hits}/{total}（{percent}）"
+
+
+def verdict(tab_hits: int, tab_total: int, box_hits: int, box_total: int) -> str:
+    """"通过" only when every tab click and every confirm-box click hit first time (and there were some)."""
+    detail = f"标签 {_ratio(tab_hits, tab_total)}，确认框 {_ratio(box_hits, box_total)}"
+    ok = tab_total > 0 and box_total > 0 and tab_hits == tab_total and box_hits == box_total
+    return f"{'通过' if ok else '未通过'}：{detail}"
+
+
+# --- measurements ------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Click:
+    hit: bool
+    outcome: str        # what the aim ended with ("pressed", "CURSOR_NOT_FOUND", ...; "none": never started)
+    steps: int          # measurements the aim took
+    seconds: float
+
+
+def summarize(name: str, clicks: list[Click]) -> str:
+    hits = sum(c.hit for c in clicks)
+    measured = [c.steps for c in clicks if c.steps]
+    steps = f"平均测量 {sum(measured) / len(measured):.1f} 次" if measured else "没有测量"
+    seconds = f"平均耗时 {sum(c.seconds for c in clicks) / len(clicks):.1f} 秒" if clicks else "无耗时"
+    line = f"- {name}：首次命中 {_ratio(hits, len(clicks))}，{steps}，{seconds}"
+    misses: dict[str, int] = {}
+    for click in clicks:
+        if not click.hit:
+            label = OUTCOME_ZH.get(click.outcome, click.outcome)
+            misses[label] = misses.get(label, 0) + 1
+    if misses:
+        line += "；未命中原因：" + "、".join(f"{label} ×{n}" for label, n in misses.items())
+    return line
+
+
+class Session:
+    """The live game, the production aimer and the guards every aimed step goes through."""
+
+    def __init__(self, game, aimer, clock, cfg: Config) -> None:
+        self.game, self.aimer, self.clock, self.cfg = game, aimer, clock, cfg
+        self._refused_in_a_row = 0
+
+    # -- guards: window healthy, trade window up, a recognisable view (the production input guard) --
+    def frame(self):
+        if not self.game.window_ok():
+            return None
+        frame = self.game.capture()
+        if not ui_state.trade_window_present(frame):
+            return None
+        try:
+            ui_state.detect_view(frame)
+        except ValueError:
+            return None
+        return frame
+
+    def guard(self) -> bool:
+        return self.frame() is not None
+
+    def move(self, x: int, y: int) -> bool:
+        if not self.guard():
+            return False
+        self.game.move_path_to(x, y)
+        return True
+
+    def press(self) -> bool:
+        if not self.guard():
+            return False
+        self.game.press()
+        return True
+
+    def park(self) -> bool:
+        if not self.guard():
+            return False
+        self.game.move_to(*layout.park_point())
+        return True
+
+    # -- one aimed click with the production sequence, a single attempt ---------------------------
+    def click(self, rect: Rect, control: str, verify, settle: float | None = None) -> Click:
+        seen: list[str] = []
+        steps = [0]
+
+        def aim() -> str:
+            outcome = self.aimer.aim_press(self.game, rect, capture=self.frame, move=self.move,
+                                           press=self.press).outcome
+            seen.append(outcome)
+            steps[0] = len(self.aimer.last.errors) if self.aimer.last else 0
+            return outcome
+
+        def record(outcome: str, hit: bool | None) -> None:
+            self.aimer.log(control, hit)
+
+        started = time.monotonic()
+        hit = click_verified(self.game, *rect.center(), verify=verify,
+                             settle=self.cfg.settle_s if settle is None else settle, clock=self.clock,
+                             tries=1, capture=self.frame, park=self.park, move=self.move,
+                             aim=aim, record_aim=record)
+        click = Click(bool(hit), seen[-1] if seen else "none", steps[0], time.monotonic() - started)
+        refused = click.outcome in (OUTCOME_REFUSED, "none")
+        self._refused_in_a_row = self._refused_in_a_row + 1 if refused else 0
+        if self._refused_in_a_row >= MAX_REFUSED_IN_A_ROW:
+            raise Abort(f"连续 {MAX_REFUSED_IN_A_ROW} 次被守卫拒绝：交易窗口可能已关闭，或被游戏光标图标遮住了识别区域。")
+        return click
+
+    def view(self) -> str | None:
+        frame = self.frame()
+        if frame is None:
+            return None
+        self.park()
+        self.clock.sleep(self.cfg.settle_s)
+        frame = self.frame()
+        return None if frame is None else ui_state.detect_view(frame)
+
+    def box_state(self) -> str:
+        if not self.park():
+            raise Abort("无法停车读取确认框状态（交易窗口不在了？）。")
+        self.clock.sleep(CHECKBOX_CLICK_SETTLE_S)
+        frame = self.frame()
+        if frame is None:
+            raise Abort("读取确认框状态时交易窗口不在了。")
+        return ui_state.checkbox_state(frame, "own", "items")
+
+
+def _why(click: Click) -> str:
+    return f"{click.steps} 次测量" if click.hit else OUTCOME_ZH.get(click.outcome, click.outcome)
+
+
+def _tab_stage(session: Session) -> list[Click]:
+    """20 clicks, each onto the tab of the view that is NOT showing (so a miss can never pass)."""
+    clicks: list[Click] = []
+    for i in range(TAB_CLICKS):
+        current = session.view()
+        if current is None:
+            raise Abort("读不出当前视图（交易窗口不在了？）。")
+        target = "summons" if current == "items" else "items"
+
+        def shows(frame, target=target) -> bool:
+            try:
+                return ui_state.detect_view(frame) == target
+            except ValueError:
+                return False
+
+        click = session.click(layout.tab_rect(target), f"标签:{target}", shows)
+        clicks.append(click)
+        print(f"  标签 {i + 1:2d}/{TAB_CLICKS} → {target:7s} {'命中' if click.hit else '未命中'}（{_why(click)}）")
+    return clicks
+
+
+def _neutral_stage(session: Session) -> list[Click]:
+    clicks: list[Click] = []
+    for i in range(NEUTRAL_CLICKS):
+        click = session.click(layout.neutral_rect(), "中性点失焦", lambda frame: True,
+                              settle=0.15)
+        clicks.append(click)
+        print(f"  中性点 {i + 1:2d}/{NEUTRAL_CLICKS} {'已点击' if click.hit else '失败'}（{_why(click)}）")
+    return clicks
+
+
+def _fill_silver(session: Session, text: str) -> bool:
+    """Aim into the own silver box, replace its content with ``text`` (empty: clear), then leave it."""
+    box = session.click(layout.silver_rect("own"), "己方银两框", lambda frame: True)
+    if not box.hit:
+        return False
+    if not session.guard():
+        raise Abort("输入前交易窗口已不在，没有键入。")
+    session.game.press_backspaces(SILVER_CLEAR_BACKSPACES)
+    time.sleep(0.1)
+    if text:
+        session.game.type_digits(text)
+    neutral = session.click(layout.neutral_rect(), "中性点失焦", lambda frame: True, settle=0.15)
+    return neutral.hit
+
+
+def _box_stage(session: Session) -> list[Click]:
+    clicks: list[Click] = []
+    for i in range(BOX_CLICKS):
+        state = session.box_state()
+        if state == "unknown":
+            raise Abort("读不出己方确认框的状态（被遮住了？）。")
+        wanted = "unchecked" if state == "checked" else "checked"
+
+        def reached(frame, wanted=wanted) -> bool:
+            return ui_state.checkbox_state(frame, "own", "items") == wanted
+
+        click = session.click(layout.checkbox_rect("own", "items"), "己方确认框", reached,
+                              settle=CHECKBOX_CLICK_SETTLE_S)
+        clicks.append(click)
+        word = "勾选" if wanted == "checked" else "取消"
+        print(f"  确认框 {i + 1:2d}/{BOX_CLICKS} {word} {'命中' if click.hit else '未命中'}（{_why(click)}）")
+    return clicks
+
+
+def _restore(session: Session, lines: list[str]) -> None:
+    """Best effort: leave the confirm box unticked and the silver box empty."""
+    try:
+        for _ in range(3):
+            if session.box_state() != "checked":
+                break
+
+            def unticked(frame) -> bool:
+                return ui_state.checkbox_state(frame, "own", "items") == "unchecked"
+
+            session.click(layout.checkbox_rect("own", "items"), "己方确认框", unticked,
+                          settle=CHECKBOX_CLICK_SETTLE_S)
+        left = session.box_state()
+        cleared = _fill_silver(session, "")
+        lines.append(f"- 收尾：确认框 {'已取消' if left != 'checked' else '仍是勾选，请手动取消'}；"
+                     f"银两框 {'已清空' if cleared else '请手动清空'}")
+    except Abort as exc:
+        lines.append(f"- 收尾没有完成：{exc}请手动取消勾选并清空银两框")
+
+
+def _write_report(lines: list[str]) -> None:
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(lines) + "\n"
+    if REPORT.exists():
+        text = REPORT.read_text(encoding="utf-8") + "\n" + text
+    else:
+        text = "# 瞄准点击真机检查\n\n" + text
+    REPORT.write_text(text, encoding="utf-8")
+
+
+def main() -> int:
+    wins = [w for w in winapi.find_game_windows() if w.client.w > 500]
+    if not wins:
+        print("没有找到游戏窗口。")
+        return 2
+    win = wins[0]
+    game = winapi.LiveGame(win)
+    winapi.check_input_elevation(win.pid)
+    print(f"窗口 {hex(win.hwnd)} 客户区 屏幕原点=({win.client.x},{win.client.y})")
+    print(f"请打开交易窗口（物品视图），并在 {WAIT_S} 秒内点击游戏窗口，让它到最前……")
+    sys.stdout.flush()
+    if not winapi.wait_for_foreground(game, WAIT_S):
+        print("游戏窗口没有到最前，退出。")
+        return 2
+
+    clock = _RealClock()
+    cfg = Config(mode="observe", log_dir=ROOT / "logs")
+    try:
+        aimer, offset = build_aimer(game, cfg, clock)
+    except AimSetupError as exc:
+        print(f"自检失败：{exc}")
+        return 2
+    print(f"光标尖端相对系统指针偏移 ({offset[0]},{offset[1]})；开始检查。")
+
+    session = Session(game, aimer, clock, cfg)
+    lines = ["## " + time.strftime("%Y-%m-%d %H:%M:%S"),
+             f"- 自检：光标尖端相对系统指针偏移 ({offset[0]},{offset[1]})"]
+    tabs: list[Click] = []
+    neutral: list[Click] = []
+    boxes: list[Click] = []
+    try:
+        if session.view() is None:
+            print("看不到交易窗口，或认不出当前视图。请先打开交易窗口再运行。")
+            return 2
+        print("1/3 标签往返")
+        tabs = _tab_stage(session)
+        if session.view() != "items":
+            session.click(layout.tab_rect("items"), "标签:items",
+                          lambda frame: ui_state.detect_view(frame) == "items")
+        if session.view() != "items":
+            raise Abort("标签检查结束后回不到物品视图，后面的确认框检查无法进行。")
+        print("2/3 中性点")
+        neutral = _neutral_stage(session)
+        print("3/3 己方确认框（先在己方银两框填入 1）")
+        if not _fill_silver(session, "1"):
+            raise Abort("无法瞄准并点中己方银两框，确认框检查无法进行。")
+        boxes = _box_stage(session)
+    except Abort as exc:
+        lines.append(f"- 中止：{exc}")
+        print(f"中止：{exc}")
+    except KeyboardInterrupt:
+        lines.append("- 被 Ctrl+C 中止")
+        print("收到 Ctrl+C，已停止。")
+    finally:
+        if boxes or neutral:
+            _restore(session, lines)
+        if game.window_ok():
+            game.move_to(*layout.park_point())
+
+    for name, clicks in (("标签往返", tabs), ("中性点失焦", neutral), ("己方确认框", boxes)):
+        if clicks:
+            lines.append(summarize(name, clicks))
+    result = verdict(sum(c.hit for c in tabs), len(tabs), sum(c.hit for c in boxes), len(boxes))
+    lines.append(f"- 结论：**{result}**")
+    _write_report(lines)
+    print("\n".join(lines))
+    return 0 if result.startswith("通过") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
