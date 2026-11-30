@@ -23,6 +23,8 @@ class Assets:
     checkbox_unchecked_other: Image    # other side's unticked box (plain grey), drawn differently from the own one
     trade_button_enabled: Image        # 交易 button, dark red: both sides confirmed, clicking it starts the trade
     trade_button_disabled: Image       # 交易 button, grey: not clickable yet
+    cursor_sprite: Image               # the game's own cursor sprite (27x27); its top-left corner is the click hot spot
+    cursor_sprite_mask: Image          # 27x27x3, 255 where the sprite is opaque, 0 where it blends with the background
 
 
 ASSET_NAMES = tuple(f.name for f in fields(Assets))

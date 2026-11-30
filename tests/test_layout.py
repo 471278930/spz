@@ -256,3 +256,8 @@ def test_assets_have_the_layout_sizes():
     assert a.trade_button_enabled.shape[:2] == (trade_button_rect().h, trade_button_rect().w)
     assert a.trade_button_disabled.shape[:2] == (trade_button_rect().h, trade_button_rect().w)
     assert not np.array_equal(a.trade_button_enabled, a.trade_button_disabled)   # enabled vs grey are different states
+    # the game's own cursor sprite (the top-left corner of the template is the click hot spot)
+    assert a.cursor_sprite.shape == (27, 27, 3)
+    assert a.cursor_sprite_mask.shape == (27, 27, 3)
+    assert set(np.unique(a.cursor_sprite_mask).tolist()) == {0, 255}
+    assert int((a.cursor_sprite_mask[:, :, 0] == 255).sum()) == 375
