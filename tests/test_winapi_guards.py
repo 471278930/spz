@@ -27,6 +27,7 @@ def game(monkeypatch):
     lambda g: g.move_to(5, 5),
     lambda g: g.click(5, 5),
     lambda g: g.click_alt(5, 5),
+    lambda g: g.press(),
     lambda g: g.type_digits("123"),
     lambda g: g.press_backspaces(3),
 ])
@@ -132,6 +133,38 @@ def test_click_alt_releases_the_button_when_the_window_leaves_between_down_and_u
     assert "左键已松开" in str(excinfo.value)
     assert [call[1] for call in calls if call[0] == "mouse"] == [
         winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
+
+
+def test_pointer_client_subtracts_the_client_origin(monkeypatch, game):
+    monkeypatch.setattr(winapi, "_client_rect_screen", lambda hwnd: Rect(10, 8, *CLIENT_SIZE))
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (110, 58))
+    assert game.pointer_client() == (100, 50)
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: None)
+    with pytest.raises(GameWindowNotReady) as excinfo:
+        game.pointer_client()
+    assert "读不到系统指针位置" in str(excinfo.value)
+
+
+def test_press_sends_down_then_up_and_never_moves(monkeypatch, sent, game):
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    game.press()
+    flags = [i.mi.dwFlags for (i,) in sent]
+    assert len(flags) == 2
+    assert flags[0] & winapi._MOUSEEVENTF_LEFTDOWN and flags[1] & winapi._MOUSEEVENTF_LEFTUP
+    assert all(not (f & winapi._MOUSEEVENTF_MOVE) for f in flags)
+
+
+def test_press_releases_the_button_when_the_window_leaves_between_down_and_up(monkeypatch, sent, game):
+    answers = iter([True, False])  # ready before the down, then lost before the up
+    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
+    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
+    with pytest.raises(GameWindowNotReady) as excinfo:
+        game.press()
+    assert "左键已松开" in str(excinfo.value)
+    flags = [i.mi.dwFlags for (i,) in sent]
+    assert flags[0] & winapi._MOUSEEVENTF_LEFTDOWN
+    assert flags[-1] & winapi._MOUSEEVENTF_LEFTUP     # released first, then failed closed
 
 
 def test_client_rect_zero_raises(monkeypatch):

@@ -475,6 +475,33 @@ class LiveGame:
                 "左键已松开，未再发送任何输入")
         _send(_mouse(_MOUSEEVENTF_LEFTUP))
 
+    def pointer_client(self) -> tuple[int, int]:
+        """The OS pointer in client coordinates (``GetCursorPos`` minus the client origin)."""
+        pos = _get_cursor_pos()
+        if pos is None:
+            raise GameWindowNotReady("读不到系统指针位置")
+        c = self._client()
+        return (pos[0] - c.x, pos[1] - c.y)
+
+    def press(self) -> None:
+        """Press and release the left button right where the pointer is, without moving it.
+
+        The aimed click measures the game's cursor sprite and steers the pointer first; this is the
+        press that must follow without any further movement.  The guards are ``click``'s: ready
+        before the down, and a window lost between down and up still releases the button before
+        failing closed.
+        """
+        self._require_ready()
+        _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
+        self._sleep(0.05)
+        if not self.window_ok():
+            # Never leave the left button held: release it first, then fail closed.
+            _send(_mouse(_MOUSEEVENTF_LEFTUP))
+            raise GameWindowNotReady(
+                "游戏窗口在按下与松开鼠标左键之间离开了最前；"
+                "左键已松开，未再发送任何输入")
+        _send(_mouse(_MOUSEEVENTF_LEFTUP))
+
     def click_alt(self, x: int, y: int) -> None:
         """Click the same client point through the alternate input channel.
 
