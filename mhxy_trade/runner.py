@@ -490,6 +490,8 @@ class TradeRunner:
         not_ready = self._wait_trade_button_enabled(reading)
         if not_ready is not None:
             return not_ready
+        if self.aimer is not None:
+            return self._finalize_aimed(total, reading)
 
         centre_x, centre_y = trade_button_rect().center()
         cancel_centre = cancel_button_rect().center()
@@ -584,6 +586,88 @@ class TradeRunner:
                 return last["outcome"]  # type: ignore[return-value]
             return after_final_timeout()
         return after_final_timeout()
+
+    def _finalize_aimed(self, total: int, reading: TradeReading) -> TradeOutcome:
+        """The aimed ``_finalize``: the same decisions, but 交易 is pressed with the cursor tip.
+
+        At most ``AIM_CLICK_ATTEMPTS`` attempts; an aim failure counts as one.  Every attempt walks
+        from open ground onto the button, re-proves from the parked capture that the button is
+        still ``enabled`` (never aimed at while grey/unknown), aims the tip at it and presses once.
+        After a press the window is polled for ``step_timeout_s``: closed -> ``completed``; still
+        open with the button still ``enabled`` (probably swallowed) and attempts left -> aim again;
+        the button changed (our confirm registered) or the attempts are used up -> wait the full
+        ``finalize_timeout_s`` for a slow counterparty, then the timeout/cancel path.  When no
+        attempt could even find the cursor, the run stops (``AIM_CURSOR_LOST``).  The 取消 button is
+        24 px away from 交易, so a tip kept inside 交易 can never reach it.
+        """
+        aimer = self.aimer
+        assert aimer is not None
+        button = trade_button_rect()
+        attempts: list[tuple[str, bool | None]] = []
+
+        def poll(deadline: float) -> tuple[str, TradeOutcome | None, Image | None]:
+            """Poll until the window closes, stop/window loss or ``deadline``: (status, outcome, frame)."""
+            frame = None
+            while True:
+                if self.stop.is_set():
+                    return "stop", self._finish("aborted", ("STOPPED",), None, reading), frame
+                if not self.game.window_ok():
+                    return "stop", self._finish("aborted", ("WINDOW_LOST",), None, reading), frame
+                frame = self._capture()
+                if not trade_window_present(frame):
+                    return "closed", self._finish("completed", (), total, reading), frame
+                if self.clock.now() >= deadline:
+                    return "timeout", None, frame
+                self.clock.sleep(self._poll())
+
+        for index in range(AIM_CLICK_ATTEMPTS):
+            if not self._park(settle=False):
+                return self._input_failure(reading)
+            self.clock.sleep(TRAVEL_S)
+            reason, frame = self._input_problem()
+            self._guard_reason, self._guard_frame = reason, frame
+            if reason is not None:
+                return self._input_failure(reading, reason=reason, frame=frame)
+            if trade_button_state(frame) != "enabled":
+                # Grey/unknown now (popup, redraw, the other side changed something): never aim at it.
+                return self._after_finalize_timeout(frame, total, reading)
+            if not self._aim_move(*button.center()):
+                return self._input_failure(reading)
+            self.clock.sleep(self.cfg.settle_s)
+            result = aimer.aim_press(self.game, button, capture=self._aim_capture,
+                                     move=self._aim_move, press=self._aim_press)
+            aimer.log("交易按钮")
+            if result.outcome == OUTCOME_REFUSED:
+                return self._input_failure(reading)
+            if result.outcome != OUTCOME_PRESSED:
+                attempts.append((result.outcome, None))
+                continue
+            attempts.append((OUTCOME_PRESSED, None))
+            pressed_at = self.clock.now()
+            self.clock.sleep(self.cfg.settle_s)
+            # Park before the captures that read the button's state: the game's drawn cursor resting
+            # on it would turn "enabled" into "unknown".  A closed window needs no park.
+            self._park_if_window_present()
+            status, outcome, frame = poll(pressed_at + self.cfg.step_timeout_s)
+            if status != "timeout":
+                return outcome  # type: ignore[return-value]
+            still_enabled = frame is not None and trade_button_state(frame) == "enabled"
+            if index + 1 < AIM_CLICK_ATTEMPTS and still_enabled:
+                continue  # "nothing changed": the press was swallowed, aim again
+            status, outcome, frame = poll(pressed_at + self.cfg.finalize_timeout_s)
+            if status != "timeout":
+                return outcome  # type: ignore[return-value]
+            return self._after_finalize_timeout(self._capture(), total, reading,
+                                                detail=describe_aim_attempts(attempts))
+        if all_cursor_lost(attempts):
+            self.stop.set()
+            return self._finish(
+                "aborted",
+                ("AIM_CURSOR_LOST",
+                 f"找不到游戏光标，瞄准点击无法工作，已停止；点击交易按钮时{describe_aim_attempts(attempts)}"),
+                None, reading)
+        return self._after_finalize_timeout(self._capture(), total, reading,
+                                            detail=describe_aim_attempts(attempts))
 
     def _wait_trade_button_enabled(self, reading: TradeReading) -> TradeOutcome | None:
         """Poll 交易 until it is exactly ``enabled``; cancel without any click on timeout.

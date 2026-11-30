@@ -1057,3 +1057,107 @@ def test_the_defocus_step_is_skipped_when_it_cannot_be_aimed(one_item_trade, tmp
     assert s.game.press_points == []
     runner.aimer = _StubAimer("REFUSED")
     assert runner._defocus_after_typing() is False           # a guard refusal still fails closed
+
+
+# ---- aimed clicks: the 交易 button -------------------------------------------------------------------------------
+# Presses before the trade button in an auto run: two tab switches, the silver box, the defocus
+# strip and the confirm box.
+PRESSES_BEFORE_TRADE = 5
+
+
+def _trade_presses(game):
+    return [p for p in game.press_points if in_rect(trade_button_rect(), p)]
+
+
+def _record_trade_press_time(scenario, key="t"):
+    marker = {key: None}
+    real_press = scenario.game.press
+
+    def press():
+        real_press()
+        if marker[key] is None and in_rect(trade_button_rect(), scenario.game.press_points[-1]):
+            marker[key] = scenario.clock.now()
+
+    scenario.game.press = press
+    return marker
+
+
+def _break_aiming_after_the_confirm_press(scenario):
+    """From the 交易 stage on every move re-rolls the cursor offset, so no aim can converge."""
+    world, real_press = scenario.game.cursor_world, scenario.game.press
+
+    def press():
+        real_press()
+        if len(scenario.game.press_points) == PRESSES_BEFORE_TRADE:
+            world.offsets, world.reroll = NON_CONVERGING, "every"
+
+    scenario.game.press = press
+
+
+def test_aimed_trade_click_completes_with_a_17px_offset(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="gone", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    assert len(_trade_presses(s.game)) == 1
+    assert all(in_rect(silver_rect("own"), p) or in_rect(neutral_rect(), p) for p in s.game.stray_clicks)
+
+
+def test_a_swallowed_trade_press_is_retried_with_a_fresh_aim(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="gone", swallow_trade_clicks=1, cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    assert s.runner(mode="auto").run_once().kind == "completed"
+    assert len(_trade_presses(s.game)) == 2
+
+
+def test_the_aimed_trade_budget_is_four_presses_and_never_nears_cancel(one_item_trade, tmp_path):
+    # The window never closes and the button stays enabled: four aimed presses, then the full
+    # finalize wait, then the existing cancel path.  Never a fifth press, never near 取消.
+    s = one_item_trade(after_trade="same", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "cancelled" and out.reasons[0] == "FINALIZE_TIMEOUT"
+    assert "尝试 4 次" in out.reasons[1]
+    presses = _trade_presses(s.game)
+    assert len(presses) == 4
+    assert not any(in_rect(cancel_button_rect(), p) for p in presses)
+    assert in_rect(cancel_button_rect(), s.game.press_points[-1])      # then the (aimed) cancel
+
+
+def test_aim_failures_never_press_the_trade_button(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    _break_aiming_after_the_confirm_press(s)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons == ("AIM_FAILED",)    # the cancel cannot be aimed either
+    assert _trade_presses(s.game) == [] and not s.stop.is_set()
+
+
+def test_a_cursor_that_vanishes_before_the_trade_button_stops_the_run(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], hide_after_presses=PRESSES_BEFORE_TRADE))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "aborted" and out.reasons[0] == "AIM_CURSOR_LOST"
+    assert "交易按钮" in out.reasons[1] and s.stop.is_set()
+    assert _trade_presses(s.game) == [] and len(s.game.press_points) == PRESSES_BEFORE_TRADE
+
+
+def test_a_slow_counterparty_after_the_aimed_press_is_not_cancelled(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="disabled", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, step_timeout_s=1, finalize_timeout_s=40, settle_s=0.05,
+                    log_dir=tmp_path / "logs")
+    marker = _record_trade_press_time(s)
+    s.game.close_trade_window_when(
+        lambda g: marker["t"] is not None and s.clock.now() - marker["t"] >= 25)
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed"
+    assert len(_trade_presses(s.game)) == 1
+    assert not any(in_rect(cancel_button_rect(), p) for p in s.game.press_points)
+
+
+def test_a_grey_button_is_never_aimed_at(one_item_trade, tmp_path):
+    s = one_item_trade(trade_button_never_enables=True, cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "cancelled" and out.reasons[0] == "TRADE_BUTTON_DISABLED"
+    assert _trade_presses(s.game) == []
