@@ -8,7 +8,7 @@ trade/cancel buttons.  Every call is recorded so tests can assert the actions ta
 """
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Literal, Sequence
 
 import numpy as np
 
@@ -18,6 +18,7 @@ from mhxy_trade.imaging import paste
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, qty_rect, silver_rect,
                                slot_rect, summon_row_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
+from tests.helpers import paint_cursor
 
 # The simulated UI settles instantly, so tests can use a short (but non-zero) settle time and a
 # one-second step timeout; neither is ever slept for real (FakeClock only accumulates).
@@ -38,6 +39,57 @@ _FIRST_GLYPH_X, _FIRST_GLYPH_Y, _GLYPH_GAP = 5, 5, 2
 
 def _in_rect(rect: Rect, x: int, y: int) -> bool:
     return rect.x <= x < rect.x + rect.w and rect.y <= y < rect.y + rect.h
+
+
+# Where the game's own cursor sits in the live reference screenshots (fixtures 01-09); see
+# tests/test_aiming.py, which pins them with the sprite finder.
+NATIVE_CURSOR_TIPS = {1: (668, 259), 2: (664, 357), 3: (405, 285), 4: (508, 255), 5: (410, 253),
+                      6: (481, 303), 7: (136, 348), 8: (210, 346), 9: (269, 364)}
+
+# Every control the aimed clicks target (the runner tests extend this as controls are aimed at).
+AIM_CONTROL_RECTS: list[Rect] = [tab_rect("items"), tab_rect("summons"), checkbox_rect("own", "items"),
+                                 silver_rect("own"), trade_button_rect(), cancel_button_rect()]
+
+
+class CursorWorld:
+    """The game draws its own cursor sprite, and the sprite's tip -- not the OS pointer -- decides clicks.
+
+    The tip sits ``offset`` away from the OS pointer.  ``offsets`` are used in order (the first one
+    before any move).  ``reroll`` says when the next one takes over: ``"long"`` -- a single move of
+    at least ``long_move_px`` (what the live game was observed to do: a jump from the park point
+    gives a new offset, small corrections keep it); ``"every"`` -- every move (the worst case);
+    ``"never"`` -- the first one forever.  ``hit="pointer"`` models a game that clicks at the OS
+    pointer.  The sprite can be hidden from the start or after some presses (a skin change).
+    """
+
+    def __init__(self, offsets: Sequence[tuple[int, int]] = ((14, -6),),
+                 reroll: Literal["long", "every", "never"] = "long", long_move_px: int = 30,
+                 hit: Literal["tip", "pointer"] = "tip", sprite_visible: bool = True,
+                 hide_after_presses: int | None = None) -> None:
+        if reroll not in ("long", "every", "never") or hit not in ("tip", "pointer"):
+            raise ValueError("bad CursorWorld options")
+        self.offsets = list(offsets)
+        self.reroll, self.long_move_px, self.hit = reroll, long_move_px, hit
+        self.sprite_visible, self.hide_after_presses = sprite_visible, hide_after_presses
+        self.presses = 0
+        self._index = 0
+
+    @property
+    def offset(self) -> tuple[int, int]:
+        return self.offsets[self._index % len(self.offsets)]
+
+    def moved(self, old: tuple[int, int], new: tuple[int, int]) -> None:
+        distance = max(abs(new[0] - old[0]), abs(new[1] - old[1]))
+        if self.reroll == "every" or (self.reroll == "long" and distance >= self.long_move_px):
+            self._index += 1
+
+    def tip(self, pointer: tuple[int, int]) -> tuple[int, int]:
+        return (pointer[0] + self.offset[0], pointer[1] + self.offset[1])
+
+    @property
+    def sprite_drawn(self) -> bool:
+        return self.sprite_visible and (self.hide_after_presses is None
+                                        or self.presses < self.hide_after_presses)
 
 
 class FakeClock:
@@ -67,7 +119,8 @@ class ScriptedGame:
                  swallow_own_confirm_clicks: int = 0,
                  tab_hot_offset: tuple[int, int] | None = None,
                  own_confirm_hot_offset: tuple[int, int] | None = None,
-                 require_defocus_for_checkbox: bool = False) -> None:
+                 require_defocus_for_checkbox: bool = False,
+                 cursor_world: CursorWorld | None = None) -> None:
         if after_trade not in ("gone", "popup", "same", "disabled"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -130,6 +183,14 @@ class ScriptedGame:
         self._unknown_view_captures: set[int] = set()  # these captures are unrecognizable but present
         self._absent_captures: set[int] = set()  # these captures transiently miss the trade window
         self.trades_presented = 1            # how many distinct trade windows have been shown
+        # With a cursor world the game draws its own cursor sprite and clicks by its tip; the aim
+        # primitives exist only then, so a game without a world looks exactly like it always did.
+        self.cursor_world = cursor_world
+        self.press_points: list[tuple[int, int]] = []   # where every press/click really landed
+        if cursor_world is not None:
+            self.pointer_client = self._world_pointer_client
+            self.move_path_to = self._world_move_path_to
+            self.press = self._world_press
 
     # ---- test setup -----------------------------------------------------------------------------------------
     def set_view_frames(self, items: Image | None = None, summons: Image | None = None,
@@ -290,6 +351,7 @@ class ScriptedGame:
                 self._captures_since_own_confirm += 1
             self._paint_trade_button(out)
         self._maybe_draw_cursor(out)
+        self._maybe_paint_sprite(out)
         if not self._gone:
             self._maybe_draw_pointer_segment(out)
         if not self._gone and self.capture_count in self._absent_captures:
@@ -305,6 +367,14 @@ class ScriptedGame:
     def click(self, x: int, y: int) -> None:
         self._record(("click", x, y))
         self._set_mouse(x, y)
+        self._press_at_pointer()
+
+    def _press_at_pointer(self) -> None:
+        """A left press where the game is looking: the sprite's tip in a cursor world."""
+        x, y = self._hit_point()
+        if self.cursor_world is not None:
+            self.cursor_world.presses += 1
+        self.press_points.append((x, y))
         was_focused = self._edit_focused
         # Clicking into the silver edit box focuses it; clicking anywhere else leaves it.
         self._edit_focused = _in_rect(silver_rect("own"), x, y)
@@ -459,7 +529,7 @@ class ScriptedGame:
     # ---- internals ------------------------------------------------------------------------------------------
     def _record(self, call: tuple) -> None:
         self.calls.append(call)
-        if call[0] in ("move", "click", "type", "backspaces"):
+        if call[0] in ("move", "click", "type", "backspaces", "press"):
             self.actions.append(call)
             self._idle_captures = 0
         elif call[0] == "capture":
@@ -492,7 +562,30 @@ class ScriptedGame:
         frame[y0:y0 + 13, x:x + 2] = (150, 150, 150)          # grey vertical bar
         frame[y0 + 4:y0 + 9, x - 3:x + 5] = (0, 255, 255)     # cyan diamond around it
 
+    def _hit_point(self) -> tuple[int, int]:
+        world = self.cursor_world
+        if world is not None and world.hit == "tip":
+            return world.tip((self._x, self._y))
+        return (self._x, self._y)
+
+    def _world_pointer_client(self) -> tuple[int, int]:
+        return (self._x, self._y)
+
+    def _world_move_path_to(self, x: int, y: int) -> None:
+        self.move_to(x, y)
+
+    def _world_press(self) -> None:
+        self._record(("press",))
+        self._press_at_pointer()
+
+    def _maybe_paint_sprite(self, frame: Image) -> None:
+        world = self.cursor_world
+        if world is not None and world.sprite_drawn:
+            paint_cursor(frame, world.tip((self._x, self._y)))
+
     def _set_mouse(self, x: int, y: int) -> None:
+        if self.cursor_world is not None:
+            self.cursor_world.moved((self._x, self._y), (x, y))
         self._x, self._y = x, y
         hit = self._slot_at(x, y)
         if hit is not None:

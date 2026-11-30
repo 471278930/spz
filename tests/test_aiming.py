@@ -12,12 +12,11 @@ from mhxy_trade.aiming import (AIM_ITERS, LOCATE_TRIES, LOCATE_WAIT_S, AimLog, A
                                SpriteFinder, aim, aim_roi, all_cursor_lost, describe_aim_attempts,
                                locate, tip_inside)
 from mhxy_trade.model import Rect
-from tests.fakes import FakeClock
+from tests.fakes import NATIVE_CURSOR_TIPS, FakeClock
 from tests.helpers import paint_cursor
 
 # Where the game's own cursor sits in the live reference screenshots (their ground truth).
-NATIVE_SPRITES = {1: (668, 259), 2: (664, 357), 3: (405, 285), 4: (508, 255), 5: (410, 253),
-                  6: (481, 303), 7: (136, 348), 8: (210, 346), 9: (269, 364)}
+NATIVE_SPRITES = NATIVE_CURSOR_TIPS
 FULL_FRAME = Rect(0, 0, 1036, 831)
 
 
