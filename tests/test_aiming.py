@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -9,10 +10,11 @@ import numpy as np
 import pytest
 
 from mhxy_trade.aiming import (AIM_ITERS, LOCATE_TRIES, LOCATE_WAIT_S, AimLog, AimResult, Aimer,
-                               SpriteFinder, aim, aim_roi, all_cursor_lost, describe_aim_attempts,
-                               locate, tip_inside)
+                               AimSetupError, SpriteFinder, aim, aim_roi, all_cursor_lost,
+                               build_aimer, describe_aim_attempts, locate, tip_inside)
+from mhxy_trade.layout import park_point
 from mhxy_trade.model import Rect
-from tests.fakes import NATIVE_CURSOR_TIPS, FakeClock
+from tests.fakes import CFG, NATIVE_CURSOR_TIPS, CursorWorld, FakeClock, ScriptedGame
 from tests.helpers import paint_cursor
 
 # Where the game's own cursor sits in the live reference screenshots (their ground truth).
@@ -284,3 +286,34 @@ def test_all_cursor_lost():
     assert not all_cursor_lost([])
     assert all_cursor_lost([("CURSOR_NOT_FOUND", None)] * 3)
     assert not all_cursor_lost([("CURSOR_NOT_FOUND", None), ("NOT_CONVERGED", None)])
+
+
+# ---- startup self-check -------------------------------------------------------------------------------------
+def _check_game(fixture_frame, world: CursorWorld) -> ScriptedGame:
+    game = ScriptedGame(cursor_world=world)
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    return game
+
+
+def test_build_aimer_reports_the_offset(fixture_frame, tmp_path):
+    game = _check_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
+    aimer, offset = build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
+    assert offset == (14, -6)
+    assert game.pointer_client() == park_point()
+    assert isinstance(aimer, Aimer)
+    assert game.actions == [("move", *park_point())]       # a self-check never presses anything
+
+
+def test_build_aimer_refuses_when_the_cursor_cannot_be_found(fixture_frame, tmp_path):
+    game = _check_game(fixture_frame, CursorWorld(sprite_visible=False))
+    with pytest.raises(AimSetupError, match="找不到游戏光标"):
+        build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
+    assert not any(a[0] in ("click", "press") for a in game.actions)
+
+
+def test_build_aimer_refuses_a_game_without_the_aim_primitives(fixture_frame, tmp_path):
+    game = ScriptedGame()                                   # no cursor world: no press/pointer_client/move_path_to
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    with pytest.raises(AimSetupError, match="press"):
+        build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
+    assert game.actions == []

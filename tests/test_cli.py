@@ -16,7 +16,7 @@ from mhxy_trade.layout import park_point, qty_rect, silver_rect
 from mhxy_trade.model import ItemSlot, SummonSlot, TradeReading
 from mhxy_trade.runner import TradeOutcome
 from mhxy_trade.templates import TemplateStore
-from tests.fakes import FakeClock, ScriptedGame, trade_frames
+from tests.fakes import CursorWorld, FakeClock, ScriptedGame, trade_frames
 from tests.helpers import crop_qty, crop_silver, crop_slot, paste_glyphs
 
 GOOD = ("类别,名称,识别方式,变体,单价\n"
@@ -303,6 +303,64 @@ def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):
     assert text.count("请在") == 1
     assert clock.now() >= 10             # the configured timeout was honoured
     assert base.actions == []
+
+
+# ---- aimed clicks: the startup self-check ---------------------------------------------------------------------
+def _aim_cfg(tmp_path, enabled=True):
+    path = complete_cfg(tmp_path)
+    if enabled:
+        path.write_text(path.read_text(encoding="utf-8") + "aim_clicks = true\n", encoding="utf-8")
+    return path
+
+
+def _aim_game(fixture_frame, world):
+    game = ScriptedGame(cursor_world=world)
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    return _ForegroundAfter(game, ready_after=0), game
+
+
+def _run_aimed(tmp_path, wrapper):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(_aim_cfg(tmp_path))],
+                  game_factory=lambda: wrapper, hotkey_factory=_attach_stop(wrapper), clock=FakeClock())
+    return rc, out.getvalue()
+
+
+def test_run_with_aim_clicks_prints_the_offset_and_starts(tmp_path, fixture_frame):
+    wrapper, game = _aim_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
+    rc, text = _run_aimed(tmp_path, wrapper)
+    assert rc == 0
+    assert "光标尖端相对系统指针偏移 (14,-6)；瞄准点击已启用。" in text
+    assert "运行已停止。" in text
+
+
+def test_run_with_aim_clicks_exits_2_when_the_cursor_is_not_found(tmp_path, fixture_frame):
+    wrapper, game = _aim_game(fixture_frame, CursorWorld(sprite_visible=False))
+    rc, text = _run_aimed(tmp_path, wrapper)
+    assert rc == 2 and "找不到游戏光标" in text
+    assert not any(a[0] in ("click", "press") for a in game.actions)
+
+
+def test_run_with_aim_clicks_exits_2_for_a_game_that_cannot_aim(tmp_path, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    wrapper = _ForegroundAfter(game, ready_after=0)
+    rc, text = _run_aimed(tmp_path, wrapper)
+    assert rc == 2 and "瞄准点击" in text
+    assert game.actions == []
+
+
+def test_run_without_aim_clicks_never_looks_for_the_cursor(tmp_path, fixture_frame):
+    # The default: no self-check, no aimer -- not even a move before the run starts.
+    game = ScriptedGame()
+    wrapper = _ForegroundAfter(game, ready_after=0)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = main(["run", "--config", str(_aim_cfg(tmp_path, enabled=False))],
+                  game_factory=lambda: wrapper, hotkey_factory=_attach_stop(wrapper), clock=FakeClock())
+    assert rc == 0 and "瞄准" not in out.getvalue()
+    assert game.actions == []
 
 
 # ---- per-trade console summary -----------------------------------------------------------------------------

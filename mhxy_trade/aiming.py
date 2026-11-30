@@ -23,6 +23,8 @@ import cv2
 import numpy as np
 
 from .assets import load_assets
+from .config import Config
+from .layout import park_point
 from .model import Clock, Image, Rect
 
 # Matching: masked TM_SQDIFF_NORMED over the sprite's opaque core.  True hits scored 0.02-0.05 on
@@ -254,3 +256,35 @@ def describe_aim_attempts(attempts: Sequence[tuple[str, bool | None]]) -> str:
 def all_cursor_lost(attempts: Sequence[tuple[str, bool | None]]) -> bool:
     """True when there were attempts and every one failed because the sprite was not found."""
     return bool(attempts) and all(outcome == OUTCOME_CURSOR_NOT_FOUND for outcome, _ in attempts)
+
+
+class AimSetupError(Exception):
+    """``aim_clicks`` is on but aimed clicking cannot work on this game; the message says why (Chinese)."""
+
+
+_AIM_PRIMITIVES = ("press", "pointer_client", "move_path_to")
+
+
+def build_aimer(game, cfg: Config, clock: Clock) -> tuple[Aimer, tuple[int, int]]:
+    """Check that the game's cursor sprite can be found, and build the ``Aimer`` the run will use.
+
+    Parks the mouse on open ground (where the sprite must be plainly visible), looks for the sprite
+    around it and returns the aimer together with the offset (tip minus OS pointer) the check saw,
+    which the caller prints.  Never presses anything.  A game without the aim primitives or a
+    sprite that cannot be found raises ``AimSetupError``: starting an aimed run that is blind would
+    only fail on the first trade.
+    """
+    missing = [name for name in _AIM_PRIMITIVES if not callable(getattr(game, name, None))]
+    if missing:
+        raise AimSetupError(f"瞄准点击需要游戏提供 {'、'.join(missing)}，当前游戏对象不支持。")
+    park = park_point()
+    game.move_to(*park)
+    clock.sleep(cfg.settle_s)
+    finder = SpriteFinder.from_assets()
+    tip = locate(finder, aim_roi(Rect(park[0], park[1], 1, 1)), game.capture, clock.sleep)
+    if tip is None:
+        raise AimSetupError(
+            "找不到游戏光标：在停车点附近没有认出游戏自绘的鼠标图标。"
+            "请检查游戏皮肤/缩放是否与参考截图一致，并用 tools/cursor_sprite_probe.py 复核。")
+    pointer = game.pointer_client()
+    return Aimer(finder, clock, AimLog(cfg.log_dir)), (tip[0] - pointer[0], tip[1] - pointer[1])

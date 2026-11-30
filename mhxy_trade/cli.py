@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
+from .aiming import AimSetupError, build_aimer
 from .config import Config, ConfigError
 from .enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon, enroll_variant,
                      validate_digits_text)
@@ -381,9 +382,16 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
                 f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
                 "请点击游戏窗口使其位于最前后再试。")
         if ready:
-            reader = TradeReader(game, store, book, cfg, clock, stop)
+            aimer = None
+            if cfg.aim_clicks:
+                try:
+                    aimer, (dx, dy) = build_aimer(game, cfg, clock)
+                except AimSetupError as exc:
+                    raise _CliError(str(exc)) from exc
+                print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已启用。")
+            reader = TradeReader(game, store, book, cfg, clock, stop, aimer=aimer)
             runner = TradeRunner(game, reader, book, store, cfg,
-                                 _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock)
+                                 _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock, aimer=aimer)
             runner.run_forever()
     except KeyboardInterrupt:
         print("收到 Ctrl+C，已停止。")
