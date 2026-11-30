@@ -414,3 +414,117 @@ def test_initial_offset_attempts_are_still_listed_in_the_failure_detail():
     assert recorded == [((1, 1), False, METHOD_SENDINPUT), ((0, 0), False, METHOD_SETCURSOR)]
     detail = describe_attempts(recorded)
     assert "尝试 2 次" in detail and "(+1,+1)SendInput未命中" in detail
+
+
+# ---- aimed mode: steer the game's cursor tip, never click at the OS pointer ----------------------------------------
+class _AimRun:
+    """Scripted ``aim`` / ``park`` / ``move`` / ``capture`` callbacks that log every call."""
+
+    def __init__(self, outcomes, verdicts=(True,), clock=None) -> None:
+        self.events: list = []
+        self.outcomes = list(outcomes)
+        self.verdicts = list(verdicts)
+        self.clock = clock
+        self.aim_times: list[float] = []
+
+    def park(self) -> bool:
+        self.events.append("park")
+        return True
+
+    def move(self, x: int, y: int) -> bool:
+        self.events.append(("move", x, y))
+        return True
+
+    def aim(self) -> str:
+        self.events.append("aim")
+        if self.clock is not None:
+            self.aim_times.append(self.clock.now())
+        return self.outcomes.pop(0)
+
+    def capture(self) -> str:
+        self.events.append("capture")
+        return "frame"
+
+    def verify(self, frame) -> bool:
+        return self.verdicts.pop(0)
+
+
+class _NoClickGame:
+    click_bias = (4, 4)
+
+    def move_to(self, x: int, y: int) -> None:  # pragma: no cover - the aimed mode never uses it
+        raise AssertionError("the aimed mode moves through its own callbacks")
+
+    def click(self, x: int, y: int) -> None:
+        raise AssertionError("the aimed mode must never click at the OS pointer")
+
+    def click_alt(self, x: int, y: int) -> None:
+        raise AssertionError("the aimed mode must never use the alternate channel")
+
+    def capture(self):  # pragma: no cover
+        raise AssertionError("the aimed mode captures through its own callback")
+
+
+def run_aimed(run: _AimRun, *, tries: int = 4, clock=None, precheck=None, record=None, **kwargs) -> bool:
+    return click_verified(_NoClickGame(), 100, 100, verify=run.verify, settle=0,
+                          clock=clock or FakeClock(), tries=tries, aim=run.aim, park=run.park,
+                          move=run.move, capture=run.capture, precheck=precheck, record_aim=record,
+                          **kwargs)
+
+
+def test_aim_mode_runs_park_travel_aim_park_capture_and_never_calls_click():
+    run = _AimRun(["pressed"])
+    recorded = []
+    assert run_aimed(run, record=lambda outcome, hit: recorded.append((outcome, hit)))
+    assert run.events == ["park", ("move", 100, 100), "aim", "park", "capture"]
+    assert recorded == [("pressed", True)]
+
+
+def test_an_aim_failure_counts_as_an_attempt_and_is_retried():
+    run = _AimRun(["NOT_CONVERGED", "pressed"])
+    recorded = []
+    assert run_aimed(run, record=lambda outcome, hit: recorded.append((outcome, hit)))
+    assert recorded == [("NOT_CONVERGED", None), ("pressed", True)]
+    assert run.events.count("aim") == 2 and run.events.count("capture") == 1
+
+
+def test_the_aim_budget_is_tries_including_failures():
+    run = _AimRun(["NOT_CONVERGED"] * 4)
+    assert not run_aimed(run, tries=4)
+    assert run.events.count("aim") == 4 and run.events.count("capture") == 0
+
+
+def test_a_missed_press_is_retried_with_a_fresh_aim():
+    run = _AimRun(["pressed", "pressed"], verdicts=[False, True])
+    recorded = []
+    assert run_aimed(run, record=lambda outcome, hit: recorded.append((outcome, hit)))
+    assert recorded == [("pressed", False), ("pressed", True)]
+    assert run.events.count("aim") == 2
+
+
+def test_a_refused_aim_gives_up_at_once():
+    run = _AimRun(["REFUSED", "pressed"])
+    assert not run_aimed(run)
+    assert run.events == ["park", ("move", 100, 100), "aim"]
+
+
+def test_an_already_checked_box_is_never_aimed_at():
+    done = _AimRun(["pressed"])
+    assert run_aimed(done, precheck=lambda frame: "done")
+    assert done.events == ["park", "capture"]            # read the box, never aimed or pressed
+    blocked = _AimRun(["pressed"])
+    assert not run_aimed(blocked, precheck=lambda frame: "blocked")
+    assert "aim" not in blocked.events
+
+
+def test_aim_mode_ignores_bias_initial_offset_and_the_spiral():
+    run = _AimRun(["NOT_CONVERGED", "NOT_CONVERGED", "pressed"])
+    assert run_aimed(run, initial_offset=(1, 1), step=2)     # the game also remembers click_bias (4, 4)
+    assert [e for e in run.events if isinstance(e, tuple)] == [("move", 100, 100)] * 3
+
+
+def test_aimed_presses_keep_the_minimum_spacing():
+    clock = FakeClock()
+    run = _AimRun(["pressed", "pressed"], verdicts=[False, True], clock=clock)
+    assert run_aimed(run, clock=clock)
+    assert run.aim_times[1] - run.aim_times[0] >= CLICK_SPACING_S

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import Callable, Literal
 
+from .aiming import OUTCOME_PRESSED, OUTCOME_REFUSED
 from .layout import park_point
 from .model import Clock, Image
 
@@ -156,7 +157,9 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
                    move: MoveFn | None = None, precheck: Precheck | None = None,
                    record: RecordFn | None = None,
                    step: int = CLICK_SPIRAL_STEP,
-                   initial_offset: tuple[int, int] | None = None) -> bool:
+                   initial_offset: tuple[int, int] | None = None,
+                   aim: Callable[[], str] | None = None,
+                   record_aim: Callable[[str, bool | None], None] | None = None) -> bool:
     """Click at ``(x, y)`` (and nearby offsets) until ``verify`` accepts a captured frame.
 
     Every attempt has the same shape, so each click sees real pointer travel and a fresh hover::
@@ -187,6 +190,15 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
     before the bias, and a hit there is remembered as the new ``click_bias`` like any other offset.
     Consecutive click-downs are kept at least ``CLICK_SPACING_S`` apart on the injected clock, on top
     of the per-attempt settles.
+
+    With ``aim`` (the aimed mode) the click is not sent at the OS pointer at all: ``aim`` steers the
+    game's own cursor tip onto the control and presses once, returning one of the ``aiming.OUTCOME_*``
+    strings.  Every attempt is ``park -> dwell -> [precheck] -> move onto the control -> aim -> (if
+    pressed) park -> capture -> verify``; ``tries`` counts every attempt, an aim failure included;
+    the offset spiral, ``click_bias``, ``initial_offset``, ``avoid`` and the input-channel alternation
+    do not exist in this mode.  ``record_aim(outcome, hit)`` is told how each attempt ended (``hit``
+    is the verification of a press, None for an aim failure).  A refused aim (the caller's guard)
+    gives up at once.
     """
     if click is None:
         def click(px: int, py: int) -> bool:
@@ -216,6 +228,10 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
         def park() -> bool:
             game.move_to(*park_point())
             return True
+
+    if aim is not None:
+        return _click_verified_aimed(x, y, verify, settle, clock, tries, aim=aim, capture=capture,
+                                     park=park, move=move, precheck=precheck, record_aim=record_aim)
 
     bias = learned_bias(game)
     sent = 0
@@ -265,5 +281,53 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
             record((dx, dy), hit, method)
         if hit:
             remember_bias(game, (dx, dy))
+            return True
+    return False
+
+
+def _click_verified_aimed(x: int, y: int, verify: Callable[[Image], bool], settle: float, clock: Clock,
+                          tries: int, *, aim: Callable[[], str], capture: CaptureFn, park: ParkFn,
+                          move: MoveFn, precheck: Precheck | None,
+                          record_aim: Callable[[str, bool | None], None] | None) -> bool:
+    """The aimed mode of ``click_verified`` (see its docstring)."""
+    last_press_at: float | None = None
+    for _ in range(tries):
+        if not park():
+            return False
+        clock.sleep(TRAVEL_S)
+        if precheck is not None:
+            frame = capture()
+            if frame is None:
+                return False
+            state = precheck(frame)
+            if state == "done":
+                return True
+            if state == "blocked":
+                return False
+        if not move(x, y):
+            return False
+        clock.sleep(settle)
+        if last_press_at is not None:
+            deficit = CLICK_SPACING_S - (clock.now() - last_press_at)
+            if deficit > 0:
+                clock.sleep(deficit)
+        outcome = aim()
+        if outcome == OUTCOME_REFUSED:
+            return False
+        if outcome != OUTCOME_PRESSED:
+            if record_aim is not None:
+                record_aim(outcome, None)
+            continue
+        last_press_at = clock.now()
+        clock.sleep(settle)
+        if not park():
+            return False
+        frame = capture()
+        if frame is None:
+            return False
+        hit = verify(frame)
+        if record_aim is not None:
+            record_aim(outcome, hit)
+        if hit:
             return True
     return False
