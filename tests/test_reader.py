@@ -1,18 +1,21 @@
+import json
+import threading
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
+from mhxy_trade.aiming import AimLog, Aimer, SpriteFinder
 from mhxy_trade.digits import NumberRead, enroll_sample, read_number
 from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import slot_rect, tab_rect, warmup_point
 from mhxy_trade.pricebook import PriceBook
-from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, ReadError, TradeReader,
-                               is_plausible_frame)
+from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, AimCursorLost, ReadError,
+                               TradeReader, is_plausible_frame)
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from mhxy_trade.ui_state import title_band_diff_count
-from tests.fakes import CFG, FakeClock, ScriptedGame, closed_frame, three_item_base
+from tests.fakes import CFG, CursorWorld, FakeClock, ScriptedGame, closed_frame, three_item_base
 from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot, in_rect
 
 
@@ -490,3 +493,105 @@ def test_tab_that_only_reacts_at_an_offset_takes_ten_then_one_verified_clicks(en
     assert items_clicks == [("click", ix + 4, iy)]  # learned bias first
 
 
+
+
+# ---- aimed clicks: the view tabs are clicked with the game's cursor tip ---------------------------------------------
+# An offset big enough that the legacy search (a 12 px spiral around the OS pointer) cannot reach the tab.
+FAR = (14, -20)
+
+
+def aimed_game(fixture_frame, world: CursorWorld) -> ScriptedGame:
+    game = ScriptedGame(cursor_world=world)
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    return game
+
+
+def aimed_reader(game, enrolled, tmp_path, *, stop=None, log=None, clock=None) -> TradeReader:
+    clock = clock or FakeClock()
+    aimer = Aimer(SpriteFinder.from_assets(), clock, log)
+    return TradeReader(game, *enrolled, replace(CFG, log_dir=tmp_path), clock, stop, aimer=aimer)
+
+
+def test_aimed_reader_switches_views_when_the_cursor_is_far_off(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    r = aimed_reader(game, enrolled, tmp_path).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert [a for a in game.actions if a[0] == "click"] == []
+    assert game.stray_clicks == []
+    summons, items = tab_rect("summons"), tab_rect("items")
+    assert [in_rect(summons, p) for p in game.press_points[:1]] == [True]
+    assert in_rect(items, game.press_points[-1])
+
+
+def test_the_legacy_reader_misses_in_the_same_world(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    cfg = replace(CFG, log_dir=tmp_path)
+    with pytest.raises(ReadError):
+        TradeReader(game, *enrolled, cfg, FakeClock()).read()
+
+
+def test_a_swallowed_aimed_press_is_retried_with_a_fresh_aim(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    game.swallow_tab_clicks(1)
+    aimed_reader(game, enrolled, tmp_path).read()
+    summons, items = tab_rect("summons"), tab_rect("items")
+    assert len(game.press_points) == 3                      # swallowed, retried, then back to 物品
+    assert all(in_rect(summons, p) for p in game.press_points[:2])
+    assert in_rect(items, game.press_points[2])
+
+
+def test_cursor_never_found_raises_aim_cursor_lost_and_sets_stop(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(sprite_visible=False))
+    stop = threading.Event()
+    with pytest.raises(AimCursorLost) as excinfo:
+        aimed_reader(game, enrolled, tmp_path, stop=stop).read()
+    assert "找不到游戏光标" in str(excinfo.value) and "尝试 4 次" in str(excinfo.value)
+    assert stop.is_set() and game.press_points == []
+    assert list((tmp_path / "diag").glob("aim-fail-*.png"))
+
+
+# Consecutive offsets differ by more than the aim tolerance everywhere, and by at most 21 px upwards, so the
+# wandering sprite never covers the title band (which would read as a closed trade window).
+NON_CONVERGING = [(14, -12), (-9, 7), (3, 13), (-14, 2), (8, -8), (5, 15), (-6, -6), (10, 1), (0, 9)]
+
+
+def test_a_non_converging_aim_raises_a_plain_read_error_and_presses_nothing(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=NON_CONVERGING, reroll="every"))
+    stop = threading.Event()
+    with pytest.raises(ReadError) as excinfo:
+        aimed_reader(game, enrolled, tmp_path, stop=stop).read()
+    assert not isinstance(excinfo.value, AimCursorLost)
+    assert "瞄准未收敛" in str(excinfo.value) and "召唤兽" in str(excinfo.value)
+    assert not stop.is_set() and game.press_points == []
+
+
+class _StopWhenAimed:
+    """A stop event that trips the moment the cursor tip sits on the target (just before the press)."""
+
+    def __init__(self, game, target) -> None:
+        self.game, self.target = game, target
+
+    def is_set(self) -> bool:
+        return self.game.cursor_world.tip(self.game.pointer_client()) == self.target
+
+    def set(self) -> None:  # pragma: no cover - the reader only sets it for a lost cursor
+        pass
+
+
+def test_stop_during_the_aim_sends_no_press(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    stop = _StopWhenAimed(game, center(tab_rect("summons")))
+    with pytest.raises(ReadError):
+        aimed_reader(game, enrolled, tmp_path, stop=stop).read()
+    assert game.press_points == []
+
+
+def test_the_aim_log_has_one_line_per_attempt(enrolled, fixture_frame, tmp_path):
+    game = aimed_game(fixture_frame, CursorWorld(offsets=[FAR]))
+    aimed_reader(game, enrolled, tmp_path, log=AimLog(tmp_path)).read()
+    files = list(tmp_path.glob("*/aim.jsonl"))
+    assert len(files) == 1
+    rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2                                    # 物品 -> 召唤兽 -> 物品: two switches
+    assert all(row["hit"] is True and "视图标签" in row["control"] and row["outcome"] == "pressed"
+               for row in rows)

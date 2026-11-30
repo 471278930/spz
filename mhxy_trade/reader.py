@@ -25,6 +25,7 @@ from typing import NoReturn
 
 import numpy as np
 
+from .aiming import AIM_CLICK_ATTEMPTS, Aimer, all_cursor_lost, describe_aim_attempts
 from .clicking import (FINE_SPIRAL_STEP, RETRY_SETTLE_S, SEARCH_RADIUS, VIEW_CLICK_ATTEMPTS,
                        click_verified, describe_attempts)
 from .config import Config
@@ -42,6 +43,15 @@ from .ui_state import detect_view, title_band_diff_count, trade_window_present
 
 class ReadError(Exception):
     """The trade window could not be read safely (lost window, wrong view, tooltip stuck)."""
+
+
+class AimCursorLost(ReadError):
+    """Aimed clicking cannot find the game's cursor sprite at all, so no click can be trusted.
+
+    Every aimed attempt failed with "cursor not found" (a skin, scale or game update changed the
+    sprite).  The reader has already set the stop event: continuing would abort every further trade
+    and leave its window open.
+    """
 
 
 # A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
@@ -77,7 +87,8 @@ def is_plausible_frame(frame: Image) -> bool:
 
 class TradeReader:
     def __init__(self, game: Game, store: TemplateStore, book: PriceBook, cfg: Config,
-                 clock: Clock, stop: threading.Event | None = None) -> None:
+                 clock: Clock, stop: threading.Event | None = None,
+                 aimer: Aimer | None = None) -> None:
         self.game = game
         self.store = store
         self.book = book
@@ -86,6 +97,9 @@ class TradeReader:
         # The global stop hotkey must stop the reader too ("随时立即停止"): every mouse move/click
         # and every hover/poll loop checks it and abandons the read with ReadError.
         self.stop = stop
+        # With an aimer the view tabs are clicked by steering the game's cursor tip onto them
+        # (mhxy_trade.aiming); without one the legacy spiral search runs exactly as before.
+        self.aimer = aimer
 
     def read(self) -> TradeReading:
         frame = self._capture()
@@ -202,6 +216,8 @@ class TradeReader:
         so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of them; the
         capture after each click proves the switch before anything is read from it.
         """
+        if self.aimer is not None:
+            return self._switch_view_aimed(target)
         point = tab_rect(target).center()
         verified: list[Image] = []
         attempts: list[tuple[tuple[int, int], bool, str]] = []
@@ -232,6 +248,71 @@ class TradeReader:
         label = _VIEW_LABELS[target]
         raise ReadError(f"连续 {VIEW_SWITCH_TRIES} 次点击“{label}”后，交易窗口仍未切换到{label}视图；"
                         f"{describe_attempts(attempts)}")
+
+    def _switch_view_aimed(self, target: View) -> Image:
+        """Switch to ``target`` by aiming the game's cursor tip at its tab (``AIM_CLICK_ATTEMPTS`` tries).
+
+        Every attempt (``click_verified`` in aimed mode) parks, walks onto the tab, aims and presses
+        once, then parks again and requires ``detect_view == target``.  Every capture, move and
+        press goes through ``_guard_input``/``_capture_confirmed``, so the stop hotkey, the game
+        window and the trade window are checked each time.  When every attempt failed only because
+        the cursor sprite was never found, the whole run is stopped (``AimCursorLost``).
+        """
+        rect = tab_rect(target)
+        label = _VIEW_LABELS[target]
+        verified: list[Image] = []
+        attempts: list[tuple[str, bool | None]] = []
+        last: dict[str, Image | None] = {"frame": None}
+        aimer = self.aimer
+        assert aimer is not None
+
+        def capture() -> Image:
+            frame = self._capture_confirmed()
+            last["frame"] = frame
+            return frame
+
+        def matches(frame: Image) -> bool:
+            try:
+                view = detect_view(frame)
+            except ValueError:
+                return False
+            if view == target:
+                verified.append(frame)
+                return True
+            return False
+
+        def aim() -> str:
+            return aimer.aim_press(self.game, rect, capture=capture, move=self._move_path_guarded,
+                                   press=self._press_guarded).outcome
+
+        def record(outcome: str, hit: bool | None) -> None:
+            attempts.append((outcome, hit))
+            aimer.log(f"视图标签：{label}", hit)
+
+        if click_verified(self.game, *rect.center(), verify=matches, settle=RETRY_SETTLE_S,
+                          clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture,
+                          park=self._park_move, move=self._move_path_guarded, aim=aim,
+                          record_aim=record):
+            return verified[-1]
+        self._save_aim_failure(last["frame"])
+        detail = describe_aim_attempts(attempts)
+        if all_cursor_lost(attempts):
+            if self.stop is not None:
+                self.stop.set()
+            raise AimCursorLost(f"找不到游戏光标，瞄准点击无法工作，已停止；点击“{label}”时{detail}")
+        raise ReadError(f"连续 {AIM_CLICK_ATTEMPTS} 次尝试点击“{label}”后，交易窗口仍未切换到{label}视图；"
+                        f"{detail}")
+
+    def _save_aim_failure(self, frame: Image | None) -> None:
+        """Keep the last frame of an exhausted aimed click under ``log_dir/diag`` (best effort)."""
+        if frame is None:
+            return
+        try:
+            diag_dir = Path(self.cfg.log_dir) / "diag"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            save_png(frame, diag_dir / f"aim-fail-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png")
+        except Exception:  # noqa: BLE001 - a failed diagnostic never masks the real failure
+            pass
 
     # ---- Game helpers ---------------------------------------------------------------------------------------
     def _capture(self) -> Image:
@@ -281,6 +362,20 @@ class TradeReader:
         """
         self._guard_input()
         self.game.move_to(x, y)
+        self._require_window()
+        return True
+
+    def _move_path_guarded(self, x: int, y: int) -> bool:
+        """Walk the pointer onto ``(x, y)`` along a paced path through the input guard (aimed mode)."""
+        self._guard_input()
+        self.game.move_path_to(x, y)
+        self._require_window()
+        return True
+
+    def _press_guarded(self) -> bool:
+        """Press the left button where the pointer is, through the input guard (aimed mode)."""
+        self._guard_input()
+        self.game.press()
         self._require_window()
         return True
 
