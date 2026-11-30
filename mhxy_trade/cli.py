@@ -65,6 +65,8 @@ _REASON_ZH = {
     "SILVER_MISMATCH": "银两校验不一致",
     "CHECKBOX_NOT_CHECKED": "确认框未勾选",
     "INPUT_BLOCKED": "输入被阻止",
+    "AIM_FAILED": "瞄准失败",
+    "AIM_CURSOR_LOST": "找不到游戏光标，已停止",
     "UNKNOWN_SCREEN": "未知画面",
     "FINALIZE_TIMEOUT": "成交确认超时",
     "OWN_SILVER_NOT_BLANK": "己方银两框非空",

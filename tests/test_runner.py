@@ -4,17 +4,18 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from mhxy_trade.aiming import Aimer, AimLog, SpriteFinder
 from mhxy_trade.clicking import within_radius
 from mhxy_trade.digits import enroll_sample
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_point, park_point,
                                silver_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
-from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, ReadError, TradeReader)
+from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, AimCursorLost, ReadError, TradeReader)
 from mhxy_trade.runner import TradeRunner
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.ui_state import detect_view, trade_window_present
-from tests.fakes import (AUTO_CFG, FakeClock, ScriptedGame, StubLogbook, closed_frame,
+from tests.fakes import (AUTO_CFG, CursorWorld, FakeClock, ScriptedGame, StubLogbook, closed_frame,
                          popup_overlay, trade_frames)
 from tests.helpers import center, crop_qty, crop_silver, crop_slot, in_rect
 
@@ -37,8 +38,9 @@ LEARNED_BIAS_AFTER_CHECKBOX = (1, 1)
 class _Scenario:
     """One scripted trade: the fake game plus everything a TradeRunner needs."""
 
-    def __init__(self, game, store, book, clock, stop, logbook):
+    def __init__(self, game, store, book, clock, stop, logbook, aimed=False):
         self.game = game
+        self.aimed = aimed
         self.store = store
         self.book = book
         self.clock = clock
@@ -51,10 +53,13 @@ class _Scenario:
             cfg = self.cfg
         else:
             cfg = replace(self.cfg, mode=mode, max_total=None, max_silver_digits=None)
+        aimer = (Aimer(SpriteFinder.from_assets(), self.clock, AimLog(cfg.log_dir))
+                 if self.aimed else None)
         if reader is None:
-            reader = TradeReader(self.game, self.store, self.book, cfg, self.clock, self.stop)
+            reader = TradeReader(self.game, self.store, self.book, cfg, self.clock, self.stop,
+                                 aimer=aimer)
         return TradeRunner(self.game, reader, self.book, self.store, cfg, self.logbook,
-                           self.stop, self.clock)
+                           self.stop, self.clock, aimer=aimer)
 
     def run_until_stopped(self):
         self.runner(mode="auto").run_forever()
@@ -73,7 +78,7 @@ def one_item_trade(tmp_path, fixture_frame):
              trade_button_enable_after_captures=0, trade_button_never_enables=False,
              swallow_trade_clicks=0, swallow_own_confirm_clicks=0,
              own_confirm_hot_offset=None, tab_hot_offset=None,
-             require_defocus_for_checkbox=False,
+             require_defocus_for_checkbox=False, cursor_world=None,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
         root = tmp_path / f"trade{made['n']}"
@@ -107,6 +112,7 @@ def one_item_trade(tmp_path, fixture_frame):
             own_confirm_hot_offset=own_confirm_hot_offset,
             tab_hot_offset=tab_hot_offset,
             require_defocus_for_checkbox=require_defocus_for_checkbox,
+            cursor_world=cursor_world,
         )
         game.set_view_frames(items=items, summons=summons)
 
@@ -115,7 +121,7 @@ def one_item_trade(tmp_path, fixture_frame):
         csv_path.write_text("类别,名称,识别方式,变体,单价\n" + price_table, encoding="utf-8")
 
         return _Scenario(game, store, PriceBook.load(csv_path), FakeClock(),
-                         threading.Event(), StubLogbook())
+                         threading.Event(), StubLogbook(), aimed=cursor_world is not None)
 
     return make
 
@@ -937,3 +943,50 @@ def test_window_loss_before_park_sends_no_further_input(one_item_trade):
     assert out.kind == "aborted" and out.reasons == ("WINDOW_LOST",)
     assert s.game.actions[-1] == ("type", "100")  # the refused park moved nothing
 
+
+
+# ---- aimed clicks: single clicks (the own silver box, 取消) and a lost cursor -------------------------------------
+# The legacy search cannot reach controls with this offset, so passing proves the tip is what is aimed.
+FAR = (-17, -12)
+NON_CONVERGING = [(14, -12), (-9, 7), (3, 13), (-14, 2), (8, -8), (5, 15), (-6, -6), (10, 1), (0, 9)]
+
+
+def test_aimed_cancel_hits_the_cancel_button_with_a_17px_offset(one_item_trade, tmp_path):
+    s = one_item_trade(price_table="", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "rejected" and "NOT_IN_TABLE" in out.reasons
+    assert not trade_window_present(s.game.capture())            # the cancel really landed
+    assert in_rect(cancel_button_rect(), s.game.press_points[-1])
+    assert s.game.stray_clicks == []
+
+
+def test_a_cancel_that_cannot_be_aimed_aborts_with_aim_failed(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=NON_CONVERGING, reroll="every"))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto", reader=_FailingReader(s.game)).run_once()
+    assert out.kind == "aborted" and out.reasons == ("AIM_FAILED",)
+    assert not s.stop.is_set() and s.game.press_points == []
+    assert list((tmp_path / "logs" / "diag").glob("aim-fail-*.png"))
+
+
+def test_a_cancel_with_no_visible_cursor_aborts_and_stops_the_run(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(sprite_visible=False))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto", reader=_FailingReader(s.game)).run_once()
+    assert out.kind == "aborted" and out.reasons == ("AIM_CURSOR_LOST",)
+    assert s.stop.is_set() and s.game.press_points == []
+
+
+def test_an_aim_cursor_lost_read_error_stops_the_run_without_any_click(one_item_trade):
+    s = one_item_trade(cursor_world=CursorWorld())
+    message = "找不到游戏光标，瞄准点击无法工作，已停止"
+
+    class _Lost:
+        def read(self):
+            raise AimCursorLost(message)
+
+    out = s.runner(mode="auto", reader=_Lost()).run_once()
+    assert out.kind == "aborted" and out.reasons == ("AIM_CURSOR_LOST", message)
+    assert s.stop.is_set()
+    assert not any(a[0] in ("click", "press") for a in s.game.actions)

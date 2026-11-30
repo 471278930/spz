@@ -676,3 +676,9 @@ def test_enroll_from_png_needs_no_game_and_no_elevation_check(
     assert rc == 0 and "材料甲" in out
     assert checked == []
     assert waits == []                     # never waits for the game foreground
+
+
+def test_reason_translations_cover_the_aim_reasons():
+    from mhxy_trade.cli import _REASON_ZH
+    assert _REASON_ZH["AIM_FAILED"] == "瞄准失败"
+    assert _REASON_ZH["AIM_CURSOR_LOST"] == "找不到游戏光标，已停止"

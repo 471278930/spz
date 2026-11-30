@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
+from .aiming import AIM_CLICK_ATTEMPTS, OUTCOME_PRESSED, OUTCOME_REFUSED, Aimer, all_cursor_lost
 from .clicking import (CHECKBOX_CLICK_ATTEMPTS, CLICK_SPIRAL_STEP, FINE_SPIRAL_STEP, METHOD_SENDINPUT,
                        RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS, TRAVEL_S, click_verified,
                        describe_attempts, learned_bias, ordered_offsets, remember_bias, within_radius)
@@ -27,7 +28,7 @@ from .layout import (cancel_button_rect, checkbox_rect, neutral_point, park_poin
                      trade_button_rect)
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
-from .reader import ReadError, TradeReader
+from .reader import AimCursorLost, ReadError, TradeReader
 from .templates import TemplateStore
 from .ui_state import checkbox_state, detect_view, trade_button_state, trade_window_present
 
@@ -58,6 +59,9 @@ NEUTRAL_CLICK_SETTLE_S = 0.15
 # Never send a 交易 retry within this many pixels of the 取消 button's centre.
 CANCEL_FORBIDDEN_RADIUS = 12
 
+# Controls that are clicked once and not verified (``_click``); named in the aim log.
+_AIM_CONTROL_NAMES = {silver_rect("own"): "己方银两框", cancel_button_rect(): "取消按钮"}
+
 _TRADE_BUTTON_STATE_ZH = {"enabled": "可用（深红）", "disabled": "灰显（不可用）", "unknown": "未知"}
 
 
@@ -77,8 +81,12 @@ class Logbook(Protocol):
 
 class TradeRunner:
     def __init__(self, game: Game, reader: TradeReader, book: PriceBook, store: TemplateStore,
-                 cfg: Config, logbook: Logbook, stop: threading.Event, clock: Clock) -> None:
+                 cfg: Config, logbook: Logbook, stop: threading.Event, clock: Clock,
+                 aimer: Aimer | None = None) -> None:
         self.game = game
+        # With an aimer every click steers the game's cursor tip onto its control (mhxy_trade.aiming);
+        # without one the legacy clicks run exactly as before.
+        self.aimer = aimer
         self.reader = reader
         self.book = book
         self.store = store
@@ -227,6 +235,11 @@ class TradeRunner:
         exception's Chinese step message is kept next to the machine reason so the operator can tell
         which read step failed.
         """
+        if isinstance(exc, AimCursorLost):
+            # The cursor sprite is gone for good: every later aimed click would fail too, so stop the
+            # whole run instead of aborting (and leaving open) one trade window after another.
+            self.stop.set()
+            return self._finish("aborted", ("AIM_CURSOR_LOST", str(exc)), None, None)
         detail = str(exc) or "读取交易窗口失败（未提供详细原因）"
         reasons = ("READ_ERROR", detail)
         if self.stop.is_set() or not self.game.window_ok():
@@ -672,7 +685,7 @@ class TradeRunner:
         """
         reason = reason if reason is not None else (self._guard_reason or "INPUT_BLOCKED")
         frame = frame if frame is not None else self._guard_frame
-        if reason in ("UNKNOWN_SCREEN", "WINDOW_LOST"):
+        if reason in ("UNKNOWN_SCREEN", "WINDOW_LOST", "AIM_CURSOR_LOST"):
             self.stop.set()
         return self._finish("aborted", (reason,), None, reading, frame=frame)
 
@@ -694,6 +707,8 @@ class TradeRunner:
         return self._park()
 
     def _click(self, rect: Rect) -> bool:
+        if self.aimer is not None:
+            return self._click_aimed(rect)
         reason, frame = self._input_problem()
         self._guard_reason, self._guard_frame = reason, frame
         if reason is not None:
@@ -701,6 +716,69 @@ class TradeRunner:
         self.game.click(*rect.center())
         self.clock.sleep(self.cfg.settle_s)
         return True
+
+    # ---- aimed clicks ---------------------------------------------------------------------------------------
+    def _aim_guard(self) -> bool:
+        """The input guard for one aim step; False (with the reason kept) when it refuses."""
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        return reason is None
+
+    def _aim_capture(self) -> Image | None:
+        reason, frame = self._input_problem()
+        self._guard_reason, self._guard_frame = reason, frame
+        return frame if reason is None else None
+
+    def _aim_move(self, x: int, y: int) -> bool:
+        if not self._aim_guard():
+            return False
+        self.game.move_path_to(x, y)
+        return True
+
+    def _aim_press(self) -> bool:
+        if not self._aim_guard():
+            return False
+        self.game.press()
+        return True
+
+    def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS) -> str:
+        """Aim the cursor tip at ``rect`` and press once, without verifying the result.
+
+        Each attempt starts from open ground (park, dwell, walk onto the control) and is guarded at
+        every capture, move and press.  Returns ``"pressed"``, ``"REFUSED"`` (a guard refused; the
+        reason is in ``_guard_reason``), ``"AIM_CURSOR_LOST"`` (every attempt failed because the
+        sprite was never found) or ``"AIM_FAILED"``.  An exhausted click keeps its last frame under
+        ``log_dir/diag`` as ``aim-fail-*.png``.
+        """
+        assert self.aimer is not None
+        failures: list[tuple[str, bool | None]] = []
+        for _ in range(attempts):
+            if not self._park(settle=False):
+                return OUTCOME_REFUSED
+            self.clock.sleep(TRAVEL_S)
+            if not self._aim_move(*rect.center()):
+                return OUTCOME_REFUSED
+            self.clock.sleep(self.cfg.settle_s)
+            result = self.aimer.aim_press(self.game, rect, capture=self._aim_capture,
+                                          move=self._aim_move, press=self._aim_press)
+            self.aimer.log(control)
+            if result.outcome == OUTCOME_PRESSED:
+                self.clock.sleep(self.cfg.settle_s)
+                return OUTCOME_PRESSED
+            if result.outcome == OUTCOME_REFUSED:
+                return OUTCOME_REFUSED
+            failures.append((result.outcome, None))
+        if self._last_frame is not None:
+            self._save_diag_frame(self._last_frame, "aim-fail")
+        return "AIM_CURSOR_LOST" if all_cursor_lost(failures) else "AIM_FAILED"
+
+    def _click_aimed(self, rect: Rect) -> bool:
+        outcome = self._aimed_click(rect, _AIM_CONTROL_NAMES.get(rect, "控件"))
+        if outcome == OUTCOME_PRESSED:
+            return True
+        if outcome != OUTCOME_REFUSED:
+            self._guard_reason, self._guard_frame = outcome, self._last_frame
+        return False
 
     def _type(self, text: str) -> bool:
         reason, frame = self._input_problem()
