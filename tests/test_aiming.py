@@ -1,12 +1,18 @@
 """The cursor-sprite finder and the closed-loop aim (pure logic: no Windows, no live game)."""
 from __future__ import annotations
 
+import json
+from datetime import datetime
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from mhxy_trade.aiming import (AIM_ITERS, LOCATE_TRIES, LOCATE_WAIT_S, SpriteFinder, aim, aim_roi,
+from mhxy_trade.aiming import (AIM_ITERS, LOCATE_TRIES, LOCATE_WAIT_S, AimLog, AimResult, Aimer,
+                               SpriteFinder, aim, aim_roi, all_cursor_lost, describe_aim_attempts,
                                locate, tip_inside)
 from mhxy_trade.model import Rect
+from tests.fakes import FakeClock
 from tests.helpers import paint_cursor
 
 # Where the game's own cursor sits in the live reference screenshots (their ground truth).
@@ -197,3 +203,85 @@ def test_tip_inside_uses_the_margin():
     assert not tip_inside((r.x + r.w - 1 - 2, cy), r)
     with pytest.raises(ValueError):
         tip_inside((12, 12), Rect(10, 10, 5, 5))
+
+
+# ---- Aimer, the aim log and the attempt diagnostics ---------------------------------------------
+PRESSED = AimResult("pressed", (335, 111), (335, 111), (323, 116), ((-12, 5), (0, 0)))
+
+
+def test_aim_log_appends_one_json_line_per_record(tmp_path):
+    log = AimLog(tmp_path, now=lambda: datetime(2026, 11, 30, 21, 5, 6))
+    log.record("召唤兽标签", PRESSED)
+    log.record("己方确认框", AimResult("CURSOR_NOT_FOUND", (310, 146), None, None, ()), hit=False)
+    lines = (tmp_path / "20261130" / "aim.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    first, second = json.loads(lines[0]), json.loads(lines[1])
+    assert first["control"] == "召唤兽标签" and first["time"] == "21:05:06"
+    assert first["outcome"] == "pressed" and first["steps"] == 2
+    assert first["offset"] == [12, -5] and first["hit"] is None
+    assert first["target"] == [335, 111] and first["tip"] == [335, 111] and first["pointer"] == [323, 116]
+    assert second["offset"] is None and second["hit"] is False and second["steps"] == 0
+
+
+def test_aim_log_swallows_write_errors(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    AimLog(blocker).record("x", PRESSED)     # must not raise
+
+
+def make_aimer(world: World, visible: bool = True, log: AimLog | None = None) -> Aimer:
+    return Aimer(WorldFinder(world, visible), FakeClock(), log)
+
+
+def test_aim_press_presses_exactly_once_when_aimed(tmp_path):
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    presses = []
+    aimer = make_aimer(world, log=AimLog(tmp_path, now=lambda: datetime(2026, 11, 30)))
+    result = aimer.aim_press(game, RECT, capture=world.capture, move=world.move,
+                             press=lambda: presses.append(1) or True)
+    assert result.outcome == "pressed" and len(presses) == 1
+    assert aimer.last is result
+    assert not (tmp_path / "20261130").exists()          # aim_press itself writes no log
+    aimer.log("视图标签", hit=True)
+    row = json.loads((tmp_path / "20261130" / "aim.jsonl").read_text(encoding="utf-8"))
+    assert row["control"] == "视图标签" and row["hit"] is True and row["outcome"] == "pressed"
+
+
+def test_aim_press_never_presses_when_the_aim_fails():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    presses = []
+    result = make_aimer(world, visible=False).aim_press(
+        game, RECT, capture=world.capture, move=world.move, press=lambda: presses.append(1) or True)
+    assert result.outcome == "CURSOR_NOT_FOUND" and presses == []
+
+
+def test_a_refused_press_is_reported_as_refused():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    result = make_aimer(world).aim_press(game, RECT, capture=world.capture, move=world.move,
+                                         press=lambda: False)
+    assert result.outcome == "REFUSED"
+
+
+def test_log_without_a_last_result_or_a_log_does_nothing(tmp_path):
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    make_aimer(world).log("x")                                    # no AimLog
+    make_aimer(world, log=AimLog(tmp_path)).log("x")              # nothing aimed yet
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_describe_aim_attempts_is_chinese_and_counts_every_try():
+    attempts = [("CURSOR_NOT_FOUND", None), ("NOT_CONVERGED", None), ("pressed", False),
+                ("pressed", True), ("pressed", None)]
+    assert describe_aim_attempts(attempts) == (
+        "尝试 5 次：第 1 次找不到游戏光标、第 2 次瞄准未收敛、第 3 次已点击但未命中、"
+        "第 4 次命中、第 5 次已点击（无法验证）")
+    assert describe_aim_attempts([]) == "尝试 0 次：无"
+
+
+def test_all_cursor_lost():
+    assert not all_cursor_lost([])
+    assert all_cursor_lost([("CURSOR_NOT_FOUND", None)] * 3)
+    assert not all_cursor_lost([("CURSOR_NOT_FOUND", None), ("NOT_CONVERGED", None)])

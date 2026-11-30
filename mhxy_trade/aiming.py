@@ -13,14 +13,17 @@ present) apply to every capture and every move, and a refusal ends the aim witho
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable
+import json
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
 
 from .assets import load_assets
-from .model import Image, Rect
+from .model import Clock, Image, Rect
 
 # Matching: masked TM_SQDIFF_NORMED over the sprite's opaque core.  True hits scored 0.02-0.05 on
 # live frames, the best unrelated match 0.17.
@@ -166,3 +169,88 @@ def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
     except _Refused:
         return result(OUTCOME_REFUSED)
     return result(OUTCOME_NOT_CONVERGED)
+
+
+class AimLog:
+    """One JSON line per aim in ``<log_dir>/<YYYYMMDD>/aim.jsonl``: the data for tuning the constants."""
+
+    def __init__(self, log_dir: Path, now: Callable[[], datetime] = datetime.now) -> None:
+        self.log_dir = Path(log_dir)
+        self._now = now
+
+    def record(self, control: str, result: AimResult, hit: bool | None = None) -> None:
+        moment = self._now()
+        offset = (None if result.tip is None or result.pointer is None
+                  else [result.tip[0] - result.pointer[0], result.tip[1] - result.pointer[1]])
+        row = {
+            "time": moment.strftime("%H:%M:%S"), "control": control, "target": list(result.target),
+            "outcome": result.outcome, "steps": len(result.errors),
+            "errors": [list(e) for e in result.errors],
+            "tip": None if result.tip is None else list(result.tip),
+            "pointer": None if result.pointer is None else list(result.pointer),
+            "offset": offset, "hit": hit,
+        }
+        try:
+            day_dir = self.log_dir / moment.strftime("%Y%m%d")
+            day_dir.mkdir(parents=True, exist_ok=True)
+            with open(day_dir / "aim.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # diagnostics must never break a trade
+
+
+class Aimer:
+    """What every aimed click shares: the sprite finder, the clock and the aim log."""
+
+    def __init__(self, finder: SpriteFinder, clock: Clock, log: AimLog | None = None) -> None:
+        self.finder = finder
+        self.clock = clock
+        self._log = log
+        self.last: AimResult | None = None
+
+    def aim_press(self, game, rect: Rect, *, capture: Callable[[], Image | None],
+                  move: Callable[[int, int], bool], press: Callable[[], bool]) -> AimResult:
+        """Aim the tip at ``rect`` and, only if that worked, press once without moving again.
+
+        ``capture``, ``move`` and ``press`` are the caller's guarded callbacks; ``press`` returns
+        False when its guard refused.  The result is kept in ``self.last`` (and not logged: the
+        caller logs it with ``log`` once it knows whether the click hit).
+        """
+        result = aim(rect, finder=self.finder, capture=capture, pointer=game.pointer_client,
+                     move=move, sleep=self.clock.sleep)
+        if result.outcome == OUTCOME_AIMED:
+            result = replace(result, outcome=OUTCOME_PRESSED if press() else OUTCOME_REFUSED)
+        self.last = result
+        return result
+
+    def log(self, control: str, hit: bool | None = None) -> None:
+        if self._log is not None and self.last is not None:
+            self._log.record(control, self.last, hit)
+
+
+_ATTEMPT_ZH = {
+    OUTCOME_CURSOR_NOT_FOUND: "找不到游戏光标",
+    OUTCOME_NOT_CONVERGED: "瞄准未收敛",
+    OUTCOME_REFUSED: "被守卫拒绝",
+}
+
+
+def describe_aim_attempts(attempts: Sequence[tuple[str, bool | None]]) -> str:
+    """Chinese, compact account of every ``(outcome, hit)`` attempt of one aimed click.
+
+    ``hit`` is the verification of a press: True hit, False missed, None cannot be verified.
+    """
+    def one(index: int, outcome: str, hit: bool | None) -> str:
+        if outcome == OUTCOME_PRESSED:
+            text = "命中" if hit else ("已点击（无法验证）" if hit is None else "已点击但未命中")
+        else:
+            text = _ATTEMPT_ZH.get(outcome, outcome)
+        return f"第 {index} 次{text}"
+
+    listed = "、".join(one(i, outcome, hit) for i, (outcome, hit) in enumerate(attempts, 1))
+    return f"尝试 {len(attempts)} 次：{listed or '无'}"
+
+
+def all_cursor_lost(attempts: Sequence[tuple[str, bool | None]]) -> bool:
+    """True when there were attempts and every one failed because the sprite was not found."""
+    return bool(attempts) and all(outcome == OUTCOME_CURSOR_NOT_FOUND for outcome, _ in attempts)
