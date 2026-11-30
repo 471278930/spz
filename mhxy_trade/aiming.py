@@ -1,0 +1,168 @@
+"""Aimed clicking: find the game's own cursor sprite and steer its tip onto a control.
+
+梦幻西游 draws its own mouse cursor.  The sprite's tip (its top-left corner) sits a random
+10-20 px away from the real OS pointer, and the game decides a click by the *tip*, not by the OS
+pointer (live evidence: docs/superpowers/cursor-hotspot-probe.md).  Clicking at the OS pointer
+therefore lands wherever the offset happens to put it.
+
+This module is pure logic -- no Windows, no live game.  ``SpriteFinder`` locates the sprite in a
+captured frame with a masked template match; ``aim`` measures the tip, shifts the OS pointer by
+(wanted tip - measured tip) and measures again until the tip is on the control.  All input goes
+through caller-supplied callbacks, so the caller's guards (stop hotkey, game window, trade window
+present) apply to every capture and every move, and a refusal ends the aim without a press.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from .assets import load_assets
+from .model import Image, Rect
+
+# Matching: masked TM_SQDIFF_NORMED over the sprite's opaque core.  True hits scored 0.02-0.05 on
+# live frames, the best unrelated match 0.17.
+MATCH_MAX = 0.10
+# A second match at least this far from the best one (Chebyshev) with a passing score is ambiguous.
+AMBIGUITY_DIST = 15
+# The sprite is always near the pointer, which is near the control: search this far around it.
+ROI_PAD = 90
+# The tip must be this far inside the control before a press (a 1x1 target is a bug).
+TIP_MARGIN = 3
+# Aim until the measured tip is within this many pixels of the target, at most this many times.
+AIM_TOL = 1
+AIM_ITERS = 8
+# Retry budget for one aimed click (an aim failure counts as an attempt too).
+AIM_CLICK_ATTEMPTS = 4
+# A fresh frame is only trustworthy a moment after the pointer moved; two identical consecutive
+# measurements are required.
+LOCATE_WAIT_S = 0.2
+LOCATE_GAP_S = 0.15
+LOCATE_TRIES = 4
+
+OUTCOME_AIMED = "aimed"
+OUTCOME_PRESSED = "pressed"
+OUTCOME_CURSOR_NOT_FOUND = "CURSOR_NOT_FOUND"
+OUTCOME_NOT_CONVERGED = "NOT_CONVERGED"
+OUTCOME_REFUSED = "REFUSED"
+
+
+@dataclass(frozen=True)
+class AimResult:
+    outcome: str
+    target: tuple[int, int]
+    tip: tuple[int, int] | None          # the last measured tip
+    pointer: tuple[int, int] | None      # the OS pointer at that measurement
+    errors: tuple[tuple[int, int], ...]  # target - tip at every measurement
+
+
+class _Refused(Exception):
+    """A caller guard refused a capture (fail closed)."""
+
+
+class SpriteFinder:
+    def __init__(self, template: Image, mask: Image) -> None:
+        self._template = np.ascontiguousarray(template)
+        opaque = (np.asarray(mask) > 0).any(axis=2) if np.asarray(mask).ndim == 3 else np.asarray(mask) > 0
+        # Erode so the semi-transparent halo that blends with the background it was cut from is ignored.
+        core = cv2.erode(opaque.astype(np.uint8), np.ones((3, 3), np.uint8))
+        self._mask = np.repeat(core[:, :, None], 3, axis=2).astype(np.float32)
+
+    @classmethod
+    def from_assets(cls) -> "SpriteFinder":
+        assets = load_assets()
+        return cls(assets.cursor_sprite, assets.cursor_sprite_mask)
+
+    def find(self, frame: Image, roi: Rect) -> tuple[int, int, float] | None:
+        """The sprite's tip ``(x, y, score)`` inside ``roi`` (clipped to the frame), or None."""
+        th, tw = self._template.shape[:2]
+        fh, fw = frame.shape[:2]
+        x0, y0 = max(0, roi.x), max(0, roi.y)
+        x1, y1 = min(fw, roi.x + roi.w), min(fh, roi.y + roi.h)
+        if x1 - x0 < tw or y1 - y0 < th:
+            return None
+        sub = np.ascontiguousarray(frame[y0:y1, x0:x1])
+        scores = cv2.matchTemplate(sub, self._template, cv2.TM_SQDIFF_NORMED, mask=self._mask)
+        # Masked matching divides by the window's energy: a solid black window (the game's redraw
+        # frames) gives NaN/inf, which must count as "no match", never as a position.
+        scores = np.nan_to_num(scores, nan=1.0, posinf=1.0, neginf=1.0)
+        best, _, (bx, by), _ = cv2.minMaxLoc(scores)
+        if best > MATCH_MAX:
+            return None
+        rest = scores.copy()
+        rest[max(0, by - AMBIGUITY_DIST + 1):by + AMBIGUITY_DIST,
+             max(0, bx - AMBIGUITY_DIST + 1):bx + AMBIGUITY_DIST] = 1.0
+        if float(rest.min()) <= MATCH_MAX:
+            return None
+        return (x0 + bx, y0 + by, float(best))
+
+
+def aim_roi(rect: Rect) -> Rect:
+    """The window searched for the sprite: ``ROI_PAD`` around the centre of ``rect``."""
+    cx, cy = rect.center()
+    return Rect(cx - ROI_PAD, cy - ROI_PAD, 2 * ROI_PAD + 1, 2 * ROI_PAD + 1)
+
+
+def tip_inside(tip: tuple[int, int], rect: Rect, margin: int = TIP_MARGIN) -> bool:
+    if rect.w < 2 * margin + 1 or rect.h < 2 * margin + 1:
+        raise ValueError(f"目标矩形 {rect.w}x{rect.h} 太小，装不下 {margin} 像素的边距")
+    return (rect.x + margin <= tip[0] <= rect.x + rect.w - 1 - margin
+            and rect.y + margin <= tip[1] <= rect.y + rect.h - 1 - margin)
+
+
+def locate(finder, roi: Rect, capture: Callable[[], Image | None],
+           sleep: Callable[[float], None]) -> tuple[int, int] | None:
+    """The sprite's tip once two consecutive captures agree on it; None if it never settles."""
+    sleep(LOCATE_WAIT_S)
+    previous: tuple[int, int] | None = None
+    for attempt in range(LOCATE_TRIES):
+        frame = capture()
+        if frame is None:
+            raise _Refused
+        hit = finder.find(frame, roi)
+        tip = None if hit is None else (hit[0], hit[1])
+        if tip is not None and tip == previous:
+            return tip
+        previous = tip
+        if attempt + 1 < LOCATE_TRIES:
+            sleep(LOCATE_GAP_S)
+    return None
+
+
+def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
+        pointer: Callable[[], tuple[int, int]], move: Callable[[int, int], bool],
+        sleep: Callable[[float], None]) -> AimResult:
+    """Steer the sprite's tip onto the centre of ``rect``.
+
+    Each round measures the tip, and if it is not within ``AIM_TOL`` of the centre moves the OS
+    pointer by the error.  The last thing a successful aim does is a measurement: the caller presses
+    without moving the pointer again.
+    """
+    target = rect.center()
+    roi = aim_roi(rect)
+    errors: list[tuple[int, int]] = []
+    tip: tuple[int, int] | None = None
+    where: tuple[int, int] | None = None
+
+    def result(outcome: str) -> AimResult:
+        return AimResult(outcome, target, tip, where, tuple(errors))
+
+    try:
+        for i in range(AIM_ITERS):
+            found = locate(finder, roi, capture, sleep)
+            if found is None:
+                return result(OUTCOME_CURSOR_NOT_FOUND)
+            tip, where = found, pointer()
+            error = (target[0] - tip[0], target[1] - tip[1])
+            errors.append(error)
+            if max(abs(error[0]), abs(error[1])) <= AIM_TOL and tip_inside(tip, rect):
+                return result(OUTCOME_AIMED)
+            if i + 1 == AIM_ITERS:
+                break
+            if not move(where[0] + error[0], where[1] + error[1]):
+                return result(OUTCOME_REFUSED)
+    except _Refused:
+        return result(OUTCOME_REFUSED)
+    return result(OUTCOME_NOT_CONVERGED)

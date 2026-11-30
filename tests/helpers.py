@@ -67,3 +67,25 @@ def center(rect: Rect) -> tuple[int, int]:
 def in_rect(rect: Rect, point: tuple[int, int]) -> bool:
     """True when ``point`` lies inside ``rect`` (client coordinates)."""
     return rect.x <= point[0] < rect.x + rect.w and rect.y <= point[1] < rect.y + rect.h
+
+
+def paint_cursor(frame: Image, tip: tuple[int, int]) -> None:
+    """Paint the game's cursor sprite into ``frame`` in place, its top-left corner (the tip) at ``tip``.
+
+    Only the opaque pixels (mask 255) are written, so whatever is behind the sprite stays visible
+    around it, like the real game drawing it.  Parts outside the frame are clipped.
+    """
+    from mhxy_trade.assets import load_assets
+
+    assets = load_assets()
+    sprite, opaque = assets.cursor_sprite, assets.cursor_sprite_mask[:, :, 0] == 255
+    h, w = sprite.shape[:2]
+    fh, fw = frame.shape[:2]
+    x0, y0 = tip
+    sx0, sy0 = max(0, -x0), max(0, -y0)
+    sx1, sy1 = min(w, fw - x0), min(h, fh - y0)
+    if sx0 >= sx1 or sy0 >= sy1:
+        return
+    region = frame[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1]
+    visible = opaque[sy0:sy1, sx0:sx1]
+    region[visible] = sprite[sy0:sy1, sx0:sx1][visible]
