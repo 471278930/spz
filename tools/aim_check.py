@@ -12,8 +12,11 @@ press in place -> park -> verify), a single attempt per click:
   1. the two view tabs: 20 clicks, 物品 <-> 召唤兽 (verified by the view that shows afterwards);
   2. the neutral strip the defocus click uses: 10 clicks (nothing to verify: counted when the tip
      was found and converged, which is the first real measurement of that spot);
-  3. your own confirm box: your own silver box is filled with 1 first, then 20 clicks that tick and
-     untick it (verified by the box state), and the box and the silver box are put back afterwards.
+  3. your own confirm box: your own silver box is filled with 1 first, then 20 trials that each tick
+     the box (verified by the box state).  The game never unticks a confirm box that is clicked again,
+     only a change of the offer resets it, so before every trial after the first the silver amount is
+     changed (1 <-> 2, through the same aimed clicks) and the box must read unticked again.  Afterwards
+     the silver box is cleared.
 
 It only ever clicks the tabs, the own silver box, the neutral strip and the own confirm box: never
 the trade button and never the cancel button.  Ctrl+C stops it.  Every click is also logged by the
@@ -266,43 +269,46 @@ def _fill_silver(session: Session, text: str, record: list[Click] | None = None)
     return typed_ok and neutral.hit
 
 
+def _reset_confirm(session: Session, amount: str) -> None:
+    """A ticked confirm box cannot be unticked by a click; changing the silver amount resets it."""
+    if not _fill_silver(session, amount):
+        raise Abort("复位确认框时无法在己方银两框里改写金额。")
+    state = session.box_state()
+    if state != "unchecked":
+        raise Abort(f"改了银两金额之后确认框读数是 {state}，没有复位成未勾选，无法继续逐次测量确认框。")
+
+
 def _box_stage(session: Session, out: list[Click] | None = None) -> list[Click]:
+    """20 first-attempt ticks, each from a freshly reset (unticked) box.  Starts with "1" in the silver box."""
     clicks: list[Click] = [] if out is None else out
+    amount = "1"
     for i in range(BOX_CLICKS):
         state = session.box_state()
         if state == "unknown":
             raise Abort("读不出己方确认框的状态（被遮住了？）。")
-        wanted = "unchecked" if state == "checked" else "checked"
+        if state == "checked":
+            amount = "2" if amount == "1" else "1"
+            _reset_confirm(session, amount)
 
-        def reached(frame, wanted=wanted) -> bool:
-            return ui_state.checkbox_state(frame, "own", "items") == wanted
+        def ticked(frame) -> bool:
+            return ui_state.checkbox_state(frame, "own", "items") == "checked"
 
-        click = session.click(layout.checkbox_rect("own", "items"), "己方确认框", reached,
+        click = session.click(layout.checkbox_rect("own", "items"), "己方确认框", ticked,
                               settle=CHECKBOX_CLICK_SETTLE_S)
         clicks.append(click)
-        word = "勾选" if wanted == "checked" else "取消"
-        print(f"  确认框 {i + 1:2d}/{BOX_CLICKS} {word} {'命中' if click.hit else '未命中'}（{_why(click)}）")
+        print(f"  确认框 {i + 1:2d}/{BOX_CLICKS} 勾选 {'命中' if click.hit else '未命中'}（{_why(click)}）")
     return clicks
 
 
 def _restore(session: Session, lines: list[str]) -> None:
-    """Best effort: leave the confirm box unticked and the silver box empty."""
+    """Best effort: empty the silver box (which also resets the confirm box) and report both."""
     try:
-        for _ in range(3):
-            if session.box_state() != "checked":
-                break
-
-            def unticked(frame) -> bool:
-                return ui_state.checkbox_state(frame, "own", "items") == "unchecked"
-
-            session.click(layout.checkbox_rect("own", "items"), "己方确认框", unticked,
-                          settle=CHECKBOX_CLICK_SETTLE_S)
-        left = session.box_state()
         cleared = _fill_silver(session, "")
-        lines.append(f"- 收尾：确认框 {'已取消' if left != 'checked' else '仍是勾选，请手动取消'}；"
-                     f"银两框 {'已清空' if cleared else '请手动清空'}")
+        left = session.box_state()
+        lines.append(f"- 收尾：银两框 {'已清空' if cleared else '请手动清空'}；"
+                     f"确认框 {'已复位' if left != 'checked' else '仍是勾选（点击取消不了，清空银两也没复位），请手动处理'}")
     except Abort as exc:
-        lines.append(f"- 收尾没有完成：{exc}请手动取消勾选并清空银两框")
+        lines.append(f"- 收尾没有完成：{exc}请手动清空银两框并取消勾选")
 
 
 def _write_report(lines: list[str]) -> None:
@@ -370,7 +376,7 @@ def main() -> int:
         lines.append("- 被 Ctrl+C 中止")
         print("收到 Ctrl+C，已停止。")
     finally:
-        if boxes or neutral:
+        if boxes or neutral or silver:
             _restore(session, lines)
         if game.window_ok():
             game.move_to(*layout.park_point())
