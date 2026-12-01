@@ -6,7 +6,8 @@ Most crops come from fixtures 01 (empty window), 02 (other side ticked) and 06 (
 mhxy_trade.layout defines.  The enabled 交易 button is fixture 10, which is not a full screenshot but the 70x23
 button crop itself (cut from the live grab probe_out/client_grab.png by hand); tools/make_assets.py validates its
 size and copies it.  The game's cursor sprite and its opacity mask come from docs/reference/cursor-sprite*.png
-(cut from a live grab by tools/cursor_sprite_probe.py).  If layout.SCREENSHOT_CLIENT_ORIGIN or any rectangle changes, rerun this and commit the PNGs.
+(cut from a live grab by tools/cursor_sprite_probe.py); the I-beam it shows over a text field comes from
+docs/reference/cursor-ibeam*.png (cut from tools/aim_hover_probe.py's zoom images).  If layout.SCREENSHOT_CLIENT_ORIGIN or any rectangle changes, rerun this and commit the PNGs.
 """
 from __future__ import annotations
 
@@ -58,24 +59,38 @@ def load_trade_button_enabled_reference() -> Image:
 CURSOR_SPRITE_REFERENCE = ROOT / "docs" / "reference" / "cursor-sprite.png"
 CURSOR_SPRITE_MASK_REFERENCE = ROOT / "docs" / "reference" / "cursor-sprite-mask.png"
 CURSOR_SPRITE_SIZE = (27, 27)
+CURSOR_IBEAM_REFERENCE = ROOT / "docs" / "reference" / "cursor-ibeam.png"
+CURSOR_IBEAM_MASK_REFERENCE = ROOT / "docs" / "reference" / "cursor-ibeam-mask.png"
+CURSOR_IBEAM_SIZE = (22, 5)     # rows, columns
 
 
-def load_cursor_sprite_references() -> tuple[Image, Image]:
-    """The game's cursor sprite and its opacity mask, cut from a live grab (docs/reference)."""
+def _load_pair(paths: tuple[Path, Path], size: tuple[int, int], what: str) -> tuple[Image, Image]:
     images = []
-    for path in (CURSOR_SPRITE_REFERENCE, CURSOR_SPRITE_MASK_REFERENCE):
+    for path in paths:
         if not path.exists():
-            raise FileNotFoundError(f"no cursor sprite reference {path}")
+            raise FileNotFoundError(f"no {what} reference {path}")
         image = load_png(path)
-        if image.shape[:2] != CURSOR_SPRITE_SIZE:
-            raise ValueError(f"{path.name} must be {CURSOR_SPRITE_SIZE[1]}x{CURSOR_SPRITE_SIZE[0]}, "
-                             f"got {image.shape[1]}x{image.shape[0]}")
+        if image.shape[:2] != size:
+            raise ValueError(f"{path.name} must be {size[1]}x{size[0]}, got {image.shape[1]}x{image.shape[0]}")
         images.append(image.copy())
     return images[0], images[1]
 
 
+def load_cursor_sprite_references() -> tuple[Image, Image]:
+    """The game's cursor sprite and its opacity mask, cut from a live grab (docs/reference)."""
+    return _load_pair((CURSOR_SPRITE_REFERENCE, CURSOR_SPRITE_MASK_REFERENCE), CURSOR_SPRITE_SIZE,
+                      "cursor sprite")
+
+
+def load_cursor_ibeam_references() -> tuple[Image, Image]:
+    """The game's I-beam cursor (shown over a text field) and its opacity mask (docs/reference)."""
+    return _load_pair((CURSOR_IBEAM_REFERENCE, CURSOR_IBEAM_MASK_REFERENCE), CURSOR_IBEAM_SIZE,
+                      "cursor I-beam")
+
+
 def build_assets(frames: dict[int, Image], trade_button_enabled: Image,
-                 cursor_sprite: Image, cursor_sprite_mask: Image) -> dict[str, Image]:
+                 cursor_sprite: Image, cursor_sprite_mask: Image,
+                 cursor_ibeam: Image, cursor_ibeam_mask: Image) -> dict[str, Image]:
     f1, f2, f6 = frames[1], frames[2], frames[6]
     crops = {
         "title_band": title_band_rect().crop(f1),
@@ -90,6 +105,8 @@ def build_assets(frames: dict[int, Image], trade_button_enabled: Image,
         "trade_button_disabled": trade_button_rect().crop(f1),
         "cursor_sprite": cursor_sprite,
         "cursor_sprite_mask": cursor_sprite_mask,
+        "cursor_ibeam": cursor_ibeam,
+        "cursor_ibeam_mask": cursor_ibeam_mask,
     }
     assert set(crops) == set(ASSET_NAMES), "make_assets and mhxy_trade.assets.Assets disagree on the asset list"
     return {name: img.copy() for name, img in crops.items()}
@@ -99,8 +116,9 @@ def write_assets(out_dir: Path) -> list[Path]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sprite, sprite_mask = load_cursor_sprite_references()
+    ibeam, ibeam_mask = load_cursor_ibeam_references()
     images = build_assets({n: load_fixture_frame(n) for n in SOURCE_FIXTURES},
-                          load_trade_button_enabled_reference(), sprite, sprite_mask)
+                          load_trade_button_enabled_reference(), sprite, sprite_mask, ibeam, ibeam_mask)
     paths = []
     for name in ASSET_NAMES:
         path = out_dir / f"{name}.png"

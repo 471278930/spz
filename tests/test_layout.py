@@ -277,3 +277,8 @@ def test_assets_have_the_layout_sizes():
     assert a.cursor_sprite_mask.shape == (27, 27, 3)
     assert set(np.unique(a.cursor_sprite_mask).tolist()) == {0, 255}
     assert int((a.cursor_sprite_mask[:, :, 0] == 255).sum()) == 375
+    # over a text field the game swaps the arrow for an I-beam: 5x22, only its opaque cyan pixels are used
+    assert a.cursor_ibeam.shape == (22, 5, 3)
+    assert a.cursor_ibeam_mask.shape == (22, 5, 3)
+    assert set(np.unique(a.cursor_ibeam_mask).tolist()) == {0, 255}
+    assert int((a.cursor_ibeam_mask[:, :, 0] == 255).sum()) == 30

@@ -25,6 +25,8 @@ class Assets:
     trade_button_disabled: Image       # 交易 button, grey: not clickable yet
     cursor_sprite: Image               # the game's own cursor sprite (27x27); its top-left corner is the click hot spot
     cursor_sprite_mask: Image          # 27x27x3, 255 where the sprite is opaque, 0 where it blends with the background
+    cursor_ibeam: Image                # the cursor over a text field (5x22): only its opaque cyan pixels are meaningful
+    cursor_ibeam_mask: Image           # 5x22x3, 255 on the 30 opaque cyan pixels, 0 elsewhere
 
 
 ASSET_NAMES = tuple(f.name for f in fields(Assets))
