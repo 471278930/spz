@@ -1,5 +1,7 @@
 # 瞄准点击 Implementation Plan
 
+> **已执行完毕（2026-12-01）**；其中"旧路径保留、`aim_clicks` 开关"部分已被取代——旧方案已删除，`aim_clicks` 废弃（见[设计文档](../specs/2026-11-30-aimed-click-design.md)顶部的说明）。后来的改动（I 形光标、确认框验证轮询、一笔交易只测一次确认框、移除旧方案）见 [progress.md](../progress.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 点击前从截图里找到游戏自绘光标的尖端，把系统指针平移到尖端落进控件，再原地按下左键，替代现有"在系统指针附近盲猜"的点击；旧路径保留，用配置项 `aim_clicks` 切换（默认关闭）。

@@ -1,5 +1,7 @@
 # 梦幻西游端游自动收货交易 Implementation Plan
 
+> **历史文档（2026-12-01 标注）**：v1 的实现计划，已执行完毕。其中的点击相关任务（盲点击、`click_verified` 的螺旋搜索、`click_bias`、双输入通道、点击校准工具）已被瞄准点击取代并从代码里删除——**不要照这份计划再实现点击**。当前状态见 [progress.md](../progress.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 对方在面对面交易窗口放上物品或召唤兽并勾选确认后，程序自动识别、按本地价格表算总价、填入己方银两、勾选确认并点"交易"。
