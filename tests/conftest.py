@@ -27,3 +27,10 @@ def fixture_frame():
         w, h = CLIENT_SIZE
         return _raw(n)[y:y + h, x:x + w].copy()
     return get
+
+
+@pytest.fixture(autouse=True)
+def _scratch_working_directory(tmp_path_factory, monkeypatch):
+    """Run every test in an empty directory: a config left at its relative defaults (``logs``, ``data``)
+    must never write into -- or read from -- the operator's real folders."""
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
