@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -146,13 +148,14 @@ class Session:
         return True
 
     # -- one aimed click with the production sequence, a single attempt ---------------------------
-    def click(self, rect: Rect, control: str, verify, settle: float | None = None) -> Click:
+    def click(self, rect: Rect, control: str, verify, settle: float | None = None,
+              text_field: bool = False) -> Click:
         seen: list[str] = []
         steps = [0]
 
         def aim() -> str:
             outcome = self.aimer.aim_press(self.game, rect, capture=self.frame, move=self.move,
-                                           press=self.press).outcome
+                                           press=self.press, text_field=text_field).outcome
             seen.append(outcome)
             steps[0] = len(self.aimer.last.errors) if self.aimer.last else 0
             return outcome
@@ -195,9 +198,12 @@ def _why(click: Click) -> str:
     return f"{click.steps} 次测量" if click.hit else OUTCOME_ZH.get(click.outcome, click.outcome)
 
 
-def _tab_stage(session: Session) -> list[Click]:
-    """20 clicks, each onto the tab of the view that is NOT showing (so a miss can never pass)."""
-    clicks: list[Click] = []
+def _tab_stage(session: Session, out: list[Click] | None = None) -> list[Click]:
+    """20 clicks, each onto the tab of the view that is NOT showing (so a miss can never pass).
+
+    ``out`` (when given) receives every click as it is made, so an Abort keeps the partial stage.
+    """
+    clicks: list[Click] = [] if out is None else out
     for i in range(TAB_CLICKS):
         current = session.view()
         if current is None:
@@ -216,8 +222,8 @@ def _tab_stage(session: Session) -> list[Click]:
     return clicks
 
 
-def _neutral_stage(session: Session) -> list[Click]:
-    clicks: list[Click] = []
+def _neutral_stage(session: Session, out: list[Click] | None = None) -> list[Click]:
+    clicks: list[Click] = [] if out is None else out
     for i in range(NEUTRAL_CLICKS):
         click = session.click(layout.neutral_rect(), "中性点失焦", lambda frame: True,
                               settle=0.15)
@@ -226,9 +232,26 @@ def _neutral_stage(session: Session) -> list[Click]:
     return clicks
 
 
-def _fill_silver(session: Session, text: str) -> bool:
-    """Aim into the own silver box, replace its content with ``text`` (empty: clear), then leave it."""
-    box = session.click(layout.silver_rect("own"), "己方银两框", lambda frame: True)
+def _silver_crop(session: Session):
+    """The own silver box as it looks with the cursor parked away (None when the guard refuses)."""
+    if not session.park():
+        return None
+    session.clock.sleep(session.cfg.settle_s)
+    frame = session.frame()
+    return None if frame is None else layout.silver_rect("own").crop(frame).copy()
+
+
+def _fill_silver(session: Session, text: str, record: list[Click] | None = None) -> bool:
+    """Aim into the own silver box, replace its content with ``text`` (empty: clear), then leave it.
+
+    Over the box the game draws an I-beam, so the aim looks for that (``text_field``).  Nothing is typed
+    unless that aim ended in a press, and typing digits is only counted as success when the box really
+    changed afterwards (so a press that did not reach the box is noticed, not trusted).
+    """
+    before = _silver_crop(session)
+    box = session.click(layout.silver_rect("own"), "己方银两框", lambda frame: True, text_field=True)
+    if record is not None:
+        record.append(box)
     if not box.hit:
         return False
     if not session.guard():
@@ -237,12 +260,14 @@ def _fill_silver(session: Session, text: str) -> bool:
     time.sleep(0.1)
     if text:
         session.game.type_digits(text)
+    after = _silver_crop(session)
+    typed_ok = not text or (before is not None and after is not None and not np.array_equal(before, after))
     neutral = session.click(layout.neutral_rect(), "中性点失焦", lambda frame: True, settle=0.15)
-    return neutral.hit
+    return typed_ok and neutral.hit
 
 
-def _box_stage(session: Session) -> list[Click]:
-    clicks: list[Click] = []
+def _box_stage(session: Session, out: list[Click] | None = None) -> list[Click]:
+    clicks: list[Click] = [] if out is None else out
     for i in range(BOX_CLICKS):
         state = session.box_state()
         if state == "unknown":
@@ -320,23 +345,24 @@ def main() -> int:
     tabs: list[Click] = []
     neutral: list[Click] = []
     boxes: list[Click] = []
+    silver: list[Click] = []
     try:
         if session.view() is None:
             print("看不到交易窗口，或认不出当前视图。请先打开交易窗口再运行。")
             return 2
         print("1/3 标签往返")
-        tabs = _tab_stage(session)
+        _tab_stage(session, tabs)
         if session.view() != "items":
             session.click(layout.tab_rect("items"), "标签:items",
                           lambda frame: ui_state.detect_view(frame) == "items")
         if session.view() != "items":
             raise Abort("标签检查结束后回不到物品视图，后面的确认框检查无法进行。")
         print("2/3 中性点")
-        neutral = _neutral_stage(session)
+        _neutral_stage(session, neutral)
         print("3/3 己方确认框（先在己方银两框填入 1）")
-        if not _fill_silver(session, "1"):
-            raise Abort("无法瞄准并点中己方银两框，确认框检查无法进行。")
-        boxes = _box_stage(session)
+        if not _fill_silver(session, "1", silver):
+            raise Abort("无法瞄准并点中己方银两框（或点了之后银两框没有变化），确认框检查无法进行。")
+        _box_stage(session, boxes)
     except Abort as exc:
         lines.append(f"- 中止：{exc}")
         print(f"中止：{exc}")
@@ -349,7 +375,8 @@ def main() -> int:
         if game.window_ok():
             game.move_to(*layout.park_point())
 
-    for name, clicks in (("标签往返", tabs), ("中性点失焦", neutral), ("己方确认框", boxes)):
+    for name, clicks in (("标签往返", tabs), ("中性点失焦", neutral), ("己方银两框（I 形光标）", silver),
+                         ("己方确认框", boxes)):
         if clicks:
             lines.append(summarize(name, clicks))
     result = verdict(sum(c.hit for c in tabs), len(tabs), sum(c.hit for c in boxes), len(boxes))

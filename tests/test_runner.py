@@ -1,3 +1,4 @@
+import json
 import threading
 from dataclasses import replace
 
@@ -1041,7 +1042,7 @@ class _StubAimer:
     def __init__(self, outcome):
         self.outcome = outcome
 
-    def aim_press(self, game, rect, *, capture, move, press):
+    def aim_press(self, game, rect, *, capture, move, press, text_field=False):
         return AimResult(self.outcome, rect.center(), None, None, ())
 
     def log(self, control, hit=None):
@@ -1226,3 +1227,47 @@ def test_one_transient_absent_frame_does_not_stop_an_aimed_trade_press(one_item_
         s, nth, lambda g: g.make_trade_window_absent_on_captures(g.capture_count + 1))
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed" and len(_trade_presses(s.game)) == 1
+
+
+# ---- the own silver box: the live game draws an I-beam there instead of its arrow --------------------------------
+def test_the_silver_box_is_aimed_through_the_ibeam_the_game_draws_over_it(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], ibeam_over_text=True))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_silver_text == "100"
+    silver_presses = [p for p in s.game.press_points if in_rect(silver_rect("own"), p)]
+    assert len(silver_presses) == 1
+    rows = [json.loads(line) for line in (tmp_path / "logs").glob("*/aim.jsonl").__next__()
+            .read_text(encoding="utf-8").splitlines()]
+    assert any(r["control"] == "己方银两框" and r["outcome"] == "pressed" for r in rows)
+
+
+def test_the_silver_box_still_works_where_the_game_keeps_the_arrow(one_item_trade, tmp_path):
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], ibeam_over_text=False))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_silver_text == "100"
+
+
+def test_other_controls_do_not_take_an_ibeam_for_the_cursor(one_item_trade, tmp_path):
+    # An I-beam is only the cursor at a text field: with the arrow gone and an I-beam drawn over the
+    # confirm box instead, the confirm box aim must find no cursor (and so stop), never press.
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    world = s.game.cursor_world
+    world.ibeam_over_text = True
+    real = s.game._maybe_paint_sprite
+    box = checkbox_rect("own", "items")
+
+    def paint(frame):
+        tip = world.tip(s.game.pointer_client())
+        if box.x - 40 <= tip[0] <= box.x + box.w + 40 and box.y - 40 <= tip[1] <= box.y + box.h + 40:
+            from tests.helpers import paint_ibeam
+            paint_ibeam(frame, tip)
+        else:
+            real(frame)
+
+    s.game._maybe_paint_sprite = paint
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "aborted" and out.reasons[0] == "AIM_CURSOR_LOST"
+    assert not any(in_rect(box, p) for p in s.game.press_points)

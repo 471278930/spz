@@ -30,6 +30,16 @@ from .model import Clock, Image, Rect
 # Matching: masked TM_SQDIFF_NORMED over the sprite's opaque core.  True hits scored 0.02-0.05 on
 # live frames, the best unrelated match 0.17.
 MATCH_MAX = 0.10
+# Over a text field (the own silver box) the game swaps the arrow for a 5x22 cyan I-beam.  Its cyan
+# pixels are opaque, so a real one matches them exactly: the score is the mean squared colour difference
+# over those 30 pixels (0 for the real thing; the best false match in the reference screenshots is above
+# 3000).  The game's mouse position -- the click hot spot -- sits at this point of the picture,
+# measured by tools/ibeam_probe.py (docs/superpowers/ibeam-probe.md): exact in y (12/12), within a few
+# px in x (x re-randomizes a little when the pointer moves far).  The silver box is 102 px wide, so
+# aimed clicks on a text field accept a loose x.
+IBEAM_MAX = 300.0
+IBEAM_HOTSPOT = (-1, 10)
+TEXT_FIELD_TOL = (8, 1)      # (x, y) tolerance of the aim error at a text field
 # A second match at least this far from the best one (Chebyshev) with a passing score is ambiguous.
 AMBIGUITY_DIST = 15
 # The sprite is always near the pointer, which is near the control: search this far around it.
@@ -68,7 +78,13 @@ class _Refused(Exception):
 
 
 class SpriteFinder:
-    def __init__(self, template: Image, mask: Image) -> None:
+    def __init__(self, template: Image, mask: Image, ibeam: Image | None = None,
+                 ibeam_mask: Image | None = None) -> None:
+        self._ibeam = None if ibeam is None else np.ascontiguousarray(ibeam)
+        self._ibeam_mask = None
+        if ibeam_mask is not None:
+            opaque_ibeam = (np.asarray(ibeam_mask) > 0).any(axis=2)
+            self._ibeam_mask = np.repeat(opaque_ibeam[:, :, None], 3, axis=2).astype(np.float32)
         self._template = np.ascontiguousarray(template)
         opaque = (np.asarray(mask) > 0).any(axis=2) if np.asarray(mask).ndim == 3 else np.asarray(mask) > 0
         # Erode so the semi-transparent halo that blends with the background it was cut from is ignored.
@@ -78,10 +94,48 @@ class SpriteFinder:
     @classmethod
     def from_assets(cls) -> "SpriteFinder":
         assets = load_assets()
-        return cls(assets.cursor_sprite, assets.cursor_sprite_mask)
+        return cls(assets.cursor_sprite, assets.cursor_sprite_mask,
+                   assets.cursor_ibeam, assets.cursor_ibeam_mask)
 
-    def find(self, frame: Image, roi: Rect) -> tuple[int, int, float] | None:
-        """The sprite's tip ``(x, y, score)`` inside ``roi`` (clipped to the frame), or None."""
+    def find(self, frame: Image, roi: Rect, *, text_field: bool = False) -> tuple[int, int, float] | None:
+        """The cursor's tip ``(x, y, score)`` inside ``roi`` (clipped to the frame), or None.
+
+        With ``text_field`` the I-beam the game shows over a text field counts as the cursor too (its
+        tip is the picture's hot spot); otherwise only the arrow does.  An arrow and an I-beam in
+        view at once are two cursors and so ambiguous, like two arrows.
+        """
+        arrow = self._find_arrow(frame, roi)
+        if not text_field or self._ibeam is None:
+            return arrow
+        ibeam = self._find_ibeam(frame, roi)
+        if ibeam is None:
+            return arrow
+        if arrow is None:
+            return ibeam
+        return None
+
+    def _find_ibeam(self, frame: Image, roi: Rect) -> tuple[int, int, float] | None:
+        th, tw = self._ibeam.shape[:2]
+        fh, fw = frame.shape[:2]
+        x0, y0 = max(0, roi.x), max(0, roi.y)
+        x1, y1 = min(fw, roi.x + roi.w), min(fh, roi.y + roi.h)
+        if x1 - x0 < tw or y1 - y0 < th:
+            return None
+        sub = np.ascontiguousarray(frame[y0:y1, x0:x1])
+        scores = cv2.matchTemplate(sub, self._ibeam, cv2.TM_SQDIFF, mask=self._ibeam_mask)
+        scores = np.nan_to_num(scores / float(self._ibeam_mask[:, :, 0].sum()),
+                               nan=1e9, posinf=1e9, neginf=1e9)
+        best, _, (bx, by), _ = cv2.minMaxLoc(scores)
+        if best > IBEAM_MAX:
+            return None
+        rest = scores.copy()
+        rest[max(0, by - AMBIGUITY_DIST + 1):by + AMBIGUITY_DIST,
+             max(0, bx - AMBIGUITY_DIST + 1):bx + AMBIGUITY_DIST] = 1e9
+        if float(rest.min()) <= IBEAM_MAX:
+            return None
+        return (x0 + bx + IBEAM_HOTSPOT[0], y0 + by + IBEAM_HOTSPOT[1], float(best) / 195075.0)
+
+    def _find_arrow(self, frame: Image, roi: Rect) -> tuple[int, int, float] | None:
         th, tw = self._template.shape[:2]
         fh, fw = frame.shape[:2]
         x0, y0 = max(0, roi.x), max(0, roi.y)
@@ -118,15 +172,18 @@ def tip_inside(tip: tuple[int, int], rect: Rect, margin: int = TIP_MARGIN) -> bo
 
 
 def locate(finder, roi: Rect, capture: Callable[[], Image | None],
-           sleep: Callable[[float], None]) -> tuple[int, int] | None:
-    """The sprite's tip once two consecutive captures agree on it; None if it never settles."""
+           sleep: Callable[[float], None], text_field: bool = False) -> tuple[int, int] | None:
+    """The sprite's tip once two consecutive captures agree on it; None if it never settles.
+
+    ``text_field`` also accepts the I-beam the game shows over a text field.
+    """
     sleep(LOCATE_WAIT_S)
     previous: tuple[int, int] | None = None
     for attempt in range(LOCATE_TRIES):
         frame = capture()
         if frame is None:
             raise _Refused
-        hit = finder.find(frame, roi)
+        hit = finder.find(frame, roi, text_field=True) if text_field else finder.find(frame, roi)
         tip = None if hit is None else (hit[0], hit[1])
         if tip is not None and tip == previous:
             return tip
@@ -138,12 +195,14 @@ def locate(finder, roi: Rect, capture: Callable[[], Image | None],
 
 def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
         pointer: Callable[[], tuple[int, int]], move: Callable[[int, int], bool],
-        sleep: Callable[[float], None]) -> AimResult:
+        sleep: Callable[[float], None], tol: tuple[int, int] = (AIM_TOL, AIM_TOL),
+        text_field: bool = False) -> AimResult:
     """Steer the sprite's tip onto the centre of ``rect``.
 
-    Each round measures the tip, and if it is not within ``AIM_TOL`` of the centre moves the OS
+    Each round measures the tip, and if it is not within ``tol`` (x, y) of the centre moves the OS
     pointer by the error.  The last thing a successful aim does is a measurement: the caller presses
-    without moving the pointer again.
+    without moving the pointer again.  ``text_field`` is for a rect the game shows an I-beam over: the
+    I-beam counts as the cursor and the caller normally passes ``TEXT_FIELD_TOL``.
     """
     target = rect.center()
     roi = aim_roi(rect)
@@ -156,13 +215,13 @@ def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
 
     try:
         for i in range(AIM_ITERS):
-            found = locate(finder, roi, capture, sleep)
+            found = locate(finder, roi, capture, sleep, text_field)
             if found is None:
                 return result(OUTCOME_CURSOR_NOT_FOUND)
             tip, where = found, pointer()
             error = (target[0] - tip[0], target[1] - tip[1])
             errors.append(error)
-            if max(abs(error[0]), abs(error[1])) <= AIM_TOL and tip_inside(tip, rect):
+            if abs(error[0]) <= tol[0] and abs(error[1]) <= tol[1] and tip_inside(tip, rect):
                 return result(OUTCOME_AIMED)
             if i + 1 == AIM_ITERS:
                 break
@@ -213,7 +272,8 @@ class Aimer:
         self._drifted = False
 
     def aim_press(self, game, rect: Rect, *, capture: Callable[[], Image | None],
-                  move: Callable[[int, int], bool], press: Callable[[], bool]) -> AimResult:
+                  move: Callable[[int, int], bool], press: Callable[[], bool],
+                  text_field: bool = False) -> AimResult:
         """Aim the tip at ``rect`` and, only if that worked, press once without moving again.
 
         ``capture``, ``move`` and ``press`` are the caller's guarded callbacks; ``press`` returns
@@ -224,9 +284,13 @@ class Aimer:
         after the last measurement, and a pointer moved in that gap (a hand on the mouse, a game
         warp) makes the measured tip stale.  Such a press is not sent and the aim counts as
         ``NOT_CONVERGED`` (worth another attempt), not as a refusal.
+
+        ``text_field`` is for a text field (the own silver box): the game shows an I-beam there, which
+        is found as the cursor, and the aim accepts a loose x (``TEXT_FIELD_TOL``).
         """
         result = aim(rect, finder=self.finder, capture=capture, pointer=game.pointer_client,
-                     move=move, sleep=self.clock.sleep)
+                     move=move, sleep=self.clock.sleep,
+                     tol=TEXT_FIELD_TOL if text_field else (AIM_TOL, AIM_TOL), text_field=text_field)
         if result.outcome == OUTCOME_AIMED:
             self._armed, self._drifted = result.pointer, False
             try:

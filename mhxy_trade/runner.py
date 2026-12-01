@@ -902,14 +902,16 @@ class TradeRunner:
         assert self.aimer is not None
         return self.aimer.press_in_place(self.game)
 
-    def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS) -> str:
+    def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS,
+                     text_field: bool = False) -> str:
         """Aim the cursor tip at ``rect`` and press once, without verifying the result.
 
         Each attempt starts from open ground (park, dwell, walk onto the control) and is guarded at
         every capture, move and press.  Returns ``"pressed"``, ``"REFUSED"`` (a guard refused; the
         reason is in ``_guard_reason``), ``"AIM_CURSOR_LOST"`` (every attempt failed because the
         sprite was never found) or ``"AIM_FAILED"``.  An exhausted click keeps its last frame under
-        ``log_dir/diag`` as ``aim-fail-*.png``.
+        ``log_dir/diag`` as ``aim-fail-*.png``.  ``text_field`` is for the own silver box, where the
+        live game draws an I-beam instead of its arrow (``Aimer.aim_press``).
         """
         assert self.aimer is not None
         failures: list[tuple[str, bool | None]] = []
@@ -921,7 +923,8 @@ class TradeRunner:
                 return OUTCOME_REFUSED
             self.clock.sleep(self.cfg.settle_s)
             result = self.aimer.aim_press(self.game, rect, capture=self._aim_capture,
-                                          move=self._aim_move, press=self._aim_press)
+                                          move=self._aim_move, press=self._aim_press,
+                                          text_field=text_field)
             self.aimer.log(control)
             if result.outcome == OUTCOME_PRESSED:
                 self.clock.sleep(self.cfg.settle_s)
@@ -934,7 +937,8 @@ class TradeRunner:
         return "AIM_CURSOR_LOST" if all_cursor_lost(failures) else "AIM_FAILED"
 
     def _click_aimed(self, rect: Rect) -> bool:
-        outcome = self._aimed_click(rect, _AIM_CONTROL_NAMES.get(rect, "控件"))
+        outcome = self._aimed_click(rect, _AIM_CONTROL_NAMES.get(rect, "控件"),
+                                    text_field=rect == silver_rect("own"))
         if outcome == OUTCOME_PRESSED:
             return True
         if outcome != OUTCOME_REFUSED:

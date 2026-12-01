@@ -18,7 +18,7 @@ from mhxy_trade.imaging import paste
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, neutral_rect, qty_rect,
                                silver_rect, slot_rect, summon_row_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
-from tests.helpers import paint_cursor
+from tests.helpers import paint_cursor, paint_ibeam
 
 # The simulated UI settles instantly, so tests can use a short (but non-zero) settle time and a
 # one-second step timeout; neither is ever slept for real (FakeClock only accumulates).
@@ -60,18 +60,22 @@ class CursorWorld:
     at least ``long_move_px`` (what the live game was observed to do: a jump from the park point
     gives a new offset, small corrections keep it); ``"every"`` -- every move (the worst case);
     ``"never"`` -- the first one forever.  ``hit="pointer"`` models a game that clicks at the OS
-    pointer.  The sprite can be hidden from the start or after some presses (a skin change).
+    pointer.  The sprite can be hidden from the start or after some presses (a skin change).  Over a
+    text field (the own silver box) the live game draws a cyan I-beam instead of the arrow, whose
+    picture sits ``IBEAM_HOTSPOT`` from the game's position; ``ibeam_over_text`` (default on, like
+    the live game) models that, off keeps the arrow everywhere.
     """
 
     def __init__(self, offsets: Sequence[tuple[int, int]] = ((14, -6),),
                  reroll: Literal["long", "every", "never"] = "long", long_move_px: int = 30,
                  hit: Literal["tip", "pointer"] = "tip", sprite_visible: bool = True,
-                 hide_after_presses: int | None = None) -> None:
+                 hide_after_presses: int | None = None, ibeam_over_text: bool = True) -> None:
         if reroll not in ("long", "every", "never") or hit not in ("tip", "pointer"):
             raise ValueError("bad CursorWorld options")
         self.offsets = list(offsets)
         self.reroll, self.long_move_px, self.hit = reroll, long_move_px, hit
         self.sprite_visible, self.hide_after_presses = sprite_visible, hide_after_presses
+        self.ibeam_over_text = ibeam_over_text
         self.presses = 0
         self._index = 0
 
@@ -582,7 +586,11 @@ class ScriptedGame:
     def _maybe_paint_sprite(self, frame: Image) -> None:
         world = self.cursor_world
         if world is not None and world.sprite_drawn:
-            paint_cursor(frame, world.tip((self._x, self._y)))
+            tip = world.tip((self._x, self._y))
+            if world.ibeam_over_text and _in_rect(silver_rect("own"), *tip):
+                paint_ibeam(frame, tip)
+            else:
+                paint_cursor(frame, tip)
 
     def _set_mouse(self, x: int, y: int) -> None:
         if self.cursor_world is not None:

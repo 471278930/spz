@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from mhxy_trade.aiming import Aimer, SpriteFinder
-from mhxy_trade.layout import cancel_button_rect, tab_rect, trade_button_rect
+from mhxy_trade.layout import cancel_button_rect, silver_rect, tab_rect, trade_button_rect
 from tests.fakes import CFG, CursorWorld, FakeClock, ScriptedGame, trade_frames
 
 TOOL = Path(__file__).resolve().parent.parent / "tools" / "aim_check.py"
@@ -112,6 +112,34 @@ def test_a_missed_tab_click_is_followed_by_the_same_target_not_a_free_pass(tool,
     first, second, third = game.press_points[:3]
     assert _in(tab_rect("summons"), first) and _in(tab_rect("summons"), second)   # tried again, same tab
     assert _in(tab_rect("items"), third)
+
+
+def test_the_silver_box_is_aimed_with_the_ibeam_and_the_typing_is_checked(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    record = []
+    assert tool._fill_silver(session, "1", record)
+    assert len(record) == 1 and record[0].hit
+    assert game.own_silver_text == "1"
+    silver_presses = [p for p in game.press_points if _in(silver_rect("own"), p)]
+    assert len(silver_presses) == 1
+
+
+def test_a_partial_stage_survives_an_abort(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    done = []
+    real_click = session.click
+    count = [0]
+
+    def click(*args, **kwargs):
+        count[0] += 1
+        if count[0] == 4:
+            game.close_trade_window_when(lambda g: True)
+        return real_click(*args, **kwargs)
+
+    session.click = click
+    with pytest.raises(tool.Abort):
+        tool._tab_stage(session, done)
+    assert 1 <= len(done) < 20
 
 
 def test_the_check_stops_when_the_trade_window_is_gone(tool, fixture_frame):

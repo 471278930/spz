@@ -15,7 +15,7 @@ from mhxy_trade.aiming import (AIM_ITERS, LOCATE_TRIES, LOCATE_WAIT_S, AimLog, A
 from mhxy_trade.layout import park_point
 from mhxy_trade.model import Rect
 from tests.fakes import CFG, NATIVE_CURSOR_TIPS, CursorWorld, FakeClock, ScriptedGame
-from tests.helpers import paint_cursor
+from tests.helpers import paint_cursor, paint_ibeam
 
 # Where the game's own cursor sits in the live reference screenshots (their ground truth).
 NATIVE_SPRITES = NATIVE_CURSOR_TIPS
@@ -74,6 +74,57 @@ def test_a_black_redraw_frame_does_not_hide_or_fake_the_sprite(finder):
     paint_cursor(frame, (300, 140))
     hit = finder.find(frame, aim_roi(Rect(310, 150, 10, 10)))
     assert hit is not None and hit[:2] == (300, 140) and np.isfinite(hit[2])
+
+
+# ---- the I-beam: over a text field (the own silver box) the game swaps the arrow for it ------------------
+@pytest.mark.parametrize("tip", [(271, 117), (240, 112), (300, 120)])
+def test_a_text_field_finder_locates_the_ibeam_at_its_hot_spot(finder, fixture_frame, tip):
+    frame = fixture_frame(1)
+    paint_ibeam(frame, tip)
+    roi = aim_roi(Rect(tip[0] - 5, tip[1] - 5, 11, 11))
+    hit = finder.find(frame, roi, text_field=True)
+    assert hit is not None and hit[:2] == tip and hit[2] < 0.01
+
+
+def test_an_ordinary_finder_ignores_the_ibeam(finder, fixture_frame):
+    # Only an aim at a text field may take an I-beam for the cursor; everywhere else it is not one.
+    frame = fixture_frame(1)
+    paint_ibeam(frame, (271, 117))
+    assert finder.find(frame, aim_roi(Rect(266, 112, 11, 11))) is None
+
+
+def test_a_text_field_finder_still_finds_the_arrow(finder, fixture_frame):
+    frame = fixture_frame(1)
+    paint_cursor(frame, (300, 140))
+    hit = finder.find(frame, aim_roi(Rect(295, 135, 11, 11)), text_field=True)
+    assert hit is not None and hit[:2] == (300, 140)
+
+
+def test_an_arrow_and_an_ibeam_in_view_are_two_cursors_and_so_ambiguous(finder, fixture_frame):
+    frame = fixture_frame(1)
+    paint_cursor(frame, (300, 140))
+    paint_ibeam(frame, (271, 117))
+    assert finder.find(frame, aim_roi(Rect(285, 128, 11, 11)), text_field=True) is None
+
+
+@pytest.mark.parametrize("n", sorted(NATIVE_SPRITES))
+def test_the_ibeam_never_matches_anything_in_the_reference_fixtures(finder, fixture_raw, n):
+    # Matching the thin cyan shape loosely would pick it out of any bluish area: the arrow must
+    # still be the one cursor found, at its native tip, with the text-field shape enabled.
+    hit = finder.find(fixture_raw(n), FULL_FRAME, text_field=True)
+    assert hit is not None and hit[:2] == NATIVE_SPRITES[n]
+
+
+def test_a_text_field_aim_accepts_a_loose_x_but_keeps_y_tight():
+    # The I-beam's hot spot is exact in y but wanders a few px in x; the box is 102 px wide.
+    world = World([(-5, 0)], reroll=False, start=(335, 111))          # the tip starts 5 px left of the centre
+    loose = run_aim(world, tol=(8, 1))
+    assert loose.outcome == "aimed" and loose.errors == ((5, 0),) and world.moves() == []
+    world = World([(-5, 0)], reroll=False, start=(335, 111))
+    default = run_aim(world)
+    assert default.outcome == "aimed" and default.errors == ((5, 0), (0, 0))     # the default still corrects it
+    world = World([(0, -3)], reroll=False, start=(335, 111))          # 3 px off in y: too much even for text
+    assert run_aim(world, tol=(8, 1)).errors == ((0, 3), (0, 0))
 
 
 def test_aim_roi_is_centred_on_the_rect():
@@ -264,6 +315,31 @@ def test_a_refused_press_is_reported_as_refused():
     result = make_aimer(world).aim_press(game, RECT, capture=world.capture, move=world.move,
                                          press=lambda: False)
     assert result.outcome == "REFUSED"
+
+
+class _TextAwareFinder(WorldFinder):
+    def __init__(self, world):
+        super().__init__(world)
+        self.text_field_flags = []
+
+    def find(self, frame, roi, text_field=False):
+        self.text_field_flags.append(text_field)
+        return super().find(frame, roi)
+
+
+def test_aim_press_for_a_text_field_looks_for_the_ibeam_and_takes_a_loose_x():
+    world = World([(-5, 0)], reroll=False, start=(335, 111))          # 5 px left of the centre
+    finder = _TextAwareFinder(world)
+    aimer = Aimer(finder, FakeClock())
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    result = aimer.aim_press(game, RECT, capture=world.capture, move=world.move,
+                             press=lambda: True, text_field=True)
+    assert result.outcome == "pressed" and result.errors == ((5, 0),) and world.moves() == []
+    assert set(finder.text_field_flags) == {True}
+    plain = _TextAwareFinder(world)
+    Aimer(plain, FakeClock()).aim_press(game, RECT, capture=world.capture, move=world.move,
+                                        press=lambda: True)
+    assert set(plain.text_field_flags) == {False}
 
 
 def test_press_in_place_presses_when_the_pointer_has_not_moved():

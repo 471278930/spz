@@ -89,3 +89,24 @@ def paint_cursor(frame: Image, tip: tuple[int, int]) -> None:
     region = frame[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1]
     visible = opaque[sy0:sy1, sx0:sx1]
     region[visible] = sprite[sy0:sy1, sx0:sx1][visible]
+
+
+def paint_ibeam(frame: Image, tip: tuple[int, int]) -> None:
+    """Paint the game's I-beam cursor (shown over a text field) into ``frame`` in place.
+
+    ``tip`` is the game's mouse position, which sits ``IBEAM_HOTSPOT`` inside the picture, so the
+    picture's top-left corner is drawn at ``tip - IBEAM_HOTSPOT``.  Only the opaque cyan pixels are
+    written; parts outside the frame are clipped.
+    """
+    from mhxy_trade.aiming import IBEAM_HOTSPOT
+    from mhxy_trade.assets import load_assets
+
+    assets = load_assets()
+    shape, opaque = assets.cursor_ibeam, assets.cursor_ibeam_mask[:, :, 0] == 255
+    h, w = shape.shape[:2]
+    fh, fw = frame.shape[:2]
+    x0, y0 = tip[0] - IBEAM_HOTSPOT[0], tip[1] - IBEAM_HOTSPOT[1]
+    for sy in range(h):
+        for sx in range(w):
+            if opaque[sy, sx] and 0 <= x0 + sx < fw and 0 <= y0 + sy < fh:
+                frame[y0 + sy, x0 + sx] = shape[sy, sx]
