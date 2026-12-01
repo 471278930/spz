@@ -1286,3 +1286,34 @@ def test_a_lingering_cursor_does_not_turn_a_good_confirm_press_into_a_miss(one_i
     confirm = [r for r in rows if r["control"] == "己方确认框"]
     assert [r["hit"] for r in confirm] == [True]
     assert sum(in_rect(checkbox_rect("own", "items"), p) for p in s.game.press_points) == 1
+
+
+# ---- telling the operator what the run is waiting for -------------------------------------------------------------
+def _runner_with_status(scenario, mode, messages):
+    runner = scenario.runner(mode=mode)
+    runner.status = messages.append
+    return runner
+
+
+def test_the_runner_says_it_is_waiting_for_the_other_side_and_then_that_it_confirmed(one_item_trade):
+    s = one_item_trade()
+    messages = []
+    out = _runner_with_status(s, "observe", messages).run_once()
+    assert out.kind == "observed"
+    assert messages[0].startswith("发现交易窗口，等待对方勾选确认")
+    assert f"{s.cfg.wait_confirm_s:g}" in messages[0]
+    assert messages[1].startswith("对方已确认")
+
+
+def test_the_runner_reports_nothing_when_no_status_hook_is_set(one_item_trade):
+    s = one_item_trade()
+    assert s.runner(mode="observe").run_once().kind == "observed"      # status defaults to None
+
+
+def test_a_confirm_timeout_is_announced_as_a_wait_not_as_a_hang(one_item_trade):
+    s = one_item_trade(other_confirms=False)
+    s.cfg = replace(s.cfg, wait_confirm_s=2)
+    messages = []
+    out = _runner_with_status(s, "observe", messages).run_once()
+    assert out.kind == "cancelled" and out.reasons == ("CONFIRM_TIMEOUT",)
+    assert messages == [f"发现交易窗口，等待对方勾选确认（最多 2 秒）……"]

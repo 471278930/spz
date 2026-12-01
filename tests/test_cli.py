@@ -288,6 +288,7 @@ def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
     assert clock.now() == pytest.approx(0.4)
     assert text.count("请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。") == 1
     assert base.actions == []            # no input while the game was not in front
+    assert "等待交易窗口出现" in text    # the run says what it is waiting for once it is ready
 
 
 def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):

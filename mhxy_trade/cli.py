@@ -391,7 +391,9 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
                 print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已启用。")
             reader = TradeReader(game, store, book, cfg, clock, stop, aimer=aimer)
             runner = TradeRunner(game, reader, book, store, cfg,
-                                 _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock, aimer=aimer)
+                                 _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock, aimer=aimer,
+                                 status=print)
+            print("等待交易窗口出现……")
             runner.run_forever()
     except KeyboardInterrupt:
         print("收到 Ctrl+C，已停止。")

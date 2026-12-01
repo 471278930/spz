@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Callable, Literal, Protocol
 
 from .aiming import (AIM_CLICK_ATTEMPTS, OUTCOME_PRESSED, OUTCOME_REFUSED, Aimer, all_cursor_lost,
                      describe_aim_attempts)
@@ -83,8 +83,10 @@ class Logbook(Protocol):
 class TradeRunner:
     def __init__(self, game: Game, reader: TradeReader, book: PriceBook, store: TemplateStore,
                  cfg: Config, logbook: Logbook, stop: threading.Event, clock: Clock,
-                 aimer: Aimer | None = None) -> None:
+                 aimer: Aimer | None = None, status: Callable[[str], None] | None = None) -> None:
         self.game = game
+        # One-line progress messages for the operator (the CLI prints them); without it the run is silent.
+        self.status = status
         # With an aimer every click steers the game's cursor tip onto its control (mhxy_trade.aiming);
         # without one the legacy clicks run exactly as before.
         self.aimer = aimer
@@ -189,6 +191,10 @@ class TradeRunner:
                 return
 
     # ---- steps ----------------------------------------------------------------------------------------------
+    def _say(self, text: str) -> None:
+        if self.status is not None:
+            self.status(text)
+
     def _wait_confirm(self) -> TradeOutcome | None:
         """Wait for the other side to tick.  On timeout cancel (except in observe mode) and give up."""
         # Park the cursor on the title bar before the first poll.  If it were left resting on the
@@ -198,6 +204,7 @@ class TradeRunner:
             return self._input_failure(None, reason=reason, frame=frame)
         self.game.move_to(*park_point())
         self.clock.sleep(self.cfg.settle_s)
+        self._say(f"发现交易窗口，等待对方勾选确认（最多 {self.cfg.wait_confirm_s:g} 秒）……")
 
         deadline = self.clock.now() + self.cfg.wait_confirm_s
         while True:
@@ -216,6 +223,7 @@ class TradeRunner:
                 return self._finish("aborted", ("UNKNOWN_VIEW",), None, None)
             if checkbox_state(frame, "other", view) == "checked":
                 self._decision_frame = frame
+                self._say("对方已确认，开始读取交易内容……")
                 return None
             if self.clock.now() >= deadline:
                 failed = None
