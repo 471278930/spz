@@ -1,8 +1,8 @@
 from mhxy_trade.clicking import (CHECKBOX_CLICK_ATTEMPTS, CLICK_SPIRAL_STEP, CLICK_SPACING_S,
                                  FINE_SPIRAL_STEP, METHOD_SENDINPUT, METHOD_SETCURSOR,
-                                 RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS, TRAVEL_S,
-                                 VIEW_CLICK_ATTEMPTS, click_verified, describe_attempts,
-                                 ordered_offsets, spiral_offsets, within_radius)
+                                 PARK_WAIT_S, RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS,
+                                 TRAVEL_S, VERIFY_POLLS, VIEW_CLICK_ATTEMPTS, click_verified,
+                                 describe_attempts, ordered_offsets, spiral_offsets, within_radius)
 from mhxy_trade.layout import park_point
 from tests.fakes import FakeClock
 
@@ -495,11 +495,42 @@ def test_the_aim_budget_is_tries_including_failures():
 
 
 def test_a_missed_press_is_retried_with_a_fresh_aim():
-    run = _AimRun(["pressed", "pressed"], verdicts=[False, True])
+    # A press only counts as a miss once the verification has failed on every poll.
+    run = _AimRun(["pressed", "pressed"], verdicts=[False] * VERIFY_POLLS + [True])
     recorded = []
     assert run_aimed(run, record=lambda outcome, hit: recorded.append((outcome, hit)))
     assert recorded == [("pressed", False), ("pressed", True)]
-    assert run.events.count("aim") == 2
+    assert run.events.count("aim") == 2 and run.events.count("capture") == VERIFY_POLLS + 1
+
+
+def test_the_verification_polls_before_calling_a_press_a_miss():
+    # Live: the box was ticked by the aimed press, but the frame taken right after parking still showed
+    # the old state (the game's drawn cursor needs a moment to leave the box).  One late frame must not
+    # turn a good press into a "miss".
+    run = _AimRun(["pressed"], verdicts=[False, False, True])
+    recorded = []
+    assert run_aimed(run, record=lambda outcome, hit: recorded.append((outcome, hit)))
+    assert recorded == [("pressed", True)]
+    assert run.events.count("aim") == 1 and run.events.count("capture") == 3
+
+
+def test_the_verification_waits_for_the_pointer_to_leave_before_the_first_capture():
+    clock = FakeClock()
+    parked_at = []
+
+    class Run(_AimRun):
+        def park(self):
+            parked_at.append(clock.now())
+            return super().park()
+
+        def capture(self):
+            self.events.append(("capture_at", clock.now() - parked_at[-1]))
+            return "frame"
+
+    run = Run(["pressed"])
+    assert run_aimed(run, clock=clock)
+    first = [e for e in run.events if isinstance(e, tuple) and e[0] == "capture_at"][0]
+    assert first[1] >= PARK_WAIT_S
 
 
 def test_a_refused_aim_gives_up_at_once():
@@ -525,6 +556,6 @@ def test_aim_mode_ignores_bias_initial_offset_and_the_spiral():
 
 def test_aimed_presses_keep_the_minimum_spacing():
     clock = FakeClock()
-    run = _AimRun(["pressed", "pressed"], verdicts=[False, True], clock=clock)
+    run = _AimRun(["pressed", "pressed"], verdicts=[False] * VERIFY_POLLS + [True], clock=clock)
     assert run_aimed(run, clock=clock)
     assert run.aim_times[1] - run.aim_times[0] >= CLICK_SPACING_S

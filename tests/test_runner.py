@@ -1271,3 +1271,18 @@ def test_other_controls_do_not_take_an_ibeam_for_the_cursor(one_item_trade, tmp_
     out = s.runner(mode="fill").run_once()
     assert out.kind == "aborted" and out.reasons[0] == "AIM_CURSOR_LOST"
     assert not any(in_rect(box, p) for p in s.game.press_points)
+
+
+# ---- the cursor lingers on the confirm box right after the park (seen live) -------------------------------------
+def test_a_lingering_cursor_does_not_turn_a_good_confirm_press_into_a_miss(one_item_trade, tmp_path):
+    # The press ticked the box, but the first frame after the park still shows the game's cursor on it
+    # (checkbox "unknown").  The verification must look again instead of calling the press a miss.
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], park_lag_captures=1))
+    s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
+    out = s.runner(mode="fill").run_once()
+    assert out.kind == "filled" and s.game.own_confirm_checked
+    rows = [json.loads(line) for line in next((tmp_path / "logs").glob("*/aim.jsonl")).read_text(
+        encoding="utf-8").splitlines()]
+    confirm = [r for r in rows if r["control"] == "己方确认框"]
+    assert [r["hit"] for r in confirm] == [True]
+    assert sum(in_rect(checkbox_rect("own", "items"), p) for p in s.game.press_points) == 1

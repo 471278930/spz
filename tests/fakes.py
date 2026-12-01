@@ -15,8 +15,9 @@ import numpy as np
 from mhxy_trade.assets import load_assets
 from mhxy_trade.config import Config
 from mhxy_trade.imaging import paste
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, neutral_rect, qty_rect,
-                               silver_rect, slot_rect, summon_row_rect, tab_rect, trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, neutral_rect, park_point,
+                               qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect,
+                               trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
 from tests.helpers import paint_cursor, paint_ibeam
 
@@ -69,13 +70,18 @@ class CursorWorld:
     def __init__(self, offsets: Sequence[tuple[int, int]] = ((14, -6),),
                  reroll: Literal["long", "every", "never"] = "long", long_move_px: int = 30,
                  hit: Literal["tip", "pointer"] = "tip", sprite_visible: bool = True,
-                 hide_after_presses: int | None = None, ibeam_over_text: bool = True) -> None:
+                 hide_after_presses: int | None = None, ibeam_over_text: bool = True,
+                 park_lag_captures: int = 0) -> None:
         if reroll not in ("long", "every", "never") or hit not in ("tip", "pointer"):
             raise ValueError("bad CursorWorld options")
         self.offsets = list(offsets)
         self.reroll, self.long_move_px, self.hit = reroll, long_move_px, hit
         self.sprite_visible, self.hide_after_presses = sprite_visible, hide_after_presses
         self.ibeam_over_text = ibeam_over_text
+        # After the pointer is parked the game's drawn cursor needs a moment to leave: the next this
+        # many captures still show it where it was (live: a confirm tick read as "unknown" right after
+        # the park, although the box was ticked).
+        self.park_lag_captures = park_lag_captures
         self.presses = 0
         self._index = 0
 
@@ -197,6 +203,8 @@ class ScriptedGame:
         # primitives exist only then, so a game without a world looks exactly like it always did.
         self.cursor_world = cursor_world
         self.press_points: list[tuple[int, int]] = []   # where every press/click really landed
+        self._lag_tip: tuple[int, int] = (0, 0)
+        self._lag_left = 0
         if cursor_world is not None:
             self.pointer_client = self._world_pointer_client
             self.move_path_to = self._world_move_path_to
@@ -598,6 +606,8 @@ class ScriptedGame:
         world = self.cursor_world
         if world is not None and world.sprite_drawn:
             tip = world.tip((self._x, self._y))
+            if self._lag_left > 0:
+                tip, self._lag_left = self._lag_tip, self._lag_left - 1
             if world.ibeam_over_text and _in_rect(silver_rect("own"), *tip):
                 paint_ibeam(frame, tip)
             else:
@@ -605,7 +615,10 @@ class ScriptedGame:
 
     def _set_mouse(self, x: int, y: int) -> None:
         if self.cursor_world is not None:
-            self.cursor_world.moved((self._x, self._y), (x, y))
+            world = self.cursor_world
+            if world.park_lag_captures and (x, y) == park_point() and (self._x, self._y) != (x, y):
+                self._lag_tip, self._lag_left = world.tip((self._x, self._y)), world.park_lag_captures
+            world.moved((self._x, self._y), (x, y))
         self._x, self._y = x, y
         hit = self._slot_at(x, y)
         if hit is not None:

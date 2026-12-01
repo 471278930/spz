@@ -63,6 +63,13 @@ TRADE_CLICK_ATTEMPTS = 6
 RETRY_SETTLE_S = 0.12
 # A real pointer travel from the park point before each click, with a hover dwell...
 TRAVEL_S = 0.15
+# Aimed mode: after the press the pointer is parked and the control is read.  The game's drawn cursor
+# needs a moment to leave (live: a confirm box ticked by the press still read "unknown" in the frame
+# taken right after the park), so wait before the first capture and look again before calling a press
+# a miss.  A miss costs the polls once; a hit usually takes the first.
+PARK_WAIT_S = 0.25
+VERIFY_POLLS = 3
+VERIFY_POLL_GAP_S = 0.25
 # ...and at least this long between two click-downs (the per-attempt settles are on top).
 CLICK_SPACING_S = 0.15
 
@@ -323,10 +330,17 @@ def _click_verified_aimed(x: int, y: int, verify: Callable[[Image], bool], settl
         clock.sleep(settle)
         if not park():
             return False
-        frame = capture()
-        if frame is None:
-            return False
-        hit = verify(frame)
+        clock.sleep(PARK_WAIT_S)
+        hit = False
+        for poll in range(VERIFY_POLLS):
+            frame = capture()
+            if frame is None:
+                return False
+            hit = verify(frame)
+            if hit:
+                break
+            if poll + 1 < VERIFY_POLLS:
+                clock.sleep(VERIFY_POLL_GAP_S)
         if record_aim is not None:
             record_aim(outcome, hit)
         if hit:
