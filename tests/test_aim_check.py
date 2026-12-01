@@ -70,9 +70,9 @@ FAR = (14, -20)     # far enough that a click at the OS pointer cannot reach the
 def _session(tool, fixture_frame, world, **game_options):
     items, summons = trade_frames(fixture_frame)
     glyphs = {"1": np.full((9, 6, 3), 255, np.uint8), "2": np.full((9, 6, 3), 200, np.uint8)}
-    # Like the live game: a ticked confirm box stays ticked when clicked again; changing the silver
-    # amount is what resets it.
-    options = dict(own_confirm_sticky=True, edit_resets_confirm=True)
+    # Like the live game: a ticked confirm box stays ticked when clicked again, and the offer (silver,
+    # items, summons) is locked from then on.
+    options = dict(own_confirm_sticky=True)
     options.update(game_options)
     game = ScriptedGame(glyphs, cursor_world=world, **options)
     game.set_view_frames(items=items, summons=summons)
@@ -88,19 +88,86 @@ def test_the_check_hits_every_control_first_time_in_a_clean_world(tool, fixture_
     session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
     tabs = tool._tab_stage(session)
     neutral = tool._neutral_stage(session)
-    assert tool._fill_silver(session, "1")
+    silver = []
+    assert tool._silver_stage(session, silver)
     boxes = tool._box_stage(session)
-    assert [len(tabs), len(neutral), len(boxes)] == [20, 10, 20]
-    assert all(c.hit for c in tabs + neutral + boxes)
-    assert tool.verdict(sum(c.hit for c in tabs), len(tabs), sum(c.hit for c in boxes), len(boxes)).startswith("通过")
-    assert game.own_confirm_checked                # the last tick stays (a click cannot undo it)
-    assert sum(_in(checkbox_rect("own", "items"), p) for p in game.press_points) == 20
+    assert [len(tabs), len(neutral), len(silver), len(boxes)] == [20, 10, 10, 1]
+    assert all(c.hit for c in tabs + neutral + silver + boxes)
+    result = tool.verdict(20, 20, 1, 1, silver_hits=10, silver_total=10)
+    assert result.startswith("通过")
+    assert game.own_confirm_checked and game.own_silver_text in ("1", "2")
+    # One trade window, one confirm: exactly one press on the box, and none on trade or cancel.
+    assert sum(_in(checkbox_rect("own", "items"), p) for p in game.press_points) == 1
+    assert not any(_in(trade_button_rect(), p) or _in(cancel_button_rect(), p) for p in game.press_points)
+
+
+def test_after_the_confirm_the_check_cannot_restore_the_window_and_says_so(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    assert tool._fill_silver(session, "1")
+    tool._box_stage(session)
+    presses = len(game.press_points)
     lines = []
     tool._restore(session, lines)
-    assert not game.own_confirm_checked and game.own_silver_text == ""
-    assert "已清空" in lines[0] and "已复位" in lines[0]
-    # The check never touches the two buttons that would end or settle the trade.
-    assert not any(_in(trade_button_rect(), p) or _in(cancel_button_rect(), p) for p in game.press_points)
+    assert game.own_confirm_checked and game.own_silver_text == "1"      # locked: nothing was changed
+    assert len(game.press_points) == presses                             # and nothing was pressed
+    assert "取消" in lines[0] and "无法" in lines[0]
+
+
+def test_restore_empties_the_silver_box_when_the_confirm_was_never_ticked(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    assert tool._fill_silver(session, "1")
+    lines = []
+    tool._restore(session, lines)
+    assert game.own_silver_text == "" and not game.own_confirm_checked
+    assert "已清空" in lines[0]
+
+
+def test_a_box_that_is_already_ticked_stops_the_check_before_it_measures_anything(tool, fixture_frame):
+    # Ticked in an earlier run (or by hand): clicking it again shows nothing, so a measurement would be
+    # meaningless.  The check says a new trade is needed, and presses nothing.
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    assert tool._fill_silver(session, "1")
+    cx, cy = checkbox_rect("own", "items").center()
+    game.move_to(cx - FAR[0], cy - FAR[1])
+    game.press()
+    assert game.own_confirm_checked
+    presses = len(game.press_points)
+    boxes = []
+    with pytest.raises(tool.Abort, match="已经"):
+        tool._box_stage(session, boxes)
+    assert boxes == [] and len(game.press_points) == presses
+
+
+def test_a_confirm_click_that_does_not_tick_the_box_counts_as_a_miss(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]), swallow_own_confirm_clicks=1)
+    assert tool._fill_silver(session, "1")
+    boxes = tool._box_stage(session)
+    assert len(boxes) == 1 and not boxes[0].hit and boxes[0].outcome == "pressed"
+    assert not game.own_confirm_checked
+
+
+def test_a_silver_trial_only_counts_when_the_typing_really_changed_the_box(tool, fixture_frame):
+    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
+    game.own_confirm_sticky = True
+    cx, cy = checkbox_rect("own", "items").center()
+    game.move_to(cx - FAR[0], cy - FAR[1])
+    game.press()                                                  # the offer is locked: typing does nothing
+    record = []
+    assert tool._fill_silver(session, "1", record) is False
+    assert len(record) == 1 and record[0].outcome == "pressed" and not record[0].hit
+
+
+def test_confirm_only_verdict_is_just_the_confirm_trials(tool):
+    assert tool.confirm_verdict(1, 1).startswith("通过") and "1/1" in tool.confirm_verdict(1, 1)
+    assert tool.confirm_verdict(0, 1).startswith("未通过")
+    assert tool.confirm_verdict(0, 0).startswith("未通过")
+
+
+def test_the_overall_verdict_also_needs_every_silver_trial(tool):
+    assert tool.verdict(20, 20, 1, 1, silver_hits=10, silver_total=10).startswith("通过")
+    short = tool.verdict(20, 20, 1, 1, silver_hits=9, silver_total=10)
+    assert short.startswith("未通过") and "9/10" in short
+    assert tool.verdict(20, 20, 1, 1).startswith("通过")          # the old four-number form still works
 
 
 def test_a_click_that_changes_nothing_cannot_pass_as_a_hit(tool, fixture_frame):
@@ -150,51 +217,6 @@ def test_a_partial_stage_survives_an_abort(tool, fixture_frame):
     with pytest.raises(tool.Abort):
         tool._tab_stage(session, done)
     assert 1 <= len(done) < 20
-
-
-def test_a_box_that_is_already_ticked_is_reset_first_instead_of_counting_as_a_miss(tool, fixture_frame):
-    # Leftover from an earlier run: the box is ticked and clicking cannot untick it.  The check must
-    # reset it (by changing the silver amount) before measuring, not score the dead clicks as misses.
-    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
-    assert tool._fill_silver(session, "1")
-    cx, cy = checkbox_rect("own", "items").center()
-    game.move_to(cx - FAR[0], cy - FAR[1])                       # tick it behind the check's back
-    game.press()
-    assert game.own_confirm_checked
-    boxes = []
-    with pytest.raises(tool.Abort):                                # stop after the first trial
-        game.close_trade_window_when(lambda g: len(boxes) >= 1)
-        tool._box_stage(session, boxes)
-    assert len(boxes) == 1 and boxes[0].hit and boxes[0].outcome == "pressed"
-    assert game.own_silver_text == "2"                          # the leftover tick was reset by changing the amount
-
-
-def test_each_confirm_trial_starts_from_an_unticked_box(tool, fixture_frame):
-    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]))
-    assert tool._fill_silver(session, "1")
-    seen = []
-    real = session.click
-
-    def click(rect, control, *args, **kwargs):
-        if control == "己方确认框":
-            seen.append(session.box_state())
-        return real(rect, control, *args, **kwargs)
-
-    session.click = click
-    boxes = tool._box_stage(session)
-    assert seen == ["unchecked"] * 20 and all(c.hit for c in boxes)
-    assert {game.own_silver_text} <= {"1", "2"}
-
-
-def test_the_check_stops_when_a_ticked_box_cannot_be_reset(tool, fixture_frame):
-    # A game where changing the silver does not reset the confirmation: nothing more can be measured.
-    session, game = _session(tool, fixture_frame, CursorWorld(offsets=[FAR]), edit_resets_confirm=False)
-    assert tool._fill_silver(session, "1")
-    boxes = []
-    with pytest.raises(tool.Abort, match="复位"):
-        tool._box_stage(session, boxes)
-    assert len(boxes) == 1 and boxes[0].hit
-    assert sum(_in(checkbox_rect("own", "items"), p) for p in game.press_points) == 1
 
 
 def test_the_check_stops_when_the_trade_window_is_gone(tool, fixture_frame):

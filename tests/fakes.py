@@ -126,7 +126,7 @@ class ScriptedGame:
                  own_confirm_hot_offset: tuple[int, int] | None = None,
                  require_defocus_for_checkbox: bool = False,
                  cursor_world: CursorWorld | None = None,
-                 own_confirm_sticky: bool = False, edit_resets_confirm: bool = False) -> None:
+                 own_confirm_sticky: bool = False) -> None:
         if after_trade not in ("gone", "popup", "same", "disabled"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
         self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
@@ -166,10 +166,10 @@ class ScriptedGame:
         # Model the live defocus problem: while the silver edit box has keyboard focus the next
         # click elsewhere only leaves the box.  A neutral click on the dialog clears that focus.
         self.require_defocus_for_checkbox = require_defocus_for_checkbox
-        # The live game never unticks the own confirm box when it is clicked again; only a change to
-        # the offer (the silver amount) resets it.  Both are off by default (the older tests toggle).
+        # The live game never unticks the own confirm box when it is clicked again, and once it is ticked
+        # the offer is locked: the silver amount cannot be edited (nor items or summons changed).  Off by
+        # default (the older tests toggle the box and edit freely).
         self.own_confirm_sticky = own_confirm_sticky
-        self.edit_resets_confirm = edit_resets_confirm
         self._edit_focused = False
         self._own_confirmed = False
         self._captures_since_own_confirm = 0
@@ -419,8 +419,9 @@ class ScriptedGame:
 
     def type_digits(self, text: str) -> None:
         self._record(("type", text))
+        if self.own_confirm_sticky and self._own_checkbox_checked():
+            return  # the offer is locked once our confirm is ticked
         self._edit_focused = True  # typing keeps the edit box focused until something else is clicked
-        self._offer_changed()
         shown = self._corrupted(text) if self.corrupt_typing else text
         # The real edit box appends: typing again after a previous amount produces its
         # concatenation, which is exactly the dangerous behaviour tests must be able to catch.
@@ -440,7 +441,8 @@ class ScriptedGame:
         if times < 0:
             raise ValueError(f"退格次数不能为负数（收到 {times}）")
         self._record(("backspaces", times))
-        self._offer_changed()
+        if self.own_confirm_sticky and self._own_checkbox_checked():
+            return  # the offer is locked once our confirm is ticked
         self._render_own_silver(self._own_silver_text[:max(0, len(self._own_silver_text) - times)])
 
     def window_ok(self) -> bool:
@@ -506,16 +508,6 @@ class ScriptedGame:
         assets = load_assets()
         paste(frame, trade_button_rect(),
               assets.trade_button_enabled if enabled else assets.trade_button_disabled)
-
-    def _offer_changed(self) -> None:
-        """Editing the silver amount resets our confirmation (when the world models that)."""
-        if not self.edit_resets_confirm or self._frames["items"] is None or not self._own_checkbox_checked():
-            return
-        frame = self._frames["items"].copy()
-        paste(frame, checkbox_rect("own", "items"), load_assets().checkbox_unchecked)
-        self._frames["items"] = frame
-        self._own_confirmed = False
-        self._captures_since_own_confirm = 0
 
     def _own_checkbox_checked(self) -> bool:
         frame = self._frames["items"]

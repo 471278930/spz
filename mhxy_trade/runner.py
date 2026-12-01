@@ -124,8 +124,8 @@ class TradeRunner:
             return self._handle_read_error(exc)
 
         # 2a. The own side must be untouched: the human may type an amount or tick 确认 during the
-        # wait.  Typing into a non-blank box would append, and clicking a ticked box would untick it
-        # while our 确认 is still live, so any doubt here aborts before a single key or click.
+        # wait.  Typing into a non-blank box would append, and a ticked 确认 locks the offer (nothing
+        # can be typed any more), so any doubt here aborts before a single key or click.
         own_problem, own_frame = self._own_side_problem()
         if own_problem is not None:
             if own_problem in _GUARD_REASONS:
@@ -311,9 +311,9 @@ class TradeRunner:
         clicks at most), trying the game's remembered ``click_bias`` first.  The very first attempt
         is shifted by ``CHECKBOX_CLICK_INITIAL_OFFSET`` because live attempts on this box land 1 px
         up-left of the requested point.  Before every click it
-        parks and reads the box: ``checked`` succeeds without clicking (a click would untick it),
-        ``unchecked`` is safe to click, anything else fails closed -- so a checked box is never
-        toggled off.  A refused guard stops immediately; exhaustion still cancels through the
+        parks and reads the box: ``checked`` succeeds without clicking (the live game never unticks
+        the box, and ticking it locks the offer),
+        ``unchecked`` is safe to click, anything else fails closed.  A refused guard stops immediately; exhaustion still cancels through the
         existing reject path with the observed states and the tried method+offset pairs saved as
         evidence.
         """
@@ -1002,8 +1002,8 @@ class TradeRunner:
         trade window gone / unknown screen) is returned as that guard reason so the caller aborts
         before any input, exactly like a refused click or keystroke.
 
-        The bot appends to whatever the own silver box already shows and a click toggles the own
-        confirm box, so a non-blank silver amount or a ticked/unknown confirm box must abort before
+        The bot appends to whatever the own silver box already shows and a ticked own confirm box
+        locks the offer, so a non-blank silver amount or a ticked/unknown confirm box must abort before
         any input.  The reason strings are ``OWN_SILVER_NOT_BLANK``, ``OWN_SILVER_UNREADABLE``,
         ``OWN_CONFIRM_CHECKED`` and ``OWN_CONFIRM_UNKNOWN``.
         """

@@ -178,8 +178,9 @@ def click_verified(game, x: int, y: int, verify: Callable[[Image], bool], settle
     button).
 
     ``precheck`` (used for the confirm tick box) runs after parking and the travel dwell, before the
-    target move and click.  "done" succeeds without a click, so a ticked box is never clicked (a
-    click would untick it); "blocked" stops without a click.  ``record`` receives
+    target move and click.  "done" succeeds without a click, so a ticked box is never clicked (the
+    live game never unticks it, so a click there could only be wasted or misread); "blocked" stops
+    without a click.  ``record`` receives
     ``(offset, hit, method)`` for every verified attempt (hit False on a miss, method the input
     channel that was used) so a caller can report the search in diagnosis.
 

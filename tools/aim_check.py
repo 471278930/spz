@@ -1,8 +1,10 @@
 """Live check of the aimed clicks: does steering the game's cursor tip really hit its controls first time?
 
-Run from your own (administrator) terminal with the trade window open on the 物品 view:
+Run from your own (administrator) terminal with a trade window open on the 物品 view, whose own confirm box
+is NOT ticked yet:
 
-    python tools/aim_check.py
+    python tools/aim_check.py                # the full check
+    python tools/aim_check.py --confirm-only # just the confirm box (for a second, third ... trade)
 
 It waits up to 60 seconds for the game window to be in front, then runs the production startup
 self-check (the sprite must be found at the park point) and measures, one aimed click at a time,
@@ -11,23 +13,27 @@ press in place -> park -> verify), a single attempt per click:
 
   1. the two view tabs: 20 clicks, 物品 <-> 召唤兽 (verified by the view that shows afterwards);
   2. the neutral strip the defocus click uses: 10 clicks (nothing to verify: counted when the tip
-     was found and converged, which is the first real measurement of that spot);
-  3. your own confirm box: your own silver box is filled with 1 first, then 20 trials that each tick
-     the box (verified by the box state).  The game never unticks a confirm box that is clicked again,
-     only a change of the offer resets it, so before every trial after the first the silver amount is
-     changed (1 <-> 2, through the same aimed clicks) and the box must read unticked again.  Afterwards
-     the silver box is cleared.
+     was found and converged);
+  3. your own silver box: 10 fills, alternating the amount 1 and 2 (over a text field the game draws an
+     I-beam, which is what the aim looks for); a fill counts only when the box really changed after the
+     digits were typed;
+  4. your own confirm box: ONE click per trade (verified by the box state).
+
+The confirm box is last, and it is a one-way door: once it is ticked the game keeps it ticked and locks
+the offer (silver, items and summons can no longer be changed), so a trade window can measure it only
+once, and this tool cannot put the window back.  Afterwards cancel the trade yourself; to measure the
+confirm box again open a new trade and run with --confirm-only.
 
 It only ever clicks the tabs, the own silver box, the neutral strip and the own confirm box: never
 the trade button and never the cancel button.  Ctrl+C stops it.  Every click is also logged by the
 production aim log (logs/<date>/aim.jsonl).  The result is appended to docs/superpowers/aim-check.md;
-"通过" means every tab click and every confirm-box click hit on the first attempt.
+"通过" means every tab click, every silver fill and the confirm click hit on the first attempt.
 """
 from __future__ import annotations
 
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +53,8 @@ WAIT_S = 60
 REPORT = ROOT / "docs" / "superpowers" / "aim-check.md"
 TAB_CLICKS = 20
 NEUTRAL_CLICKS = 10
-BOX_CLICKS = 20
+SILVER_TRIALS = 10
+CONFIRM_TRIALS = 1
 MAX_REFUSED_IN_A_ROW = 3
 SILVER_CLEAR_BACKSPACES = 8
 OUTCOME_ZH = {
@@ -77,11 +84,20 @@ def _ratio(hits: int, total: int) -> str:
     return f"{hits}/{total}（{percent}）"
 
 
-def verdict(tab_hits: int, tab_total: int, box_hits: int, box_total: int) -> str:
-    """"通过" only when every tab click and every confirm-box click hit first time (and there were some)."""
+def verdict(tab_hits: int, tab_total: int, box_hits: int, box_total: int, *,
+            silver_hits: int | None = None, silver_total: int | None = None) -> str:
+    """"通过" only when every tab click, the confirm click(s) and (when measured) every silver fill hit first time."""
     detail = f"标签 {_ratio(tab_hits, tab_total)}，确认框 {_ratio(box_hits, box_total)}"
     ok = tab_total > 0 and box_total > 0 and tab_hits == tab_total and box_hits == box_total
+    if silver_total is not None:
+        detail += f"，银两框 {_ratio(silver_hits or 0, silver_total)}"
+        ok = ok and silver_total > 0 and silver_hits == silver_total
     return f"{'通过' if ok else '未通过'}：{detail}"
+
+
+def confirm_verdict(hits: int, total: int) -> str:
+    """The verdict of a --confirm-only run: just the confirm box."""
+    return f"{'通过' if total > 0 and hits == total else '未通过'}：确认框 {_ratio(hits, total)}"
 
 
 # --- measurements ------------------------------------------------------------------------------
@@ -265,50 +281,60 @@ def _fill_silver(session: Session, text: str, record: list[Click] | None = None)
         session.game.type_digits(text)
     after = _silver_crop(session)
     typed_ok = not text or (before is not None and after is not None and not np.array_equal(before, after))
+    if record is not None and not typed_ok:
+        record[-1] = replace(record[-1], hit=False)    # pressed, but the digits did not land in the box
     neutral = session.click(layout.neutral_rect(), "中性点失焦", lambda frame: True, settle=0.15)
     return typed_ok and neutral.hit
 
 
-def _reset_confirm(session: Session, amount: str) -> None:
-    """A ticked confirm box cannot be unticked by a click; changing the silver amount resets it."""
-    if not _fill_silver(session, amount):
-        raise Abort("复位确认框时无法在己方银两框里改写金额。")
-    state = session.box_state()
-    if state != "unchecked":
-        raise Abort(f"改了银两金额之后确认框读数是 {state}，没有复位成未勾选，无法继续逐次测量确认框。")
+def _silver_stage(session: Session, out: list[Click] | None = None) -> bool:
+    """``SILVER_TRIALS`` fills of the own silver box, alternating the amount 1 and 2.
+
+    Returns False as soon as one fill fails (the confirm box needs a filled silver box).
+    """
+    clicks: list[Click] = [] if out is None else out
+    ok = True
+    for i in range(SILVER_TRIALS):
+        text = "1" if i % 2 == 0 else "2"
+        ok = _fill_silver(session, text, clicks)
+        click = clicks[-1]
+        print(f"  银两框 {i + 1:2d}/{SILVER_TRIALS} 填 {text} {'成功' if click.hit else '失败'}（{_why(click)}）")
+        if not ok:
+            return False
+    return ok
 
 
 def _box_stage(session: Session, out: list[Click] | None = None) -> list[Click]:
-    """20 first-attempt ticks, each from a freshly reset (unticked) box.  Starts with "1" in the silver box."""
+    """ONE first-attempt tick of the own confirm box (it cannot be undone, see the module docstring)."""
     clicks: list[Click] = [] if out is None else out
-    amount = "1"
-    for i in range(BOX_CLICKS):
-        state = session.box_state()
-        if state == "unknown":
-            raise Abort("读不出己方确认框的状态（被遮住了？）。")
-        if state == "checked":
-            amount = "2" if amount == "1" else "1"
-            _reset_confirm(session, amount)
-
+    state = session.box_state()
+    if state == "checked":
+        raise Abort("己方确认框已经是勾选状态：勾上之后点不掉、也不能改金额，这个窗口里没法再测了。"
+                    "请取消这笔交易，重新开一笔，确认框未勾选时再运行（可以加 --confirm-only）。")
+    if state == "unknown":
+        raise Abort("读不出己方确认框的状态（被遮住了？）。")
+    for i in range(CONFIRM_TRIALS):
         def ticked(frame) -> bool:
             return ui_state.checkbox_state(frame, "own", "items") == "checked"
 
         click = session.click(layout.checkbox_rect("own", "items"), "己方确认框", ticked,
                               settle=CHECKBOX_CLICK_SETTLE_S)
         clicks.append(click)
-        print(f"  确认框 {i + 1:2d}/{BOX_CLICKS} 勾选 {'命中' if click.hit else '未命中'}（{_why(click)}）")
+        print(f"  确认框 {i + 1}/{CONFIRM_TRIALS} 勾选 {'命中' if click.hit else '未命中'}（{_why(click)}）")
     return clicks
 
 
 def _restore(session: Session, lines: list[str]) -> None:
-    """Best effort: empty the silver box (which also resets the confirm box) and report both."""
+    """Best effort: empty the silver box -- unless our confirm is ticked, which locks the offer for good."""
     try:
+        if session.box_state() == "checked":
+            lines.append("- 收尾：己方确认框已勾上，银两和物品都被锁定，本工具无法恢复；"
+                         "请你自己点取消按钮结束这笔交易（本工具从不点交易和取消）")
+            return
         cleared = _fill_silver(session, "")
-        left = session.box_state()
-        lines.append(f"- 收尾：银两框 {'已清空' if cleared else '请手动清空'}；"
-                     f"确认框 {'已复位' if left != 'checked' else '仍是勾选（点击取消不了，清空银两也没复位），请手动处理'}")
+        lines.append(f"- 收尾：银两框 {'已清空' if cleared else '请手动清空'}；确认框未勾选")
     except Abort as exc:
-        lines.append(f"- 收尾没有完成：{exc}请手动清空银两框并取消勾选")
+        lines.append(f"- 收尾没有完成：{exc}请手动清空银两框")
 
 
 def _write_report(lines: list[str]) -> None:
@@ -321,7 +347,8 @@ def _write_report(lines: list[str]) -> None:
     REPORT.write_text(text, encoding="utf-8")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    confirm_only = "--confirm-only" in (sys.argv[1:] if argv is None else argv)
     wins = [w for w in winapi.find_game_windows() if w.client.w > 500]
     if not wins:
         print("没有找到游戏窗口。")
@@ -356,18 +383,26 @@ def main() -> int:
         if session.view() is None:
             print("看不到交易窗口，或认不出当前视图。请先打开交易窗口再运行。")
             return 2
-        print("1/3 标签往返")
-        _tab_stage(session, tabs)
-        if session.view() != "items":
-            session.click(layout.tab_rect("items"), "标签:items",
-                          lambda frame: ui_state.detect_view(frame) == "items")
-        if session.view() != "items":
-            raise Abort("标签检查结束后回不到物品视图，后面的确认框检查无法进行。")
-        print("2/3 中性点")
-        _neutral_stage(session, neutral)
-        print("3/3 己方确认框（先在己方银两框填入 1）")
-        if not _fill_silver(session, "1", silver):
-            raise Abort("无法瞄准并点中己方银两框（或点了之后银两框没有变化），确认框检查无法进行。")
+        if session.box_state() == "checked":
+            raise Abort("己方确认框已经是勾选状态：这个窗口里没法再测了。请取消这笔交易，重新开一笔再运行。")
+        if not confirm_only:
+            print("1/4 标签往返")
+            _tab_stage(session, tabs)
+            if session.view() != "items":
+                session.click(layout.tab_rect("items"), "标签:items",
+                              lambda frame: ui_state.detect_view(frame) == "items")
+            if session.view() != "items":
+                raise Abort("标签检查结束后回不到物品视图，后面的检查无法进行。")
+            print("2/4 中性点")
+            _neutral_stage(session, neutral)
+            print("3/4 己方银两框（I 形光标）")
+            if not _silver_stage(session, silver):
+                raise Abort("己方银两框的填写没有成功，确认框检查无法进行。")
+            print("4/4 己方确认框（只能测一次，勾上后点不掉）")
+        else:
+            print("只测己方确认框（先在己方银两框填入 1）")
+            if not _fill_silver(session, "1", silver):
+                raise Abort("无法瞄准并点中己方银两框（或点了之后银两框没有变化），确认框检查无法进行。")
         _box_stage(session, boxes)
     except Abort as exc:
         lines.append(f"- 中止：{exc}")
@@ -381,11 +416,16 @@ def main() -> int:
         if game.window_ok():
             game.move_to(*layout.park_point())
 
+    lines.insert(1, "- 模式：只测确认框" if confirm_only else "- 模式：完整检查")
     for name, clicks in (("标签往返", tabs), ("中性点失焦", neutral), ("己方银两框（I 形光标）", silver),
                          ("己方确认框", boxes)):
         if clicks:
             lines.append(summarize(name, clicks))
-    result = verdict(sum(c.hit for c in tabs), len(tabs), sum(c.hit for c in boxes), len(boxes))
+    if confirm_only:
+        result = confirm_verdict(sum(c.hit for c in boxes), len(boxes))
+    else:
+        result = verdict(sum(c.hit for c in tabs), len(tabs), sum(c.hit for c in boxes), len(boxes),
+                         silver_hits=sum(c.hit for c in silver), silver_total=len(silver))
     lines.append(f"- 结论：**{result}**")
     _write_report(lines)
     print("\n".join(lines))
