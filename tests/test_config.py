@@ -166,28 +166,28 @@ def test_direct_non_finite_timeout_is_refused(value):
     assert "foreground_wait_s" in str(e.value)
 
 
-def test_aim_clicks_defaults_to_off_and_loads_true(tmp_path):
-    assert Config.load(write(tmp_path, 'mode = "observe"\n')).aim_clicks is False
-    assert Config.load(write(tmp_path, 'mode = "observe"\naim_clicks = true\n')).aim_clicks is True
+def test_aim_clicks_true_is_still_accepted_and_ignored(tmp_path):
+    # Older config files carry `aim_clicks = true`; aimed clicking is now the only way to click.
+    cfg = Config.load(write(tmp_path, 'mode = "observe"' + chr(10) + 'aim_clicks = true' + chr(10)))
+    assert cfg.mode == "observe" and not hasattr(cfg, "aim_clicks")
 
 
-@pytest.mark.parametrize("literal", ["1", '"true"', "0", "2.5"])
-def test_aim_clicks_must_be_a_real_boolean(tmp_path, literal):
+@pytest.mark.parametrize("literal", ["false", "1", '"true"', "0", "2.5"])
+def test_anything_but_true_for_aim_clicks_is_refused_because_the_old_scheme_is_gone(tmp_path, literal):
     with pytest.raises(ConfigError) as e:
-        Config.load(write(tmp_path, f'mode = "observe"\naim_clicks = {literal}\n'))
-    assert "aim_clicks" in str(e.value)
+        Config.load(write(tmp_path, f'mode = "observe"' + chr(10) + f'aim_clicks = {literal}' + chr(10)))
+    message = str(e.value)
+    assert "aim_clicks" in message and "旧" in message and "删除" in message
 
 
-@pytest.mark.parametrize("value", ["yes", 1, None])
-def test_direct_non_boolean_aim_clicks_is_refused(value):
-    with pytest.raises(ConfigError) as e:
-        Config(mode="observe", aim_clicks=value)
-    assert "aim_clicks" in str(e.value)
+def test_config_has_no_aim_clicks_setting_any_more():
+    with pytest.raises(TypeError):
+        Config(mode="observe", aim_clicks=True)
 
 
-def test_the_example_config_documents_aim_clicks():
+def test_the_example_config_no_longer_mentions_the_old_switch():
     text = (Path(__file__).resolve().parent.parent / "config.example.toml").read_text(encoding="utf-8")
-    assert "# aim_clicks = false" in text
+    assert "aim_clicks" not in text
 
 
 def test_invalid_toml_is_wrapped_as_config_error(tmp_path):

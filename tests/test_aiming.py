@@ -411,12 +411,4 @@ def test_build_aimer_refuses_when_the_cursor_cannot_be_found(fixture_frame, tmp_
     game = _check_game(fixture_frame, CursorWorld(sprite_visible=False))
     with pytest.raises(AimSetupError, match="找不到游戏光标"):
         build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
-    assert not any(a[0] in ("click", "press") for a in game.actions)
-
-
-def test_build_aimer_refuses_a_game_without_the_aim_primitives(fixture_frame, tmp_path):
-    game = ScriptedGame()                                   # no cursor world: no press/pointer_client/move_path_to
-    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
-    with pytest.raises(AimSetupError, match="press"):
-        build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
-    assert game.actions == []
+    assert not any(a[0] == "press" for a in game.actions)

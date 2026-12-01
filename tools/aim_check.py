@@ -183,7 +183,7 @@ class Session:
             self.aimer.log(control, hit)
 
         started = time.monotonic()
-        hit = click_verified(self.game, *rect.center(), verify=verify,
+        hit = click_verified(*rect.center(), verify=verify,
                              settle=self.cfg.settle_s if settle is None else settle, clock=self.clock,
                              tries=1, capture=self.frame, park=self.park, move=self.move,
                              aim=aim, record_aim=record)

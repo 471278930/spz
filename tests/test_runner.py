@@ -5,35 +5,38 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from mhxy_trade.aiming import AimResult, Aimer, AimLog, SpriteFinder
-from mhxy_trade.clicking import within_radius
+from mhxy_trade.aiming import AIM_CLICK_ATTEMPTS, AimResult, Aimer, AimLog, SpriteFinder
 from mhxy_trade.digits import enroll_sample
-from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_point, neutral_rect,
-                               park_point, silver_rect, tab_rect, trade_button_rect)
+from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_rect, park_point,
+                               silver_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
-from mhxy_trade.reader import (SUMMONS_CLICK_INITIAL_OFFSET, AimCursorLost, ReadError, TradeReader)
+from mhxy_trade.reader import AimCursorLost, ReadError, TradeReader
 from mhxy_trade.runner import TradeRunner
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.ui_state import detect_view, trade_window_present
-from tests.fakes import (AUTO_CFG, CursorWorld, FakeClock, ScriptedGame, StubLogbook, closed_frame,
-                         popup_overlay, trade_frames)
+from tests.fakes import (AUTO_CFG, CursorWorld, DirectAimer, FakeClock, ScriptedGame, StubLogbook,
+                         closed_frame, popup_overlay, trade_frames)
 from tests.helpers import center, crop_qty, crop_silver, crop_slot, in_rect
 
-def _shifted(point: tuple[int, int], offset: tuple[int, int]) -> tuple[int, int]:
-    return point[0] + offset[0], point[1] + offset[1]
-
-
 TAB_CENTERS = {center(tab_rect("items")), center(tab_rect("summons"))}
-# The 召唤兽 switch's (1, 1) success becomes the shared learned bias, so the following 物品 switch
-# tries it first.  Observe mode may therefore click either tab at its centre or at centre+(1, 1).
-TAB_CLICK_POINTS = {*TAB_CENTERS,
-                    *(_shifted(point, SUMMONS_CLICK_INITIAL_OFFSET) for point in TAB_CENTERS)}
 
-# The own confirm box's first click is deliberately shifted (1, 1) down-right; that success becomes
-# the shared learned click bias, so the later 交易 search starts at the button centre + (1, 1).  The
-# 交易 call itself passes no initial offset (tabs and the button stay accurate).
-LEARNED_BIAS_AFTER_CHECKBOX = (1, 1)
+
+def acts(game):
+    """The game's actions with every press shown where the game saw it: ``("press", x, y)``."""
+    points = iter(game.press_points)
+    return [("press", *next(points)) if action == ("press",) else action for action in game.actions]
+
+
+def hits(game, rect):
+    """Every press that landed inside ``rect``."""
+    return [point for point in game.press_points if in_rect(rect, point)]
+
+
+def _human_press(game, point):
+    """What the operator does by hand: put the pointer on a spot and press the left button."""
+    game.move_to(*point)
+    game.press()
 
 
 class _Scenario:
@@ -55,7 +58,7 @@ class _Scenario:
         else:
             cfg = replace(self.cfg, mode=mode, max_total=None, max_silver_digits=None)
         aimer = (Aimer(SpriteFinder.from_assets(), self.clock, AimLog(cfg.log_dir))
-                 if self.aimed else None)
+                 if self.aimed else DirectAimer())
         if reader is None:
             reader = TradeReader(self.game, self.store, self.book, cfg, self.clock, self.stop,
                                  aimer=aimer)
@@ -78,7 +81,6 @@ def one_item_trade(tmp_path, fixture_frame):
              lose_window_after_type=False, unreadable_after_type=False,
              trade_button_enable_after_captures=0, trade_button_never_enables=False,
              swallow_trade_clicks=0, swallow_own_confirm_clicks=0,
-             own_confirm_hot_offset=None, tab_hot_offset=None,
              require_defocus_for_checkbox=False, cursor_world=None,
              price_table="物品,精魄灵石,图标,,100\n"):
         made["n"] += 1
@@ -110,8 +112,6 @@ def one_item_trade(tmp_path, fixture_frame):
             trade_button_never_enables=trade_button_never_enables,
             swallow_trade_clicks=swallow_trade_clicks,
             swallow_own_confirm_clicks=swallow_own_confirm_clicks,
-            own_confirm_hot_offset=own_confirm_hot_offset,
-            tab_hot_offset=tab_hot_offset,
             require_defocus_for_checkbox=require_defocus_for_checkbox,
             cursor_world=cursor_world,
         )
@@ -177,22 +177,26 @@ class _ClockStop:
         self._set = True
 
 
-def _record_trade_click_time(scenario, key="t"):
-    """Wrap the fake's click so the clock time of the first 交易 click is recorded in ``key``."""
+def _trade_presses(game):
+    return hits(game, trade_button_rect())
+
+
+def _record_trade_press_time(scenario, key="t"):
+    """Wrap the fake's press so the clock time of the first 交易 press is recorded in ``key``."""
     marker = {key: None}
-    real_click = scenario.game.click
+    real_press = scenario.game.press
 
-    def click(x, y):
-        if marker[key] is None and in_rect(trade_button_rect(), (x, y)):
+    def press():
+        real_press()
+        if marker[key] is None and in_rect(trade_button_rect(), scenario.game.press_points[-1]):
             marker[key] = scenario.clock.now()
-        real_click(x, y)
 
-    scenario.game.click = click
+    scenario.game.press = press
     return marker
 
 
-class _StopAfterTradeClick:
-    """A stop event that trips ``delay`` seconds after the first 交易 click."""
+class _StopAfterTradePress:
+    """A stop event that trips ``delay`` seconds after the first 交易 press."""
 
     def __init__(self, clock, marker, delay):
         self.clock = clock
@@ -222,186 +226,143 @@ class _ForegroundAfter:
         return getattr(self._game, name)
 
 
-def test_observe_mode_only_moves_and_clicks_tabs(one_item_trade):
+def test_observe_mode_only_moves_and_presses_tabs(one_item_trade):
     s = one_item_trade(); out = s.runner(mode="observe").run_once()
     assert out.kind == "observed" and out.total == 100 and not any(a[0] == "type" for a in s.game.actions)
-    assert all(a[0] == "move" or (a[0] == "click" and a[1:] in TAB_CLICK_POINTS)
-               for a in s.game.actions)
+    assert all(a[0] == "move" or (a[0] == "press" and a[1:] in TAB_CENTERS) for a in acts(s.game))
 
 
-def test_observe_mode_rejection_never_clicks(one_item_trade):
-    # Observe mode is read-only: even a rejected trade must not click 取消.
+def test_observe_mode_rejection_never_presses_cancel(one_item_trade):
+    # Observe mode is read-only: even a rejected trade must not press 取消.
     s = one_item_trade(price_table="")
     out = s.runner(mode="observe").run_once()
     assert out.kind == "rejected"
-    assert all(a[0] == "move" or (a[0] == "click" and a[1:] in TAB_CLICK_POINTS)
-               for a in s.game.actions)
+    assert all(a[0] == "move" or (a[0] == "press" and a[1:] in TAB_CENTERS) for a in acts(s.game))
 
 
 def test_fill_mode_types_total_checks_box_never_trades(one_item_trade):
     s = one_item_trade(); out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and ("type", "100") in s.game.actions
-    box_cx, box_cy = center(checkbox_rect("own", "items"))
-    assert ("click", box_cx + 1, box_cy + 1) in s.game.actions
-    assert ("click", *center(trade_button_rect())) not in s.game.actions
+    assert len(hits(s.game, checkbox_rect("own", "items"))) == 1
+    assert _trade_presses(s.game) == []
 
 
 def test_auto_mode_completes(one_item_trade):
     s = one_item_trade(after_trade="gone")
     assert s.runner(mode="auto").run_once().kind == "completed"
-    assert s.game.actions[-1] == ("click", *_shifted(center(trade_button_rect()),
-                                                     LEARNED_BIAS_AFTER_CHECKBOX))
+    assert acts(s.game)[-1] == ("press", *center(trade_button_rect()))
 
 
 # ---- 交易 button state and click retries ---------------------------------------------------------------------
-def test_trade_button_enabled_after_a_delay_is_clicked_once_and_completes(one_item_trade):
+def test_trade_button_enabled_after_a_delay_is_pressed_once_and_completes(one_item_trade):
     # The button is grey for the first few captures after our confirm (the game lagging), then turns
-    # dark red.  The runner must wait for "enabled" and send exactly one 交易 click.
+    # dark red.  The runner must wait for "enabled" and send exactly one 交易 press.
     s = one_item_trade(after_trade="gone", trade_button_enable_after_captures=4)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed"
-    assert s.game.actions.count(("click", *_shifted(center(trade_button_rect()),
-                                                    LEARNED_BIAS_AFTER_CHECKBOX))) == 1
+    assert len(_trade_presses(s.game)) == 1
 
 
-def test_trade_button_never_enabled_cancels_without_clicking(one_item_trade):
+def test_trade_button_never_enabled_cancels_without_pressing(one_item_trade):
     s = one_item_trade(trade_button_never_enables=True)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled" and out.reasons[0] == "TRADE_BUTTON_DISABLED"
     detail = out.reasons[1]
     assert any("一" <= ch <= "鿿" for ch in detail)          # the operator-facing detail is Chinese
-    assert ("click", *center(trade_button_rect())) not in s.game.actions
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert _trade_presses(s.game) == [] and hits(s.game, cancel_button_rect()) == []
 
 
-def test_swallowed_trade_click_is_retried_until_the_window_closes(one_item_trade):
+def test_a_swallowed_trade_press_is_aimed_again_until_the_window_closes(one_item_trade):
     s = one_item_trade(after_trade="gone", swallow_trade_clicks=1)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed"
-    trade_clicks = [a for a in s.game.actions
-                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 2 and len(trade_clicks) <= 6
-    assert trade_clicks[0] == ("click", *_shifted(center(trade_button_rect()),
-                                                  LEARNED_BIAS_AFTER_CHECKBOX))
-    assert trade_clicks[1] != trade_clicks[0]  # the retry moved to a spiral offset
+    assert _trade_presses(s.game) == [center(trade_button_rect())] * 2
 
 
-def test_trade_click_retries_stop_after_six_attempts(one_item_trade):
-    # The window never closes and the button stays enabled: the runner tries six offsets, then waits
-    # the full finalize timeout before falling back to the existing cancel path.  It never sends a
-    # seventh 交易 click.
+def test_trade_press_retries_stop_after_the_attempt_budget(one_item_trade):
+    # The window never closes and the button stays enabled: the runner aims and presses the whole
+    # attempt budget, then waits the full finalize timeout before falling back to the cancel path.
     s = one_item_trade(after_trade="same")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "cancelled"
-    trade_clicks = [a for a in s.game.actions
-                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 6
-    assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+    assert len(_trade_presses(s.game)) == AIM_CLICK_ATTEMPTS
+    assert in_rect(cancel_button_rect(), s.game.press_points[-1])
     detail = out.reasons[1]
-    assert "尝试 6 次，偏移：" in detail
-    assert "(+0,+0)SendInput发送" in detail
+    assert f"尝试 {AIM_CLICK_ATTEMPTS} 次：" in detail
+    assert detail.count("已点击（无法验证）") == AIM_CLICK_ATTEMPTS
 
 
-def test_slow_counterparty_after_the_trade_click_is_not_cancelled(one_item_trade):
-    # Our 交易 click lands, the button greys out, and the other side takes 25 s to click theirs.  The
-    # runner must give it the full finalize timeout: one click, then completed, never 取消.
+def test_slow_counterparty_after_the_trade_press_is_not_cancelled(one_item_trade):
+    # Our 交易 press lands, the button greys out, and the other side takes 25 s to press theirs.  The
+    # runner must give it the full finalize timeout: one press, then completed, never 取消.
     s = one_item_trade(after_trade="disabled")
     s.cfg = replace(s.cfg, step_timeout_s=1, finalize_timeout_s=40, settle_s=0.05)
-    marker = _record_trade_click_time(s)
+    marker = _record_trade_press_time(s)
     s.game.close_trade_window_when(
         lambda g: marker["t"] is not None and s.clock.now() - marker["t"] >= 25)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed"
-    trade_clicks = [a for a in s.game.actions
-                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 1
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert len(_trade_presses(s.game)) == 1
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 def test_stop_during_the_final_counterparty_wait_aborts_without_cancelling(one_item_trade):
     s = one_item_trade(after_trade="disabled")
     s.cfg = replace(s.cfg, step_timeout_s=1, finalize_timeout_s=40, settle_s=0.05)
-    marker = _record_trade_click_time(s)
-    s.stop = _StopAfterTradeClick(s.clock, marker, delay=1.5)
+    marker = _record_trade_press_time(s)
+    s.stop = _StopAfterTradePress(s.clock, marker, delay=1.5)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and out.reasons == ("STOPPED",)
-    trade_clicks = [a for a in s.game.actions
-                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 1
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert len(_trade_presses(s.game)) == 1
+    assert hits(s.game, cancel_button_rect()) == []
 
 
-def test_swallowed_checkbox_click_is_retried_and_succeeds_with_two_clicks(one_item_trade):
+def test_a_swallowed_checkbox_press_is_retried_and_succeeds_with_two_presses(one_item_trade):
     s = one_item_trade(swallow_own_confirm_clicks=1)
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
-    box = checkbox_rect("own", "items")
-    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
-    cx, cy = center(box)
-    assert len(clicks) == 2
-    # The first click carries the production down-right compensation; the retry is the bias (0, 0).
-    assert clicks[0] == ("click", cx + 1, cy + 1) and clicks[1] != clicks[0]
+    assert len(hits(s.game, checkbox_rect("own", "items"))) == 2
 
 
-def test_checkbox_checked_on_first_poll_is_clicked_exactly_once(one_item_trade):
+def test_checkbox_ticked_by_the_first_press_is_pressed_exactly_once(one_item_trade):
     s = one_item_trade()
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled"
-    cx, cy = center(checkbox_rect("own", "items"))
-    assert s.game.actions.count(("click", cx + 1, cy + 1)) == 1
+    assert hits(s.game, checkbox_rect("own", "items")) == [center(checkbox_rect("own", "items"))]
 
 
-def test_own_confirm_that_only_reacts_at_an_offset_is_found_by_the_spiral(one_item_trade):
-    # The effective pointer needs the box clicked 2 px right of centre: the initial down-right
-    # compensation misses, the learnt bias (0, 0) misses, then the 2 px spiral's (2, 0) ticks the
-    # box (through the alternate input channel); exactly three clicks, no fourth (which would untick).
-    s = one_item_trade(own_confirm_hot_offset=(2, 0))
-    out = s.runner(mode="fill").run_once()
-    assert out.kind == "filled" and s.game.own_confirm_checked
-    box = checkbox_rect("own", "items")
-    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
-    cx, cy = center(box)
-    assert clicks == [("click", cx + 1, cy + 1), ("click", cx, cy), ("click", cx + 2, cy)]
-
-
-def test_checkbox_mismatch_reports_the_tried_offsets_and_last_cursor_offset(one_item_trade, tmp_path):
-    # When the tick never sticks, the Chinese detail must name every method+offset pair tried and the
-    # game's last cursor offset (unknown on the fake, which does not expose LiveGame.last_click_offset).
+def test_checkbox_mismatch_reports_every_aimed_attempt(one_item_trade, tmp_path):
+    # When the tick never sticks, the Chinese detail must say how every aimed attempt ended.
     s = one_item_trade(checkbox_sticks=False)
     s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "rejected" and out.reasons[0] == "CHECKBOX_NOT_CHECKED"
     detail = out.reasons[1]
-    assert "尝试 30 次，偏移：" in detail and "最后光标偏移：" in detail
-    assert "未命中" in detail
-    assert "(+1,+1)" in detail and "(+0,+0)" in detail and "(+2,+0)" in detail
-    assert detail.index("(+1,+1)") < detail.index("(+0,+0)")  # the compensation is tried first
-    assert "SendInput" in detail and "SetCursorPos" in detail  # the input methods alternate
-    # One 2 px spiral offset per attempt, thirty attempts capped.
-    assert detail.count("未命中") == 30
+    assert f"尝试 {AIM_CLICK_ATTEMPTS} 次：" in detail
+    assert detail.count("已点击但未命中") == AIM_CLICK_ATTEMPTS
 
 
-def test_every_trade_click_is_preceded_by_fresh_pointer_travel(one_item_trade):
+def test_every_trade_press_is_preceded_by_fresh_pointer_travel(one_item_trade):
     s = one_item_trade(after_trade="gone")
     assert s.runner(mode="auto").run_once().kind == "completed"
-    actions = s.game.actions
-    trade_point = _shifted(center(trade_button_rect()), LEARNED_BIAS_AFTER_CHECKBOX)
-    click_at = actions.index(("click", *trade_point))
-    assert actions[click_at - 2] == ("move", *park_point())     # park on open ground...
-    assert actions[click_at - 1] == ("move", *trade_point)      # ...then onto the button
+    actions = acts(s.game)
+    trade_point = center(trade_button_rect())
+    press_at = actions.index(("press", *trade_point))
+    assert actions[press_at - 2] == ("move", *park_point())     # park on open ground...
+    assert actions[press_at - 1] == ("move", *trade_point)      # ...then onto the button
 
 
-def test_neutral_defocus_click_is_sent_once_between_typing_and_the_checkbox(one_item_trade):
+def test_neutral_defocus_press_is_sent_once_between_typing_and_the_checkbox(one_item_trade):
     s = one_item_trade()
     assert s.runner(mode="fill").run_once().kind == "filled"
-    actions = s.game.actions
-    neutral = ("click", *neutral_point())
+    actions = acts(s.game)
+    neutral = ("press", *neutral_rect().center())
     assert actions.count(neutral) == 1
     type_at = max(i for i, action in enumerate(actions) if action[0] == "type")
     neutral_at = actions.index(neutral)
     box = checkbox_rect("own", "items")
     first_checkbox = next(i for i, action in enumerate(actions)
-                          if action[0] == "click" and in_rect(box, action[1:]))
+                          if action[0] == "press" and in_rect(box, action[1:]))
     assert type_at < neutral_at < first_checkbox
 
 
@@ -413,63 +374,46 @@ def test_a_checkbox_that_only_reacts_after_a_defocus_click_still_fills(one_item_
     assert out.kind == "filled" and s.game.own_confirm_checked
 
 
-def test_no_neutral_click_in_observe_mode(one_item_trade):
+def test_no_neutral_press_in_observe_mode(one_item_trade):
     s = one_item_trade()
     assert s.runner(mode="observe").run_once().kind == "observed"
-    assert ("click", *neutral_point()) not in s.game.actions
+    assert hits(s.game, neutral_rect()) == []
 
 
-def test_neutral_click_is_not_part_of_the_trade_button_path(one_item_trade):
+def test_neutral_press_is_not_part_of_the_trade_button_path(one_item_trade):
     s = one_item_trade(after_trade="gone")
     assert s.runner(mode="auto").run_once().kind == "completed"
-    actions = s.game.actions
-    neutral = ("click", *neutral_point())
-    assert actions.count(neutral) == 1  # one defocus click only, never retried
-    trade_at = actions.index(("click", *_shifted(center(trade_button_rect()),
-                                                 LEARNED_BIAS_AFTER_CHECKBOX)))
+    actions = acts(s.game)
+    neutral = ("press", *neutral_rect().center())
+    assert actions.count(neutral) == 1  # one defocus press only, never retried
+    trade_at = actions.index(("press", *center(trade_button_rect())))
     assert actions.index(neutral) < trade_at
     assert neutral not in actions[trade_at - 2:trade_at]
 
 
-def test_checkbox_budget_is_at_most_thirty_attempts(one_item_trade):
+def test_checkbox_budget_is_the_aim_attempt_budget(one_item_trade):
     s = one_item_trade(checkbox_sticks=False)
     s.runner(mode="auto").run_once()
-    box = checkbox_rect("own", "items")
-    clicks = [a for a in s.game.actions if a[0] == "click" and in_rect(box, a[1:])]
-    assert len(clicks) == 30  # the production budget, never a 31st click
-
-
-def test_trade_retry_never_clicks_near_the_cancel_button(one_item_trade):
-    # A retry after a swallowed 交易 click moves to a spiral offset, which stays far from 取消.
-    s = one_item_trade(after_trade="gone", swallow_trade_clicks=1)
-    out = s.runner(mode="auto").run_once()
-    assert out.kind == "completed"
-    trade_clicks = [a for a in s.game.actions
-                    if a[0] == "click" and in_rect(trade_button_rect(), a[1:])]
-    assert len(trade_clicks) == 2
-    cancel_centre = center(cancel_button_rect())
-    trade_centre = center(trade_button_rect())
-    assert all(not within_radius(a[1:], cancel_centre, 12) for a in trade_clicks)
-    assert all(within_radius(a[1:], trade_centre, 12) for a in trade_clicks)
+    assert len(hits(s.game, checkbox_rect("own", "items"))) == AIM_CLICK_ATTEMPTS  # never one more
 
 
 
 def test_unknown_item_is_cancelled_and_logged(one_item_trade):
     s = one_item_trade(price_table=""); out = s.runner(mode="auto").run_once()      # 价格表里没有精魄灵石
     assert out.kind == "rejected" and "NOT_IN_TABLE" in out.reasons
-    assert s.game.actions[-1] == ("click", *center(cancel_button_rect())) and s.logbook.records[-1][0] == out
+    assert acts(s.game)[-1] == ("press", *center(cancel_button_rect())) and s.logbook.records[-1][0] == out
 
 
 def test_silver_readback_mismatch_cancels_without_confirming(one_item_trade):
     s = one_item_trade(corrupt_typing=True); out = s.runner(mode="auto").run_once()
     box = checkbox_rect("own", "items")
     assert out.kind == "rejected"
-    assert not any(a[0] == "click" and in_rect(box, a[1:]) for a in s.game.actions)
+    assert hits(s.game, box) == []
 
 
 def test_checkbox_not_sticking_cancels(one_item_trade):
     s = one_item_trade(checkbox_sticks=False); out = s.runner(mode="auto").run_once()
-    assert out.kind == "rejected" and s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+    assert out.kind == "rejected" and acts(s.game)[-1] == ("press", *center(cancel_button_rect()))
 
 
 def test_silver_mismatch_reports_per_poll_evidence_and_saves_frame(one_item_trade, tmp_path):
@@ -479,8 +423,7 @@ def test_silver_mismatch_reports_per_poll_evidence_and_saves_frame(one_item_trad
     s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
     out = s.runner(mode="auto").run_once()
     assert out.kind == "rejected" and out.reasons[0] == "SILVER_MISMATCH"
-    box = checkbox_rect("own", "items")
-    assert not any(a[0] == "click" and in_rect(box, a[1:]) for a in s.game.actions)
+    assert hits(s.game, checkbox_rect("own", "items")) == []
     detail = out.reasons[1]
     assert "读回：" in detail and "期望 100" in detail
     observed = detail.split("读回：", 1)[1].split("，期望", 1)[0].split(", ")
@@ -525,13 +468,12 @@ def test_window_disappears_mid_flow_sends_no_more_input(one_item_trade):
 def test_unknown_screen_after_trade_click_stops_without_clicking(one_item_trade):
     s = one_item_trade(after_trade="popup"); out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and s.stop.is_set()
-    assert s.game.actions[-1] == ("click", *_shifted(center(trade_button_rect()),
-                                                     LEARNED_BIAS_AFTER_CHECKBOX))
+    assert acts(s.game)[-1] == ("press", *center(trade_button_rect()))
 
 
 def test_still_trade_window_after_timeout_cancels(one_item_trade):
     s = one_item_trade(after_trade="same"); out = s.runner(mode="auto").run_once()
-    assert out.kind == "cancelled" and s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+    assert out.kind == "cancelled" and acts(s.game)[-1] == ("press", *center(cancel_button_rect()))
 
 
 def test_stop_event_prevents_all_input(one_item_trade):
@@ -548,7 +490,7 @@ def test_read_error_cancels_when_window_present(one_item_trade):
     s = one_item_trade()
     out = s.runner(mode="auto", reader=_FailingReader(s.game)).run_once()
     assert out.kind == "rejected" and out.reasons == ("READ_ERROR", "测试原因")
-    assert s.game.actions[-1] == ("click", *center(cancel_button_rect()))
+    assert acts(s.game)[-1] == ("press", *center(cancel_button_rect()))
     assert s.logbook.records[-1][0] == out
     assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
 
@@ -557,7 +499,7 @@ def test_read_error_aborts_when_window_lost(one_item_trade):
     s = one_item_trade()
     out = s.runner(mode="auto", reader=_FailingReader(s.game, lose_window=True)).run_once()
     assert out.kind == "aborted" and out.reasons == ("READ_ERROR", "测试原因")
-    assert all(a[0] != "click" for a in s.game.actions)
+    assert s.game.press_points == []
     assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
 
 
@@ -565,7 +507,7 @@ def test_read_error_in_observe_mode_reports_detail_without_clicking(one_item_tra
     s = one_item_trade()
     out = s.runner(mode="observe", reader=_FailingReader(s.game)).run_once()
     assert out.kind == "rejected" and out.reasons == ("READ_ERROR", "测试原因")
-    assert all(a[0] != "click" for a in s.game.actions)
+    assert s.game.press_points == []
     assert s.logbook.records[-1][0].reasons == ("READ_ERROR", "测试原因")
 
 
@@ -608,7 +550,7 @@ def test_reject_does_not_click_when_window_vanishes_after_reading(one_item_trade
     s = one_item_trade()
     out = s.runner(mode="auto", reader=_VanishingReader(s.game)).run_once()
     assert out.kind == "aborted"
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 def test_unknown_view_sets_stop_and_aborts(one_item_trade, fixture_frame):
@@ -687,28 +629,27 @@ def test_unknown_screen_logs_the_popup_frame_not_the_decision_frame(one_item_tra
     assert not np.array_equal(popup_frame, decision_frame)  # alarms keep the popup, not a stale decision frame
 
 
-def test_popup_before_silver_cancel_aborts_without_clicking(one_item_trade):
+def test_popup_before_silver_cancel_aborts_without_pressing(one_item_trade):
     # The silver readback fails and the screen becomes a popup before the timeout cancel: the guarded
     # 取消 must not fire into the unknown screen.
     s = one_item_trade(corrupt_typing=True, popup_after_type=True)
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and s.stop.is_set()
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 # ---- Critical 1: one pass per window -------------------------------------------------------------------------
 def test_run_forever_fill_makes_one_pass_per_still_open_window(one_item_trade):
     s = one_item_trade()
-    s.stop = _ClockStop(s.clock, after=2.0)
+    s.stop = _ClockStop(s.clock, after=20.0)
     s.runner(mode="fill").run_forever()
     # The window never closes, yet the clock advanced well past one pass: it was not re-processed.
     assert [outcome.kind for outcome, _ in s.logbook.records] == ["filled"]
     assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
-    box_cx, box_cy = center(checkbox_rect("own", "items"))
-    assert s.game.actions.count(("click", box_cx + 1, box_cy + 1)) == 1
+    assert len(hits(s.game, checkbox_rect("own", "items"))) == 1
     assert s.game.own_silver_text == "100" and s.game.own_confirm_checked
     assert s.game.trades_presented == 1
-    assert s.clock.now() >= 2.0
+    assert s.clock.now() >= 20.0
 
 
 def test_run_forever_observe_makes_one_pass_per_still_open_window(one_item_trade):
@@ -716,9 +657,8 @@ def test_run_forever_observe_makes_one_pass_per_still_open_window(one_item_trade
     s.stop = _ClockStop(s.clock, after=2.0)
     s.runner(mode="observe").run_forever()
     assert [outcome.kind for outcome, _ in s.logbook.records] == ["observed"]
-    # One 召唤兽 view switch = one verified click, at the production (1, 1) compensation.
-    assert s.game.actions.count(
-        ("click", *_shifted(center(tab_rect("summons")), SUMMONS_CLICK_INITIAL_OFFSET))) == 1
+    # One 召唤兽 view switch = one verified press.
+    assert len(hits(s.game, tab_rect("summons"))) == 1
     assert s.game.trades_presented == 1
     assert s.clock.now() >= 2.0
 
@@ -777,7 +717,7 @@ def test_window_lost_mid_trade_sets_stop_and_does_not_reprocess(one_item_trade):
     assert [outcome.kind for outcome, _ in s.logbook.records] == ["aborted"]
     assert s.logbook.records[0][0].reasons == ("WINDOW_LOST",)
     assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
     assert s.game.trades_presented == 1
 
 
@@ -802,17 +742,17 @@ def test_user_typed_silver_aborts_without_input(one_item_trade):
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and out.reasons == ("OWN_SILVER_NOT_BLANK",)
     assert not any(a[0] == "type" for a in s.game.actions)
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 def test_user_ticked_confirm_aborts_without_input(one_item_trade):
     s = one_item_trade()
-    s.game.click(*center(checkbox_rect("own", "items")))  # the human ticked 确认 during the wait
+    _human_press(s.game, center(checkbox_rect("own", "items")))  # the human ticked 确认 during the wait
     s.game.actions.clear()
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and out.reasons == ("OWN_CONFIRM_CHECKED",)
     assert not any(a[0] == "type" for a in s.game.actions)
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 def test_unknown_own_confirm_aborts_without_input(one_item_trade):
@@ -822,7 +762,7 @@ def test_unknown_own_confirm_aborts_without_input(one_item_trade):
     out = s.runner(mode="auto").run_once()
     assert out.kind == "aborted" and out.reasons == ("OWN_CONFIRM_UNKNOWN",)
     assert not any(a[0] == "type" for a in s.game.actions)
-    assert ("click", *center(cancel_button_rect())) not in s.game.actions
+    assert hits(s.game, cancel_button_rect()) == []
 
 
 # ---- Important 3: input guard --------------------------------------------------------------------------------
@@ -881,22 +821,24 @@ def test_silver_readback_parks_after_typing_before_capture(one_item_trade):
     calls = s.game.calls
     park_at = calls.index(("move", *park_point()), calls.index(("type", "100")))
     first_capture = calls.index(("capture",), park_at + 1)
-    # No move/click/type between the park and the successful read-back capture (pointer stays parked).
-    assert all(c[0] not in ("move", "click", "type") for c in calls[park_at + 1:first_capture])
+    # No move/press/type between the park and the successful read-back capture (pointer stays parked).
+    assert all(c[0] not in ("move", "press", "type") for c in calls[park_at + 1:first_capture])
 
 
-def test_checkbox_verification_parks_after_click_before_capture(one_item_trade):
+def test_checkbox_verification_parks_after_the_press_before_capture(one_item_trade):
     s = one_item_trade()
     assert s.runner(mode="fill").run_once().kind == "filled"
-    actions = s.game.actions
-    box_cx, box_cy = center(checkbox_rect("own", "items"))
-    first_click = ("click", box_cx + 1, box_cy + 1)  # production down-right compensation
-    click_at = actions.index(first_click)
-    assert actions[click_at + 1] == ("move", *park_point())  # nothing else between click and park
+    box = checkbox_rect("own", "items")
+    first_press = ("press", *center(box))
+    actions = acts(s.game)
+    press_at = actions.index(first_press)
+    assert actions[press_at + 1] == ("move", *park_point())  # nothing else between press and park
     calls = s.game.calls
-    park_at = calls.index(("move", *park_point()), calls.index(first_click))
+    box_press_call = [i for i, c in enumerate(calls) if c == ("press",)][
+        [k for k, p in enumerate(s.game.press_points) if in_rect(box, p)][0]]
+    park_at = calls.index(("move", *park_point()), box_press_call)
     first_capture = calls.index(("capture",), park_at + 1)
-    assert all(c[0] not in ("move", "click", "type") for c in calls[park_at + 1:first_capture])
+    assert all(c[0] not in ("move", "press", "type") for c in calls[park_at + 1:first_capture])
 
 
 def test_own_side_check_parks_before_its_capture(one_item_trade):
@@ -947,7 +889,7 @@ def test_window_loss_before_park_sends_no_further_input(one_item_trade):
 
 
 # ---- aimed clicks: single clicks (the own silver box, 取消) and a lost cursor -------------------------------------
-# The legacy search cannot reach controls with this offset, so passing proves the tip is what is aimed.
+# Far enough that a press at the OS pointer would miss every control, so passing proves the tip is what is aimed.
 FAR = (-17, -12)
 NON_CONVERGING = [(14, -12), (-9, 7), (3, 13), (-14, 2), (8, -8), (5, 15), (-6, -6), (10, 1), (0, 9)]
 
@@ -990,7 +932,7 @@ def test_an_aim_cursor_lost_read_error_stops_the_run_without_any_click(one_item_
     out = s.runner(mode="auto", reader=_Lost()).run_once()
     assert out.kind == "aborted" and out.reasons == ("AIM_CURSOR_LOST", message)
     assert s.stop.is_set()
-    assert not any(a[0] in ("click", "press") for a in s.game.actions)
+    assert not any(a[0] == "press" for a in s.game.actions)
 
 
 # ---- aimed clicks: defocus and the own confirm box -----------------------------------------------------------------
@@ -1064,23 +1006,6 @@ def test_the_defocus_step_is_skipped_when_it_cannot_be_aimed(one_item_trade, tmp
 # Presses before the trade button in an auto run: two tab switches, the silver box, the defocus
 # strip and the confirm box.
 PRESSES_BEFORE_TRADE = 5
-
-
-def _trade_presses(game):
-    return [p for p in game.press_points if in_rect(trade_button_rect(), p)]
-
-
-def _record_trade_press_time(scenario, key="t"):
-    marker = {key: None}
-    real_press = scenario.game.press
-
-    def press():
-        real_press()
-        if marker[key] is None and in_rect(trade_button_rect(), scenario.game.press_points[-1]):
-            marker[key] = scenario.clock.now()
-
-    scenario.game.press = press
-    return marker
 
 
 def _break_aiming_after_the_confirm_press(scenario):

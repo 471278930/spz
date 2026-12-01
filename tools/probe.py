@@ -1,13 +1,13 @@
 """Gate probe: does a real capture of the game match the reference screenshot pixel-for-pixel?
 
 Run with the bot account's tab in front and a trade window open:  python tools/probe.py
+It only captures and compares; it never sends any input.
 Appends results to docs/superpowers/probe-report.md and saves captures to probe_out/.
 """
 from __future__ import annotations
 
 import argparse
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -16,7 +16,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mhxy_trade import layout, ui_state  # noqa: E402
+from mhxy_trade import layout  # noqa: E402
 from mhxy_trade.assets import load_assets  # noqa: E402
 from mhxy_trade.imaging import load_png, locate_exact, save_png  # noqa: E402
 from mhxy_trade.layout import CLIENT_SIZE, SCREENSHOT_CLIENT_ORIGIN  # noqa: E402
@@ -37,14 +37,10 @@ REGIONS = {
 STRICT_REGIONS = {name: rect for name, rect in REGIONS.items() if name != "btn_trade"}
 TRADE_BUTTON_REGION = REGIONS["btn_trade"]
 TRADE_BUTTON_STATE_ZH = {"enabled": "可用（深红，已启用）", "disabled": "灰显（不可用）"}
-LEFT_PANEL = Rect(107, 135, 270, 250)  # region expected to change when switching 物品 -> 召唤兽
 SEARCH_RADIUS = 12
 METHODS = ("grab", "printwindow")
 FOREGROUND_WAIT_S = 10
 CAPTURE_NOT_FOREGROUND_MSG = "游戏窗口在采集前不在最前，未采集；请先点一下游戏窗口再重试。"
-VIEW_ATTEMPTS = 4
-VIEW_CLICK_SETTLE_S = 0.5
-TAB_CLICK_GAP_S = 0.15
 
 
 class ForegroundGateError(RuntimeError):
@@ -54,7 +50,7 @@ class ForegroundGateError(RuntimeError):
 def ensure_foreground(game, timeout_s: float = FOREGROUND_WAIT_S, clock=None) -> None:
     """Wait for ``game.window_ok()`` to be true, or raise ForegroundGateError.
 
-    This is the click phase's own wait (``winapi.wait_for_foreground``), so the Chinese instruction
+    This is the probe's own wait (``winapi.wait_for_foreground``), so the Chinese instruction
     is printed once.  ``clock`` is injectable for tests, which must not wait in real time.
     """
     from mhxy_trade import winapi
@@ -70,47 +66,6 @@ def require_foreground(game) -> None:
     """Cheap one-call re-check immediately before a capture; raise the same error if it is covered."""
     if not game.window_ok():
         raise ForegroundGateError(CAPTURE_NOT_FOREGROUND_MSG)
-
-
-def switch_view(game, point: tuple[int, int], target: str, *, attempts: int = VIEW_ATTEMPTS,
-                settle_s: float = VIEW_CLICK_SETTLE_S, view_of=None, sleep=None,
-                on_click=None, click=None,
-                warm_up: tuple[int, int] | None = None) -> tuple[bool, Image | None]:
-    """Click the view tab at ``point`` until a fresh capture shows ``target``.
-
-    The game sometimes swallows synthetic clicks (the window was just activated, or the human moved
-    the mouse at that moment); trusting a single click would make this diagnostic report a spurious
-    failure.  Each attempt clicks the tab, clicks it again after ``TAB_CLICK_GAP_S`` (harmless when
-    the first one worked), waits ``settle_s`` and verifies.  After the first failed attempt one
-    click on open ground (``layout.warmup_point()`` unless ``warm_up`` is given) gives the window
-    focus, so the following clicks land.  Up to ``attempts`` attempts in total.  Returns
-    ``(switched, last_frame)``.  ``view_of``, ``sleep``, ``on_click`` and ``click`` are injectable
-    so tests never touch a window.
-    """
-    view_of = ui_state.detect_view if view_of is None else view_of
-    sleep = time.sleep if sleep is None else sleep
-    click = game.click if click is None else click
-    warm_up = layout.warmup_point() if warm_up is None else warm_up
-    frame: Image | None = None
-    warmed_up = False
-    for attempt in range(attempts):
-        click(*point)
-        if on_click is not None:
-            on_click()
-        sleep(TAB_CLICK_GAP_S)
-        click(*point)
-        sleep(settle_s)
-        frame = game.capture()
-        try:
-            if view_of(frame) == target:
-                return True, frame
-        except ValueError:
-            pass
-        if not warmed_up and attempt + 1 < attempts:
-            click(*warm_up)
-            sleep(settle_s)
-            warmed_up = True
-    return False, frame
 
 
 def observe_trade_button(frame: Image, origin: tuple[int, int],
@@ -148,9 +103,8 @@ def _abort_not_foreground(lines: list[str], error: Exception) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="探测真实窗口截图是否与参考截图逐像素一致，并测试点击。")
+    ap = argparse.ArgumentParser(description="探测真实窗口截图是否与参考截图逐像素一致（只截图，不发送任何输入）。")
     ap.add_argument("--hwnd", type=lambda s: int(s, 0), help="候选窗口多于一个时，指定窗口句柄")
-    ap.add_argument("--no-click", action="store_true", help="只截图比较，不点击")
     ap.add_argument("--out", default=str(ROOT / "probe_out"), help="截图输出目录")
     args = ap.parse_args(argv)
 
@@ -176,8 +130,8 @@ def main(argv=None) -> int:
         _write_report(lines + ["- 多个候选窗口，未继续", ""])
         return 2
     win = wins[0]
-    # Synthetic input is silently dropped by UIPI when the elevated game meets a non-elevated
-    # helper, so refuse before any capture/click rather than reporting a misleading result.
+    # The game runs elevated: a non-elevated helper would be refused the same way the real run is, so
+    # fail the same way here instead of reporting a result the real run could not reproduce.
     try:
         winapi.check_input_elevation(win.pid)
     except winapi.ElevationMismatch as e:
@@ -192,7 +146,7 @@ def main(argv=None) -> int:
                  "对方姓名、等级文字、游戏场景和交易框半透明边缘是动态的，已排除。")
 
     # grab captures the screen, not the window surface: if another window covers the game, every
-    # capture is garbage.  Gate both click and --no-click runs on the window actually being in front.
+    # capture is garbage.  Gate the run on the window actually being in front.
     probe_game = winapi.LiveGame(win, "grab")  # only window_ok() is used for the gate
     try:
         ensure_foreground(probe_game)
@@ -256,55 +210,10 @@ def main(argv=None) -> int:
         print("闸门失败，详见 docs/superpowers/probe-report.md")
         return 3
 
-    if args.no_click:
-        lines += ["- (d) 已跳过点击（--no-click）", ""]
-        _write_report(lines)
-        return 0
-
-    game = winapi.LiveGame(win, best_method)
-    if not winapi.wait_for_foreground(
-            game, FOREGROUND_WAIT_S,
-            on_wait=lambda: print(winapi.foreground_hint(FOREGROUND_WAIT_S))):
-        lines += [f"- (d) 游戏窗口在 {FOREGROUND_WAIT_S:g} 秒内没有来到最前，已跳过点击。", ""]
-        _write_report(lines)
-        print("游戏窗口不在最前，无法点击。")
-        return 4
-
-    def client_pos(name: str):
-        r = REGIONS[name]
-        return Rect(r.x - ox, r.y - oy, r.w, r.h).center()
-
-    panel = Rect(LEFT_PANEL.x - ox, LEFT_PANEL.y - oy, LEFT_PANEL.w, LEFT_PANEL.h)
-    clicked_summons = False
-
-    def _mark_summons_clicked() -> None:
-        nonlocal clicked_summons
-        clicked_summons = True
-
-    try:
-        before = panel.crop(game.capture()).copy()
-        summons_switched, mid_frame = switch_view(
-            game, client_pos("btn_summons"), "summons", on_click=_mark_summons_clicked)
-        save_png(mid_frame, out / "after_click_summons.png")
-        changed = not np.array_equal(panel.crop(mid_frame), before)
-        items_switched, after_frame = switch_view(game, client_pos("btn_items"), "items")
-    except winapi.GameWindowNotReady as e:
-        note = "；“召唤兽”标签可能仍处于选中状态，请手动点回“物品”" if clicked_summons else ""
-        lines += [f"- (d) 中止：游戏窗口不再可用（{e}），未再发送输入{note}", ""]
-        _write_report(lines)
-        print(f"游戏窗口不在最前或已关闭，探测中止{note}。")
-        return 4
-    save_png(after_frame, out / "after_click_items.png")
-    restored = np.array_equal(panel.crop(after_frame), before)
-    lines.append(f"- (d) 点“召唤兽”后左侧面板变化: {'是' if changed else '否'}"
-                 f"（视图验证{'成功' if summons_switched else '失败'}）; "
-                 f"点“物品”后恢复原样: {'是' if restored else '否'}"
-                 f"（视图验证{'成功' if items_switched else '失败'}）")
-    lines.append("  - 请人工查看 probe_out/after_click_summons.png 确认左侧为 3 行文字")
-    lines.append("")
+    lines += [f"- (d) 截图方式 {best_method} 通过闸门；本工具不发送任何输入", ""]
     _write_report(lines)
     print("完成，详见 docs/superpowers/probe-report.md")
-    return 0 if (changed and restored) else 5
+    return 0
 
 
 def _write_report(lines: list[str]) -> None:

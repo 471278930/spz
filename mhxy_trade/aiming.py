@@ -351,10 +351,7 @@ def all_cursor_lost(attempts: Sequence[tuple[str, bool | None]]) -> bool:
 
 
 class AimSetupError(Exception):
-    """``aim_clicks`` is on but aimed clicking cannot work on this game; the message says why (Chinese)."""
-
-
-_AIM_PRIMITIVES = ("press", "pointer_client", "move_path_to")
+    """Aimed clicking cannot work on this game; the message says why (Chinese)."""
 
 
 def build_aimer(game, cfg: Config, clock: Clock) -> tuple[Aimer, tuple[int, int]]:
@@ -362,13 +359,9 @@ def build_aimer(game, cfg: Config, clock: Clock) -> tuple[Aimer, tuple[int, int]
 
     Parks the mouse on open ground (where the sprite must be plainly visible), looks for the sprite
     around it and returns the aimer together with the offset (tip minus OS pointer) the check saw,
-    which the caller prints.  Never presses anything.  A game without the aim primitives or a
-    sprite that cannot be found raises ``AimSetupError``: starting an aimed run that is blind would
-    only fail on the first trade.
+    which the caller prints.  Never presses anything.  A sprite that cannot be found raises
+    ``AimSetupError``: starting a run that is blind would only fail on the first trade.
     """
-    missing = [name for name in _AIM_PRIMITIVES if not callable(getattr(game, name, None))]
-    if missing:
-        raise AimSetupError(f"瞄准点击需要游戏提供 {'、'.join(missing)}，当前游戏对象不支持。")
     park = park_point()
     game.move_to(*park)
     clock.sleep(cfg.settle_s)

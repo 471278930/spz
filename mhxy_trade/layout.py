@@ -26,21 +26,18 @@ SCREENSHOT_CLIENT_ORIGIN = (0, 0)
 # ---- seeds, screenshot coordinates ------------------------------------------------------------------------------
 _DIALOG = (106, 70, 501, 359)
 _TITLE_BAND = (110, 71, 493, 19)             # inside the dialog, clear of the rounded corners (those show the scene)
-# "Focus" click point: open ground, clear of every UI panel in the 1036x831 client.  It sits right of
+# Park point: open ground, clear of every UI panel in the 1036x831 client.  It sits right of
 # and below the trade dialog (which ends at x=606, y=428), left of the round bottom-right button
 # (x>=968), above the bottom hotbar (y>=755), and below the right icon column / quest tracker
 # (y<=315).  Verified on fixture 01: the 11x11 patch around it is textured grass (40+ distinct
 # colours, centre pixel (102,147,50)), i.e. scene pixels, not a flat UI surface.
-_WARMUP = (900, 580)
-# "Neutral" click point: a static, non-interactive spot inside the trade dialog, used to leave the
-# silver edit box after typing (it keeps keyboard focus and would otherwise eat the first click on
-# the confirm box).  It is the flat dialog strip below the buttons, clear of every silver box, item
-# slot, quantity box, checkbox, view tab, trade/cancel button, tooltip search rectangle and view
-# probe; fixture 01 shows unchanging dialog-background pixels there in every fixture of this view.
-_NEUTRAL = (350, 421)
-# The same strip as a target for the aimed defocus click: a 1x1 point cannot take the tip's safety
-# margin.  Rows y=414..425, x=107..606 are pixel-identical across fixtures 01-06 and below the buttons
-# (which end at y=412) and above the dialog's bottom edge (y=428).
+_PARK = (900, 580)
+# The neutral strip: a static, non-interactive part of the trade dialog, aimed at to leave the silver
+# edit box after typing (it keeps keyboard focus and would otherwise eat the first click on the
+# confirm box).  It is clear of every silver box, item slot, quantity box, checkbox, view tab,
+# trade/cancel button, tooltip search rectangle and view probe.  Rows y=414..425, x=107..606 are
+# pixel-identical across fixtures 01-06 and below the buttons (which end at y=412) and above the
+# dialog's bottom edge (y=428); the rect is big enough to take the aimed tip's safety margin.
 _NEUTRAL_RECT = (310, 414, 100, 12)
 
 _SLOT_XS = (124, 180, 236)
@@ -163,22 +160,13 @@ def park_point() -> tuple[int, int]:
 
     The game draws its own mouse pointer at the cursor position.  Parking on the title bar put that
     pointer inside ``title_band_rect()``, so ``trade_window_present`` compared a title band with a
-    cursor drawn on it and reported the open window as closed.  This is the same open-ground point
-    as ``warmup_point()``: clear of the title band, every checkbox/tab/button/slot/row rect and every
-    tooltip search rectangle, so a parked cursor cannot change what detection sees.
+    cursor drawn on it and reported the open window as closed.  This point is clear of the title
+    band, every checkbox/tab/button/slot/row rect and every tooltip search rectangle, so a parked
+    cursor cannot change what detection sees.  It lies outside the trade window, the bag/left
+    panels, the right icon column and the bottom hotbar (see ``_PARK``), and fixture 01 shows
+    grass-scene pixels there, not a UI surface.
     """
-    return warmup_point()
-
-
-def warmup_point() -> tuple[int, int]:
-    """A point on open game ground, away from every UI panel.
-
-    The game sometimes swallows the first synthetic click(s) after its window gains the
-    foreground; one harmless click at this point makes it accept the following input.  It lies
-    outside the trade window, the bag/left panels, the right icon column and the bottom hotbar
-    (see ``_WARMUP``), and fixture 01 shows grass-scene pixels there, not a UI surface.
-    """
-    return _client(_WARMUP[0], _WARMUP[1], 1, 1).center()
+    return _client(_PARK[0], _PARK[1], 1, 1).center()
 
 
 def tooltip_search_rect(slot_index: int) -> Rect:
@@ -191,14 +179,3 @@ def tooltip_search_rect(slot_index: int) -> Rect:
 def neutral_rect() -> Rect:
     """The static, non-interactive strip of the dialog the aimed defocus click aims at (client coordinates)."""
     return _client(*_NEUTRAL_RECT)
-
-
-def neutral_point() -> tuple[int, int]:
-    """A static, non-interactive point inside the trade dialog (client coordinates).
-
-    Clicking it after typing the amount takes keyboard focus away from the silver edit box, which
-    otherwise consumes the first synthetic click (the confirm box then never toggles).  The point
-    lies on the dialog's unchanging background strip below the buttons, clear of every control and
-    of the tooltip search rectangles, so the click cannot hit anything (see ``_NEUTRAL``).
-    """
-    return _client(_NEUTRAL[0], _NEUTRAL[1], 1, 1).center()

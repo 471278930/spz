@@ -42,15 +42,6 @@ def test_press_hits_the_control_under_the_tip_not_the_pointer(fixture_frame):
     assert ("press",) in game.actions and game.press_points == [(cx + 44, cy - 14), (cx, cy)]
 
 
-def test_legacy_click_also_follows_the_tip_in_a_cursor_world(fixture_frame):
-    game = make_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
-    cx, cy = SUMMONS_CENTRE
-    game.click(cx + 30, cy - 8)               # pointer on the tab, tip off it
-    assert ui_state.detect_view(game.capture()) == "items"
-    game.click(cx - 14, cy + 6)
-    assert ui_state.detect_view(game.capture()) == "summons"
-
-
 def test_a_pointer_hit_world_clicks_at_the_pointer(fixture_frame):
     game = make_game(fixture_frame, CursorWorld(offsets=[(14, -6)], hit="pointer"))
     game.move_to(*SUMMONS_CENTRE)
@@ -92,11 +83,14 @@ def test_the_sprite_can_be_hidden_from_the_start_or_after_some_presses(finder, f
     assert finder.find(fading.capture(), aim_roi(Rect(295, 135, 11, 11))) is None
 
 
-def test_a_legacy_game_has_no_aim_primitives():
+def test_without_a_cursor_world_the_pointer_is_the_click_point(fixture_frame):
     game = ScriptedGame()
-    assert not hasattr(game, "press")
-    assert not hasattr(game, "pointer_client")
-    assert not hasattr(game, "move_path_to")
+    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
+    game.move_path_to(*SUMMONS_CENTRE)
+    assert game.pointer_client() == SUMMONS_CENTRE
+    game.press()
+    assert game.press_points == [SUMMONS_CENTRE]
+    assert ui_state.detect_view(game.capture()) == "summons"
 
 
 @pytest.mark.parametrize("n", sorted(range(1, 7)))

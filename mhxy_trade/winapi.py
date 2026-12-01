@@ -5,7 +5,6 @@ Coordinates passed to LiveGame are client coordinates; GameWindow.client is in s
 from __future__ import annotations
 
 import ctypes
-import math
 import random
 import time
 from ctypes import wintypes
@@ -13,8 +12,6 @@ from dataclasses import dataclass
 from typing import Callable, Literal, Protocol
 
 import numpy as np
-import win32api
-import win32con
 from PIL import ImageGrab
 
 from .model import Clock, Image, Rect
@@ -42,13 +39,11 @@ _KEYEVENTF_KEYUP = 0x0002
 _VK_BACK = 0x08
 _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
-# The game stops registering synthetic clicks that teleport the pointer straight onto the target
-# after it has seen repeated automated activity.  A click therefore travels from the current cursor
-# position to the target in short interpolated absolute moves with a small pause between them, then
-# dwells on the target: the pointer arrives the way a hand would, instead of jumping.
+# The pointer travels from its current position to a target in short interpolated absolute moves
+# with a small pause between them (``move_path_to``): it arrives the way a hand would, instead of
+# jumping.
 _PATH_MOVES_MIN, _PATH_MOVES_MAX = 6, 10
 _PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S = 0.010, 0.025
-_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S = 0.060, 0.120
 
 
 @dataclass(frozen=True)
@@ -95,16 +90,6 @@ def _process_image_name(pid: int) -> str:
 
 class GameWindowNotReady(RuntimeError):
     """The game window is gone, hidden, minimized, not in front, or has no usable client area."""
-
-
-class CursorWarpError(GameWindowNotReady):
-    """The OS cursor would not settle near the requested point, so no click was sent.
-
-    梦幻西游 is reported to warp the OS cursor away from where the program moved it
-    (``SetCursorPos``) before the button-down.  A few corrective moves normally defeat that; when the
-    residual stays too large the click is refused outright so the caller's verified retry can try a
-    neighbouring point instead of clicking somewhere unknown.
-    """
 
 
 class ElevationMismatch(RuntimeError):
@@ -327,24 +312,12 @@ def _get_cursor_pos() -> tuple[int, int] | None:
     return (int(pt.x), int(pt.y))
 
 
-def _offset_exceeds(actual: tuple[int, int], target: tuple[int, int], limit: int) -> bool:
-    dx, dy = actual[0] - target[0], actual[1] - target[1]
-    return dx * dx + dy * dy > limit * limit
-
-
 class LiveGame:
     def __init__(self, win: GameWindow, method: str = "grab", clock: Clock | None = None):
         self.win = win
         self.method = method
         # Optional injected clock (tests use it to observe the paced sleeps); without one, real time.
         self._clock = clock
-        # Signed residual (actual - intended) of the most recent click's cursor position, in screen
-        # pixels.  Exposed for diagnostics; (0, 0) before the first click or when it cannot be read.
-        self.last_click_offset: tuple[int, int] = (0, 0)
-        # Offset from the requested point at which a verified click last reached its control; the
-        # click offset drifts during a session, so click_verified tries this first and updates it.
-        # Shared across every control of this game window (see clicking.click_verified).
-        self.click_bias: tuple[int, int] = (0, 0)
 
     @staticmethod
     def validate_digits(text: str) -> None:
@@ -385,13 +358,10 @@ class LiveGame:
     def _sleep(self, seconds: float) -> None:
         (self._clock.sleep if self._clock is not None else time.sleep)(seconds)
 
-    def _move_point(self, point: tuple[int, int], *, setcursor: bool) -> None:
-        if setcursor:
-            win32api.SetCursorPos(point)
-        else:
-            _send(self._abs_move_screen(*point))
+    def _move_point(self, point: tuple[int, int]) -> None:
+        _send(self._abs_move_screen(*point))
 
-    def _travel_to(self, target: tuple[int, int], client: Rect, *, setcursor: bool = False) -> None:
+    def _travel_to(self, target: tuple[int, int], client: Rect) -> None:
         """Walk the pointer from the current cursor position to ``target`` in a paced path.
 
         The path is 6-10 interpolated absolute moves (the last one exactly ``target``), each followed
@@ -400,7 +370,7 @@ class LiveGame:
         """
         start = _get_cursor_pos()
         if start is None:
-            self._move_point(target, setcursor=setcursor)
+            self._move_point(target)
             return
         steps = random.randint(_PATH_MOVES_MIN, _PATH_MOVES_MAX)
         max_x, max_y = client.x + client.w - 1, client.y + client.h - 1
@@ -412,7 +382,7 @@ class LiveGame:
                 point = (round(start[0] + (target[0] - start[0]) * fraction),
                          round(start[1] + (target[1] - start[1]) * fraction))
             point = (min(max(point[0], client.x), max_x), min(max(point[1], client.y), max_y))
-            self._move_point(point, setcursor=setcursor)
+            self._move_point(point)
             self._sleep(random.uniform(_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S))
 
     def move_path_to(self, x: int, y: int) -> None:
@@ -423,57 +393,6 @@ class LiveGame:
         self._require_ready()
         c = self._client()
         self._travel_to((c.x + x, c.y + y), c)
-
-    def click(self, x: int, y: int) -> None:
-        """Move to client (x, y), defeat the game's cursor warp, then press and release the left button.
-
-        The game is reported to keep its drawn/effective mouse position offset from the desktop
-        cursor and to warp the OS cursor (``SetCursorPos``) between our absolute move and the
-        button-down, so a click can land somewhere other than the requested point.  The pointer is
-        first walked to the target in a paced interpolated path (``_travel_to``) and dwells there
-        briefly.  After that the real cursor is read back; a residual above 2 px earns a corrective
-        move to ``p + (p - actual)`` (which cancels an additive warp), for up to 3 corrections.  The
-        final residual is kept in ``last_click_offset``.  When the cursor still cannot be brought
-        within 6 px the click is refused without pressing a button; a 2..6 px residual is accepted
-        (the cursor is right there, within the control).  Foreground re-checks between the move and
-        the down, and between the down and the up, are unchanged, and a loss between down and up
-        still releases the button before failing closed.
-        """
-        self._require_ready()
-        c = self._client()
-        target = (c.x + x, c.y + y)
-        self._travel_to(target, c)
-        self._sleep(random.uniform(_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S))
-        actual = _get_cursor_pos()
-        corrections = 0
-        while actual is not None and _offset_exceeds(actual, target, 2) and corrections < 3:
-            # Pre-compensate: if the game adds its own offset to every command, this lands on target.
-            _send(self._abs_move_screen(2 * target[0] - actual[0], 2 * target[1] - actual[1]))
-            self._sleep(0.05)
-            actual = _get_cursor_pos()
-            corrections += 1
-        if actual is None:
-            self.last_click_offset = (0, 0)
-        else:
-            dx, dy = actual[0] - target[0], actual[1] - target[1]
-            self.last_click_offset = (dx, dy)
-            if _offset_exceeds(actual, target, 2) and _offset_exceeds(actual, target, 6):
-                distance = math.hypot(dx, dy)
-                raise CursorWarpError(
-                    f"游戏把鼠标指针移到了离目标 {distance:.0f} 像素之外（偏差 {dx},{dy}），"
-                    f"校正 {corrections} 次后仍不可靠；为避免点错位置，未点击。")
-        # Re-check between the move(s) and the button-down: if the window left the foreground while
-        # we were correcting, a down+up would land on whatever is now in front.
-        self._require_ready()
-        _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
-        self._sleep(0.05)
-        if not self.window_ok():
-            # Never leave the left button held: release it first, then fail closed.
-            _send(_mouse(_MOUSEEVENTF_LEFTUP))
-            raise GameWindowNotReady(
-                "游戏窗口在按下与松开鼠标左键之间离开了最前；"
-                "左键已松开，未再发送任何输入")
-        _send(_mouse(_MOUSEEVENTF_LEFTUP))
 
     def pointer_client(self) -> tuple[int, int]:
         """The OS pointer in client coordinates (``GetCursorPos`` minus the client origin)."""
@@ -501,39 +420,6 @@ class LiveGame:
                 "游戏窗口在按下与松开鼠标左键之间离开了最前；"
                 "左键已松开，未再发送任何输入")
         _send(_mouse(_MOUSEEVENTF_LEFTUP))
-
-    def click_alt(self, x: int, y: int) -> None:
-        """Click the same client point through the alternate input channel.
-
-        ``SetCursorPos`` walks the pointer to the target along the same paced interpolated path,
-        then ``mouse_event`` presses and releases the left button -- the same sequence the input
-        probe found also switches the trade view.  ``click`` (SendInput) is left unchanged; the
-        verified click alternates the two because the game does not swallow both in the same way.
-        The readiness checks are the same as ``click``: before moving, before pressing, and between
-        the press and the release (a window lost then still releases the button before failing
-        closed).  The residual cursor position is kept in ``last_click_offset`` for diagnostics.
-        """
-        self._require_ready()
-        c = self._client()
-        target = (c.x + x, c.y + y)
-        self._travel_to(target, c, setcursor=True)
-        self._sleep(random.uniform(_PATH_DWELL_MIN_S, _PATH_DWELL_MAX_S))
-        actual = _get_cursor_pos()
-        if actual is None:
-            self.last_click_offset = (0, 0)
-        else:
-            self.last_click_offset = (actual[0] - target[0], actual[1] - target[1])
-        # Re-check between the move and the button-down: the window may have left the foreground.
-        self._require_ready()
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        self._sleep(0.05)
-        if not self.window_ok():
-            # Never leave the left button held: release it first, then fail closed.
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            raise GameWindowNotReady(
-                "游戏窗口在按下与松开鼠标左键之间离开了最前；"
-                "左键已松开，未再发送任何输入")
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
     def type_digits(self, text: str) -> None:
         self.validate_digits(text)

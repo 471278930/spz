@@ -30,8 +30,11 @@ _KEYS = {
     "data_dir",
     "log_dir",
     "tooltip_lines",
-    "aim_clicks",
 }
+# Removed settings that older config files may still carry.  `aim_clicks = true` is harmless (aimed
+# clicking is now the only way to click) and ignored; anything else is refused, because the scheme
+# it would have selected no longer exists.
+_REMOVED_KEYS = {"aim_clicks"}
 
 
 class ConfigError(Exception):
@@ -54,9 +57,6 @@ class Config:
     log_dir: Path = Path("logs")
     # Per-item tooltip lines to compare; empty means the default (0, -1).
     tooltip_lines: dict[str, tuple[int, ...]] = field(default_factory=dict)
-    # Click by steering the game's own cursor sprite onto the control (mhxy_trade.aiming) instead of
-    # clicking at the OS pointer.  Off until `tools/aim_check.py` passes on the live game.
-    aim_clicks: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -88,8 +88,6 @@ class Config:
             value = getattr(self, name)
             if not isinstance(value, Path) or not str(value):
                 raise ConfigError(f"配置项 {name} 必须是路径（当前 {value!r}）")
-        if type(self.aim_clicks) is not bool:
-            raise ConfigError(f"配置项 aim_clicks 必须是 true 或 false（当前 {self.aim_clicks!r}）")
         if not isinstance(self.tooltip_lines, dict):
             raise ConfigError("配置项 tooltip_lines 必须是表（物品名 -> 行号列表）")
         for name, lines in self.tooltip_lines.items():
@@ -106,7 +104,11 @@ class Config:
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"配置文件 {path} 不是合法的 TOML：{exc}") from exc
 
-        unknown = sorted(set(data) - _KEYS)
+        if "aim_clicks" in data and data["aim_clicks"] is not True:
+            raise ConfigError(
+                f"配置项 aim_clicks 已废弃：旧的盲点击方案已经移除，瞄准点击现在是唯一的点击方式，"
+                f"不能再关闭（当前 {data['aim_clicks']!r}）；请删除这一行。")
+        unknown = sorted(set(data) - _KEYS - _REMOVED_KEYS)
         if unknown:
             raise ConfigError(f"未知配置项：{', '.join(unknown)}")
         if "mode" not in data:
@@ -140,7 +142,6 @@ class Config:
             data_dir=Path(_str_or_default(data, "data_dir", "data")),
             log_dir=Path(_str_or_default(data, "log_dir", "logs")),
             tooltip_lines=tooltip_lines,
-            aim_clicks=data.get("aim_clicks", False),
         )
 
 

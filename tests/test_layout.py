@@ -10,7 +10,7 @@ from mhxy_trade.assets import ASSET_NAMES, load_assets
 from mhxy_trade.imaging import load_png
 from mhxy_trade.layout import (CLIENT_SIZE, cancel_button_rect, checkbox_rect, dialog_rect, park_point, qty_rect,
                                silver_rect, slot_rect, summon_row_rect, tab_rect, title_band_rect,
-                               tooltip_search_rect, trade_button_rect, view_probe_rect, warmup_point)
+                               tooltip_search_rect, trade_button_rect, view_probe_rect)
 from mhxy_trade.model import Rect
 from mhxy_trade.ui_state import trade_window_present
 
@@ -147,11 +147,11 @@ def test_cursor_parked_at_park_point_cannot_break_window_detection(fixture_frame
     assert trade_window_present(frame)
 
 
-def test_warmup_point_is_away_from_every_ui_panel():
+def test_park_point_is_away_from_every_ui_panel():
     # Panel bounds measured on fixture 01 (client coordinates).  The point must hit none of them:
     # the trade dialog, the left-side panels, the right icon column + quest tracker, the round
     # bottom-right button, the bottom chat panel and the bottom hotbar.
-    x, y = warmup_point()
+    x, y = park_point()
     panels = [
         dialog_rect(),
         Rect(0, 40, 107, 230),        # left-side (bag/activity) panels
@@ -164,11 +164,11 @@ def test_warmup_point_is_away_from_every_ui_panel():
         assert not (panel.x <= x < panel.x + panel.w and panel.y <= y < panel.y + panel.h), panel
 
 
-def test_warmup_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
+def test_park_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
     # Fixture 01 is the client area exactly; (900, 580) is grass: its 11x11 neighbourhood has many
     # distinct colours (scene texture), unlike a flat UI panel.
     f1 = fixture_frame(1)
-    x, y = warmup_point()
+    x, y = park_point()
     patch = f1[y - 5:y + 6, x - 5:x + 6].reshape(-1, 3)
     assert len(np.unique(patch, axis=0)) >= 16
     assert tuple(int(c) for c in f1[y, x]) == (102, 147, 50)
@@ -188,36 +188,6 @@ def test_neutral_rect_is_static_clear_and_big_enough(fixture_frame):
     for name, other in _every_rect():
         if name != "dialog":
             assert not _intersects(rect, other), name
-
-
-def test_neutral_point_is_static_and_clear_of_every_control(fixture_frame):
-    # The defocus click must land on a static, non-interactive spot inside the trade dialog, clear
-    # of every control (including the tooltip search rectangles) so it can never hit anything.
-    x, y = layout.neutral_point()
-    dialog = dialog_rect()
-    assert dialog.x <= x < dialog.x + dialog.w and dialog.y <= y < dialog.y + dialog.h
-    rects: list[tuple[str, Rect]] = [("trade", trade_button_rect()),
-                                     ("cancel", cancel_button_rect())]
-    for view in ("items", "summons"):
-        rects.append((f"tab {view}", tab_rect(view)))
-        rects.append((f"probe {view}", view_probe_rect(view)))
-        for side in ("own", "other"):
-            rects.append((f"silver {side}", silver_rect(side)))
-            rects.append((f"checkbox {side} {view}", checkbox_rect(side, view)))
-            for i in range(3):
-                rects.append((f"slot {side} {i}", slot_rect(side, i)))
-                rects.append((f"qty {side} {i}", qty_rect(side, i)))
-    for i in range(3):
-        rects.append((f"tooltip search {i}", tooltip_search_rect(i)))
-    for name, rect in rects:
-        assert not (rect.x <= x < rect.x + rect.w and rect.y <= y < rect.y + rect.h), name
-    # Fixture 01 and the other items-view fixtures show the same plain dialog background there.
-    base = fixture_frame(1)
-    for n in (2, 3, 4, 5):
-        assert np.array_equal(base[y - 2:y + 3, x - 2:x + 3],
-                              fixture_frame(n)[y - 2:y + 3, x - 2:x + 3]), n
-    patch = base[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3)
-    assert len(np.unique(patch, axis=0)) <= 4  # a flat, unchanging dialog surface, not a control
 
 
 def test_tooltip_search_rect_covers_every_observed_tooltip():

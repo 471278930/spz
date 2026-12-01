@@ -18,15 +18,13 @@ from typing import Callable, Literal, Protocol
 
 from .aiming import (AIM_CLICK_ATTEMPTS, OUTCOME_PRESSED, OUTCOME_REFUSED, Aimer, all_cursor_lost,
                      describe_aim_attempts)
-from .clicking import (CHECKBOX_CLICK_ATTEMPTS, CLICK_SPIRAL_STEP, FINE_SPIRAL_STEP, METHOD_SENDINPUT,
-                       RETRY_SETTLE_S, SEARCH_RADIUS, TRADE_CLICK_ATTEMPTS, TRAVEL_S, click_verified,
-                       describe_attempts, learned_bias, ordered_offsets, remember_bias, within_radius)
+from .clicking import RETRY_SETTLE_S, TRAVEL_S, click_verified
 from .config import Config
 from .decision import decide
 from .digits import read_number
 from .imaging import save_png
-from .layout import (cancel_button_rect, checkbox_rect, neutral_point, neutral_rect, park_point,
-                     silver_rect, trade_button_rect)
+from .layout import (cancel_button_rect, checkbox_rect, neutral_rect, park_point, silver_rect,
+                     trade_button_rect)
 from .model import Clock, Game, Image, Rect, TradeReading
 from .pricebook import PriceBook
 from .reader import TRADE_WINDOW_SAMPLES, AimCursorLost, ReadError, TradeReader
@@ -38,29 +36,13 @@ Kind = Literal["completed", "observed", "filled", "rejected", "cancelled", "abor
 # Reasons the input guard can return; they abort exactly like a refused input.
 _GUARD_REASONS = frozenset({"STOPPED", "WINDOW_LOST", "NO_WINDOW", "UNKNOWN_SCREEN"})
 
-# A click the game swallows (window just activated, human moved the mouse) leaves the box/button in
-# the state it was in.  Re-clicking is safe because we only do it when the verified state says the
-# target is still off/unavailable.  The search radius/step absorb the game's drifting click offset;
-# the per-action click bound keeps a genuinely absent target from being clicked forever.
-CLICK_SEARCH_RADIUS = SEARCH_RADIUS
-TRADE_BUTTON_CLICK_ATTEMPTS = TRADE_CLICK_ATTEMPTS
-# The own confirm box is the most failure-prone control: a live run never toggled it across eight
-# 4 px offsets, so it gets the shared fine 2 px spiral out to 12 px and 30 alternating clicks.
-CHECKBOX_SEARCH_RADIUS = SEARCH_RADIUS
-CHECKBOX_SEARCH_STEP = FINE_SPIRAL_STEP
+# The settle after a move or a press of the confirm box (the live game drops an occasional press).
 CHECKBOX_CLICK_SETTLE_S = RETRY_SETTLE_S
-# Live evidence: every attempt on our own confirm box lands 1 px up-left of the intended point,
-# so the first click is deliberately shifted (1, 1) down-right.  The view tabs are accurate (the
-# "召唤兽" tab compensates (1, 1) in the reader) and the 交易 button passes no initial offset
-# (its first click stays at the bias/spiral origin).
-CHECKBOX_CLICK_INITIAL_OFFSET = (1, 1)
-# Clicking a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
+# Pressing a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
 # consumes the first click on the confirm box; a short settle is enough before parking again.
 NEUTRAL_CLICK_SETTLE_S = 0.15
-# Never send a 交易 retry within this many pixels of the 取消 button's centre.
-CANCEL_FORBIDDEN_RADIUS = 12
 
-# Controls that are clicked once and not verified (``_click``); named in the aim log.
+# Controls that are pressed once and not verified (``_click``); named in the aim log.
 _AIM_CONTROL_NAMES = {silver_rect("own"): "己方银两框", cancel_button_rect(): "取消按钮"}
 
 _TRADE_BUTTON_STATE_ZH = {"enabled": "可用（深红）", "disabled": "灰显（不可用）", "unknown": "未知"}
@@ -82,13 +64,12 @@ class Logbook(Protocol):
 
 class TradeRunner:
     def __init__(self, game: Game, reader: TradeReader, book: PriceBook, store: TemplateStore,
-                 cfg: Config, logbook: Logbook, stop: threading.Event, clock: Clock,
-                 aimer: Aimer | None = None, status: Callable[[str], None] | None = None) -> None:
+                 cfg: Config, logbook: Logbook, stop: threading.Event, clock: Clock, *,
+                 aimer: Aimer, status: Callable[[str], None] | None = None) -> None:
         self.game = game
         # One-line progress messages for the operator (the CLI prints them); without it the run is silent.
         self.status = status
-        # With an aimer every click steers the game's cursor tip onto its control (mhxy_trade.aiming);
-        # without one the legacy clicks run exactly as before.
+        # Every click steers the game's cursor tip onto its control (mhxy_trade.aiming).
         self.aimer = aimer
         self.reader = reader
         self.book = book
@@ -305,61 +286,30 @@ class TradeRunner:
             self.clock.sleep(self._poll())
 
     def _confirm_own(self, reading: TradeReading) -> TradeOutcome | None:
-        """Leave the edit box, then tick our own confirm box with a verified click.
+        """Leave the edit box, then tick our own confirm box with a verified aimed click.
 
         Typing the amount leaves the silver edit box focused; the game may consume the first click
-        elsewhere as "leave the edit box" instead of toggling the box.  One guarded SendInput click
-        on ``layout.neutral_point()`` (not counted, not retried) plus a short settle and a park
-        clears that focus before the verified search starts.
+        elsewhere as "leave the edit box" instead of ticking the box.  One best-effort aimed press on
+        the neutral strip (``_defocus_after_typing``) plus a short settle and a park clears that focus
+        before the verified clicks start.
 
-        Every attempt has a real pointer travel: park on open ground, dwell, move onto the box,
-        settle, click, settle, park, capture and require ``checkbox_state == "checked"``.  Input
-        methods alternate attempt by attempt (SendInput, then SetCursorPos + mouse_event).  A miss
-        retries at deterministic 2 px spiral offsets (radius 12 px, ``CHECKBOX_CLICK_ATTEMPTS``
-        clicks at most), trying the game's remembered ``click_bias`` first.  The very first attempt
-        is shifted by ``CHECKBOX_CLICK_INITIAL_OFFSET`` because live attempts on this box land 1 px
-        up-left of the requested point.  Before every click it
-        parks and reads the box: ``checked`` succeeds without clicking (the live game never unticks
-        the box, and ticking it locks the offer),
-        ``unchecked`` is safe to click, anything else fails closed.  A refused guard stops immediately; exhaustion still cancels through the
-        existing reject path with the observed states and the tried method+offset pairs saved as
-        evidence.
+        Every attempt (``click_verified``) parks on open ground, dwells, reads the box, walks onto it,
+        aims the game's cursor tip at it and presses once, then parks again and requires
+        ``checkbox_state == "checked"``.  Before every attempt the box is read: ``checked`` succeeds
+        without pressing (the live game never unticks the box, and ticking it locks the offer),
+        ``unchecked`` is safe to press, anything else fails closed.  A refused guard stops
+        immediately.  Exhaustion cancels through the existing reject path with the observed states
+        and the aim attempts saved as evidence -- unless every attempt failed to find the cursor,
+        which stops the whole run (``AIM_CURSOR_LOST``).
         """
         observed: list[str] = []
-        attempts: list[tuple[tuple[int, int], bool, str]] = []
+        aim_attempts: list[tuple[str, bool | None]] = []
         last: dict[str, object] = {"frame": None, "guard": None}
+        aimer = self.aimer
 
         if not self._defocus_after_typing():
             return self._input_failure(reading, reason=self._guard_reason,
                                        frame=self._guard_frame)
-
-        def click(px: int, py: int) -> bool:
-            reason, frame = self._input_problem()
-            self._guard_reason, self._guard_frame = reason, frame
-            if reason is not None:
-                last["guard"] = (reason, frame)
-                return False
-            self.game.click(px, py)
-            return True
-
-        def click_alt(px: int, py: int) -> bool:
-            reason, frame = self._input_problem()
-            self._guard_reason, self._guard_frame = reason, frame
-            if reason is not None:
-                last["guard"] = (reason, frame)
-                return False
-            self.game.click_alt(px, py)
-            return True
-
-        def move(px: int, py: int) -> bool:
-            # Move only: the helper settles before it clicks.
-            reason, frame = self._input_problem()
-            self._guard_reason, self._guard_frame = reason, frame
-            if reason is not None:
-                last["guard"] = (reason, frame)
-                return False
-            self.game.move_to(px, py)
-            return True
 
         def capture() -> Image:
             # The helper parked first; the capture that follows is therefore free of the pointer.
@@ -368,7 +318,7 @@ class TradeRunner:
             return frame
 
         def park() -> bool:
-            # Move only: the helper sleeps ``settle`` before it captures.
+            # Move only: the helper waits before it captures.
             if not self._park(settle=False):
                 last["guard"] = (self._guard_reason, self._guard_frame)
                 return False
@@ -387,59 +337,44 @@ class TradeRunner:
             observed.append(state)
             return state == "checked"
 
-        settle = CHECKBOX_CLICK_SETTLE_S
         box = checkbox_rect("own", "items")
-        aim_attempts: list[tuple[str, bool | None]] = []
-        if self.aimer is not None:
-            aimer = self.aimer
 
-            def aim_capture() -> Image | None:
-                frame = self._aim_capture()
-                if frame is not None:
-                    last["frame"] = frame
-                return frame
+        def aim_capture() -> Image | None:
+            frame = self._aim_capture()
+            if frame is not None:
+                last["frame"] = frame
+            return frame
 
-            def aim_move(px: int, py: int) -> bool:
-                if not self._aim_move(px, py):
-                    last["guard"] = (self._guard_reason, self._guard_frame)
-                    return False
-                return True
+        def aim_move(px: int, py: int) -> bool:
+            if not self._aim_move(px, py):
+                last["guard"] = (self._guard_reason, self._guard_frame)
+                return False
+            return True
 
-            def aim_press() -> bool:
-                if not self._aim_press():
-                    last["guard"] = (self._guard_reason, self._guard_frame)
-                    return False
-                return True
+        def aim_press() -> bool:
+            if not self._aim_press():
+                last["guard"] = (self._guard_reason, self._guard_frame)
+                return False
+            return True
 
-            def aim() -> str:
-                return aimer.aim_press(self.game, box, capture=aim_capture, move=aim_move,
-                                       press=aim_press).outcome
+        def aim() -> str:
+            return aimer.aim_press(self.game, box, capture=aim_capture, move=aim_move,
+                                   press=aim_press).outcome
 
-            def record_aim(outcome: str, hit: bool | None) -> None:
-                aim_attempts.append((outcome, hit))
-                aimer.log("己方确认框", hit)
+        def record_aim(outcome: str, hit: bool | None) -> None:
+            aim_attempts.append((outcome, hit))
+            aimer.log("己方确认框", hit)
 
-            ticked = click_verified(self.game, *box.center(), verify=verify, settle=settle,
-                                    clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture,
-                                    park=park, move=aim_move, precheck=precheck, aim=aim,
-                                    record_aim=record_aim)
-        else:
-            ticked = click_verified(self.game, *box.center(), verify=verify,
-                                    settle=settle, clock=self.clock, radius=CHECKBOX_SEARCH_RADIUS,
-                                    tries=CHECKBOX_CLICK_ATTEMPTS, step=CHECKBOX_SEARCH_STEP,
-                                    initial_offset=CHECKBOX_CLICK_INITIAL_OFFSET,
-                                    click=click, click_alt=click_alt, capture=capture,
-                                    park=park, move=move, precheck=precheck,
-                                    record=lambda offset, hit, method: attempts.append(
-                                        (offset, hit, method)))
-        if ticked:
+        if click_verified(*box.center(), verify=verify, settle=CHECKBOX_CLICK_SETTLE_S,
+                          clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture, park=park,
+                          move=aim_move, precheck=precheck, aim=aim, record_aim=record_aim):
             return None
         guard = last["guard"]
         if guard is not None:
             reason, frame = guard  # type: ignore[misc]
             return self._input_failure(reading, reason=reason, frame=frame)
         frame = last["frame"]
-        if frame is None:  # pragma: no cover - every sent click captures before it can finish
+        if frame is None:  # pragma: no cover - every sent press captures before it can finish
             return self._input_failure(reading)
         if all_cursor_lost(aim_attempts):
             # The sprite was never found: aimed clicking cannot work at all, so stop the whole run
@@ -455,148 +390,23 @@ class TradeRunner:
             return failed
         path = self._save_diag_frame(frame, "checkbox-mismatch")  # type: ignore[arg-type]
         detail = self._diag_detail("勾选状态", observed, (), path)
-        tried = describe_aim_attempts(aim_attempts) if self.aimer is not None else self._offset_detail(attempts)
-        detail = f"{detail}，{tried}"
+        detail = f"{detail}，{describe_aim_attempts(aim_attempts)}"
         return self._finish("rejected", ("CHECKBOX_NOT_CHECKED", detail), None, reading)
 
-    def _offset_detail(self, attempts: list[tuple[tuple[int, int], bool | None, str]]) -> str:
-        """Chinese diagnosis of the attempts tried and the game's last cursor offset.
-
-        ``attempts`` is ``(offset, hit, method)`` per click: ``hit`` False on a miss, True on a hit,
-        None for a 交易 click that was sent but cannot be verified directly; ``method`` is the input
-        channel used ("SendInput" or "SetCursorPos").  The count and the compact method+offset list
-        make an exhausted budget explicit.  The game's ``last_click_offset`` (the residual between
-        the requested and the effective pointer, set by ``LiveGame``) is appended when the game
-        exposes it.
-        """
-        parts = [describe_attempts(attempts)]
-        residual = getattr(self.game, "last_click_offset", None)
-        parts.append(f"最后光标偏移：{residual if residual is not None else '未知'}")
-        return "，".join(parts)
-
     def _finalize(self, total: int, reading: TradeReading) -> TradeOutcome:
-        """Auto mode: wait until 交易 is enabled, click it, and wait out the counterparty.
+        """Auto mode: wait until 交易 is enabled, press it with the cursor tip, and wait out the counterparty.
 
-        The button is grey until both sides have confirmed; clicking it then does nothing.  Polling its
-        exact state before every click (and never clicking while it is grey/unknown) prevents the
-        "click did not land" failures operators saw.
-
-        A click is not retried blindly.  After each click the window is polled for ``step_timeout_s``:
-        only if it is still open *and* the button still reads ``enabled`` (nothing changed, so the
-        click was probably swallowed) does the next spiral offset get a click.  If the button changed
-        state (e.g. it greys out when our confirmation registers), the trade is simply waiting for the
-        other side, so no more clicks are sent.  After the last contemplated click the window is given
-        the full ``finalize_timeout_s`` to close (a slow counterparty is legitimate), polling every
-        ``settle_s`` and honouring the stop event and the game window.  Only when that final wait times
-        out does the existing timeout/cancel path run.  Offsets come from the same radius-12 4 px
-        spiral (the remembered ``click_bias`` first), and a spiral offset is never within 12 px of the
-        取消 button's centre.  Every attempt gets fresh pointer travel (park, dwell, move onto the
-        button) so the click is more likely to register, and after every click the pointer is parked
-        before the captures that read the button's state, so a pointer resting on it cannot make the
-        state read ``unknown``.
+        The button is grey until both sides have confirmed; pressing it then does nothing.  Polling
+        its exact state before every press (and never aiming at it while grey/unknown) prevents the
+        "press did not land" failures operators saw.
         """
         not_ready = self._wait_trade_button_enabled(reading)
         if not_ready is not None:
             return not_ready
-        if self.aimer is not None:
-            return self._finalize_aimed(total, reading)
+        return self._press_trade_button(total, reading)
 
-        centre_x, centre_y = trade_button_rect().center()
-        cancel_centre = cancel_button_rect().center()
-        bias = learned_bias(self.game)
-        points: list[tuple[int, int]] = []
-        offsets: list[tuple[int, int]] = []
-        for dx, dy in ordered_offsets(CLICK_SEARCH_RADIUS, CLICK_SPIRAL_STEP, bias):
-            point = (centre_x + dx, centre_y + dy)
-            if within_radius(point, cancel_centre, CANCEL_FORBIDDEN_RADIUS):
-                continue
-            points.append(point)
-            offsets.append((dx, dy))
-            if len(points) >= TRADE_BUTTON_CLICK_ATTEMPTS:
-                break
-
-        last: dict[str, object] = {"frame": None, "outcome": None}
-        clicked_offsets: list[tuple[int, int]] = []
-
-        def capture() -> Image:
-            frame = self._capture()
-            last["frame"] = frame
-            return frame
-
-        def poll(deadline: float) -> str:
-            """Poll until the window closes, stop/window loss, or ``deadline``; returns a status."""
-            while True:
-                if self.stop.is_set():
-                    last["outcome"] = self._finish("aborted", ("STOPPED",), None, reading)
-                    return "stop"
-                if not self.game.window_ok():
-                    last["outcome"] = self._finish("aborted", ("WINDOW_LOST",), None, reading)
-                    return "stop"
-                frame = capture()
-                if not trade_window_present(frame):
-                    last["outcome"] = self._finish("completed", (), total, reading)
-                    return "closed"
-                if self.clock.now() >= deadline:
-                    return "timeout"
-                self.clock.sleep(self._poll())
-
-        def after_final_timeout() -> TradeOutcome:
-            # Re-capture before deciding: still a trade window -> guarded 取消; unknown screen -> stop.
-            return self._after_finalize_timeout(
-                self._capture(), total, reading,
-                detail=self._offset_detail([(o, None, METHOD_SENDINPUT) for o in clicked_offsets]))
-
-        for index, ((px, py), offset) in enumerate(zip(points, offsets)):
-            # Fresh pointer travel: park on open ground, dwell, then move onto the button.  The
-            # parked capture proves the button is still enabled; the pointer is off it, so its
-            # state is readable.
-            if not self._park(settle=False):
-                return self._input_failure(reading)
-            self.clock.sleep(TRAVEL_S)
-            reason, frame = self._input_problem()
-            self._guard_reason, self._guard_frame = reason, frame
-            if reason is not None:
-                return self._input_failure(reading, reason=reason, frame=frame)
-            if trade_button_state(frame) != "enabled":
-                # The button turned grey/unknown (popup, redraw, other side changed): never click.
-                last["frame"] = frame
-                return self._after_finalize_timeout(frame, total, reading)
-            self.game.move_to(px, py)
-            self.clock.sleep(self.cfg.settle_s)
-            self.game.click(px, py)
-            clicked_offsets.append(offset)
-            clicked_at = self.clock.now()
-            self.clock.sleep(self.cfg.settle_s)
-            # The pointer now rests on the button; park before the captures that read its state, so
-            # the game's drawn pointer cannot turn "enabled" into "unknown".  A closed window needs
-            # no park (and the guard then refuses one), so this is a no-op on success.
-            self._park_if_window_present()
-            status = poll(clicked_at + self.cfg.step_timeout_s)
-            if status != "timeout":
-                if status == "closed":
-                    remember_bias(self.game, offset)
-                return last["outcome"]  # type: ignore[return-value]
-            still_enabled = (last["frame"] is not None
-                             and trade_button_state(last["frame"]) == "enabled")  # type: ignore[arg-type]
-            button_changed = (last["frame"] is not None
-                              and trade_button_state(last["frame"]) == "disabled")  # type: ignore[arg-type]
-            if button_changed:
-                # The button greyed out: our click registered, so its offset is the working one.
-                remember_bias(self.game, offset)
-            if index + 1 < len(points) and still_enabled:
-                continue  # "nothing changed": the click was swallowed, try the next offset
-            # Either this was the last contemplated click, or the button changed (slow opponent):
-            # give the window the full finalize timeout before the timeout/cancel path.
-            status = poll(clicked_at + self.cfg.finalize_timeout_s)
-            if status != "timeout":
-                if status == "closed":
-                    remember_bias(self.game, offset)
-                return last["outcome"]  # type: ignore[return-value]
-            return after_final_timeout()
-        return after_final_timeout()
-
-    def _finalize_aimed(self, total: int, reading: TradeReading) -> TradeOutcome:
-        """The aimed ``_finalize``: the same decisions, but 交易 is pressed with the cursor tip.
+    def _press_trade_button(self, total: int, reading: TradeReading) -> TradeOutcome:
+        """Press 交易 with the game's cursor tip and wait for the window to close.
 
         At most ``AIM_CLICK_ATTEMPTS`` attempts; an aim failure counts as one.  Every attempt walks
         from open ground onto the button, re-proves from the parked capture that the button is
@@ -609,7 +419,6 @@ class TradeRunner:
         24 px away from 交易, so a tip kept inside 交易 can never reach it.
         """
         aimer = self.aimer
-        assert aimer is not None
         button = trade_button_rect()
         attempts: list[tuple[str, bool | None]] = []
 
@@ -806,14 +615,12 @@ class TradeRunner:
 
         Aimed clicking runs this guard on every measurement, move and press (10-20 times a click),
         so one transiently black or half-drawn grab would otherwise end an otherwise good click.
-        With an aimer an apparently absent window or unrecognisable view is therefore sampled again
+        An apparently absent window or unrecognisable view is therefore sampled again
         (``TRADE_WINDOW_SAMPLES`` in all, ``settle_s`` apart, like the reader's double-check);
         only a problem that persists through every sample refuses.  A stop or a lost game window
-        refuses at once, and the legacy path (no aimer) takes exactly one sample as before.
+        refuses at once.
         """
         reason, frame = self._input_problem_once()
-        if self.aimer is None:
-            return reason, frame
         for _ in range(TRADE_WINDOW_SAMPLES - 1):
             if reason not in ("NO_WINDOW", "UNKNOWN_SCREEN"):
                 break
@@ -853,38 +660,23 @@ class TradeRunner:
 
         The amount was just typed into the edit box, which keeps focus; the game may then treat the
         first click elsewhere as "leave the edit box" and throw it away, so the confirm box never
-        toggles.  One guarded SendInput click on the neutral, non-interactive dialog spot clears the
-        focus.  It is sent exactly once and is not part of the checkbox search: a refused guard
-        fails closed with the reason recorded for the caller.
+        toggles.  One aimed press on the neutral, non-interactive strip of the dialog clears the
+        focus.  It is tried once and is not part of the checkbox search: a refused guard fails
+        closed with the reason recorded for the caller.
         """
         reason, frame = self._input_problem()
         self._guard_reason, self._guard_frame = reason, frame
         if reason is not None:
             return False
-        if self.aimer is not None:
-            # Aimed: one try at the neutral strip, best effort.  Leaving the edit box is only a
-            # precaution (the confirm box's own verified clicks retry a swallowed one), so a tip
-            # that cannot be aimed there skips the step; only a guard refusal fails closed.
-            outcome = self._aimed_click(neutral_rect(), "中性点失焦", attempts=1)
-            if outcome == OUTCOME_REFUSED:
-                return False
-            if outcome == OUTCOME_PRESSED:
-                self.clock.sleep(NEUTRAL_CLICK_SETTLE_S)
-            return self._park()
-        self.game.click(*neutral_point())
-        self.clock.sleep(NEUTRAL_CLICK_SETTLE_S)
-        return self._park()
-
-    def _click(self, rect: Rect) -> bool:
-        if self.aimer is not None:
-            return self._click_aimed(rect)
-        reason, frame = self._input_problem()
-        self._guard_reason, self._guard_frame = reason, frame
-        if reason is not None:
+        # One try at the neutral strip, best effort.  Leaving the edit box is only a precaution (the
+        # confirm box's own verified clicks retry a swallowed one), so a tip that cannot be aimed
+        # there skips the step; only a guard refusal fails closed.
+        outcome = self._aimed_click(neutral_rect(), "中性点失焦", attempts=1)
+        if outcome == OUTCOME_REFUSED:
             return False
-        self.game.click(*rect.center())
-        self.clock.sleep(self.cfg.settle_s)
-        return True
+        if outcome == OUTCOME_PRESSED:
+            self.clock.sleep(NEUTRAL_CLICK_SETTLE_S)
+        return self._park()
 
     # ---- aimed clicks ---------------------------------------------------------------------------------------
     def _aim_guard(self) -> bool:
@@ -907,7 +699,6 @@ class TradeRunner:
     def _aim_press(self) -> bool:
         if not self._aim_guard():
             return False
-        assert self.aimer is not None
         return self.aimer.press_in_place(self.game)
 
     def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS,
@@ -921,7 +712,6 @@ class TradeRunner:
         ``log_dir/diag`` as ``aim-fail-*.png``.  ``text_field`` is for the own silver box, where the
         live game draws an I-beam instead of its arrow (``Aimer.aim_press``).
         """
-        assert self.aimer is not None
         failures: list[tuple[str, bool | None]] = []
         for _ in range(attempts):
             if not self._park(settle=False):
@@ -944,7 +734,8 @@ class TradeRunner:
             self._save_diag_frame(self._last_frame, "aim-fail")
         return "AIM_CURSOR_LOST" if all_cursor_lost(failures) else "AIM_FAILED"
 
-    def _click_aimed(self, rect: Rect) -> bool:
+    def _click(self, rect: Rect) -> bool:
+        """Press ``rect`` once with the cursor tip, unverified (the silver box, the cancel button)."""
         outcome = self._aimed_click(rect, _AIM_CONTROL_NAMES.get(rect, "控件"),
                                     text_field=rect == silver_rect("own"))
         if outcome == OUTCOME_PRESSED:

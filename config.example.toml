@@ -25,11 +25,6 @@ foreground_wait_s = 10
 # 全局停止热键：任何时候按下都会立即停止所有自动操作。
 stop_hotkey = "ctrl+alt+f12"
 
-# 瞄准点击：游戏自己画了一个鼠标光标，它的尖端和系统指针相差 10～20 像素，而游戏按尖端判定点击。
-# 打开后，每次点击前程序先在画面里找到光标尖端并把它对准控件。默认关闭；
-# 先在管理员终端运行 python tools/aim_check.py，全部通过后再改成 true。
-# aim_clicks = false
-
 # 数据目录（模板库和 price.csv）与日志目录。
 data_dir = "data"
 log_dir = "logs"

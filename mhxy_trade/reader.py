@@ -26,8 +26,7 @@ from typing import NoReturn
 import numpy as np
 
 from .aiming import AIM_CLICK_ATTEMPTS, Aimer, all_cursor_lost, describe_aim_attempts
-from .clicking import (FINE_SPIRAL_STEP, RETRY_SETTLE_S, SEARCH_RADIUS, VIEW_CLICK_ATTEMPTS,
-                       click_verified, describe_attempts)
+from .clicking import RETRY_SETTLE_S, click_verified
 from .config import Config
 from .digits import read_number
 from .imaging import save_png
@@ -54,23 +53,12 @@ class AimCursorLost(ReadError):
     """
 
 
-# A synthetic click can be swallowed (the window was just activated, or the human moved the mouse at
-# the same instant) and the game keeps its effective pointer offset from the desktop cursor, so a
-# view-tab switch is searched with the shared verified-click helper: up to ``VIEW_CLICK_ATTEMPTS``
-# clicks on a fine 2 px spiral out to 12 px, trying the remembered click offset first and alternating
-# SendInput and SetCursorPos between attempts.  Every attempt starts with a fresh park -> tab travel.
-# ``RETRY_SETTLE_S`` keeps the burst tight; the game drops individual clicks randomly, so the budget
-# matches what live runs need (the same tab click has needed one try in one run and ~20 in another).
-VIEW_SWITCH_TRIES = VIEW_CLICK_ATTEMPTS
 # The game paints the whole dialog as a solid black rectangle while it redraws (observed on a view
 # switch).  An absent window is therefore sampled this many times, ``settle_s`` apart, before the
 # read is abandoned: the first frame that shows the window wins.
 TRADE_WINDOW_SAMPLES = 4
 _PLAUSIBLE_SHARE = 0.95
 _VIEW_LABELS = {"items": "物品", "summons": "召唤兽"}
-# Live evidence: the first click on the "召唤兽" tab lands up-left of the requested point, so it is
-# compensated 1 px down-right.  The "物品" tab is accurate and always passes no initial offset.
-SUMMONS_CLICK_INITIAL_OFFSET = (1, 1)
 
 
 def is_plausible_frame(frame: Image) -> bool:
@@ -87,8 +75,7 @@ def is_plausible_frame(frame: Image) -> bool:
 
 class TradeReader:
     def __init__(self, game: Game, store: TemplateStore, book: PriceBook, cfg: Config,
-                 clock: Clock, stop: threading.Event | None = None,
-                 aimer: Aimer | None = None) -> None:
+                 clock: Clock, stop: threading.Event | None = None, *, aimer: Aimer) -> None:
         self.game = game
         self.store = store
         self.book = book
@@ -97,8 +84,7 @@ class TradeReader:
         # The global stop hotkey must stop the reader too ("随时立即停止"): every mouse move/click
         # and every hover/poll loop checks it and abandons the read with ReadError.
         self.stop = stop
-        # With an aimer the view tabs are clicked by steering the game's cursor tip onto them
-        # (mhxy_trade.aiming); without one the legacy spiral search runs exactly as before.
+        # The view tabs are clicked by steering the game's cursor tip onto them (mhxy_trade.aiming).
         self.aimer = aimer
 
     def read(self) -> TradeReading:
@@ -202,54 +188,6 @@ class TradeReader:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
     def _switch_view(self, target: View) -> Image:
-        """Click ``target``'s tab until a settled capture shows that view (up to 12 attempts).
-
-        A single trusted click is not enough: the game randomly swallows synthetic clicks after the
-        window is activated, and its effective pointer can sit a few pixels off the requested point.
-        Each attempt goes through ``click_verified``, which parks the game's pointer on open ground,
-        dwells, moves onto the tab, clicks, parks again and only then captures to require
-        ``detect_view == target``.  Up to ``VIEW_SWITCH_TRIES`` attempts walk the fine 2 px spiral
-        (radius 12 px); the last offset that worked is tried first and the input channel alternates
-        between SendInput and SetCursorPos.  The "召唤兽" tab's first attempt is shifted by
-        ``SUMMONS_CLICK_INITIAL_OFFSET`` because live first clicks land up-left; "物品" is accurate
-        and passes no initial offset.  Every click, move and park goes through ``_guard_input``,
-        so the fresh-presence guard, the stop hotkey and ``window_ok()`` apply to all of them; the
-        capture after each click proves the switch before anything is read from it.
-        """
-        if self.aimer is not None:
-            return self._switch_view_aimed(target)
-        point = tab_rect(target).center()
-        verified: list[Image] = []
-        attempts: list[tuple[tuple[int, int], bool, str]] = []
-
-        def matches(frame: Image) -> bool:
-            try:
-                view = detect_view(frame)
-            except ValueError:
-                # An unrecognizable verification frame is "not the target" (it is retried); the
-                # trade window itself was already confirmed by the capturing guard.
-                return False
-            if view == target:
-                verified.append(frame)
-                return True
-            return False
-
-        if click_verified(self.game, *point, verify=matches, settle=RETRY_SETTLE_S,
-                          clock=self.clock, radius=SEARCH_RADIUS, tries=VIEW_SWITCH_TRIES,
-                          step=FINE_SPIRAL_STEP,
-                          initial_offset=(SUMMONS_CLICK_INITIAL_OFFSET
-                                          if target == "summons" else None),
-                          click=self._click_guarded, click_alt=self._click_alt_guarded,
-                          capture=self._capture_confirmed,
-                          park=self._park_move, move=self._move_guarded,
-                          record=lambda offset, hit, method: attempts.append(
-                              (offset, hit, method))):
-            return verified[-1]
-        label = _VIEW_LABELS[target]
-        raise ReadError(f"连续 {VIEW_SWITCH_TRIES} 次点击“{label}”后，交易窗口仍未切换到{label}视图；"
-                        f"{describe_attempts(attempts)}")
-
-    def _switch_view_aimed(self, target: View) -> Image:
         """Switch to ``target`` by aiming the game's cursor tip at its tab (``AIM_CLICK_ATTEMPTS`` tries).
 
         Every attempt (``click_verified`` in aimed mode) parks, walks onto the tab, aims and presses
@@ -264,7 +202,6 @@ class TradeReader:
         attempts: list[tuple[str, bool | None]] = []
         last: dict[str, Image | None] = {"frame": None}
         aimer = self.aimer
-        assert aimer is not None
 
         def capture() -> Image:
             frame = self._capture_confirmed()
@@ -289,7 +226,7 @@ class TradeReader:
             attempts.append((outcome, hit))
             aimer.log(f"视图标签：{label}", hit)
 
-        if click_verified(self.game, *rect.center(), verify=matches, settle=RETRY_SETTLE_S,
+        if click_verified(*rect.center(), verify=matches, settle=RETRY_SETTLE_S,
                           clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture,
                           park=self._park_move, move=self._move_path_guarded, aim=aim,
                           record_aim=record):
@@ -327,20 +264,6 @@ class TradeReader:
         self.clock.sleep(self.cfg.settle_s)
         self._require_window()
 
-    def _click_guarded(self, x: int, y: int) -> bool:
-        """One click through the full input guard, without settling (the caller settles)."""
-        self._guard_input()
-        self.game.click(x, y)
-        self._require_window()
-        return True
-
-    def _click_alt_guarded(self, x: int, y: int) -> bool:
-        """One SetCursorPos + mouse_event click through the same input guard."""
-        self._guard_input()
-        self.game.click_alt(x, y)
-        self._require_window()
-        return True
-
     def _park_move(self) -> bool:
         """Move to the safe park point through the input guard (no settle; the helper settles).
 
@@ -351,17 +274,6 @@ class TradeReader:
         """
         self._guard_input()
         self.game.move_to(*park_point())
-        self._require_window()
-        return True
-
-    def _move_guarded(self, x: int, y: int) -> bool:
-        """Move onto ``(x, y)`` through the input guard (no settle; the helper settles).
-
-        This gives every tab click real pointer travel from the park point, so the game sees a fresh
-        hover instead of a burst of clicks at one position.  A refused guard raises ``ReadError``.
-        """
-        self._guard_input()
-        self.game.move_to(x, y)
         self._require_window()
         return True
 

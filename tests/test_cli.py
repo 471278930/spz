@@ -274,8 +274,9 @@ def _attach_stop(game):
     return make
 
 
-def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
-    base = ScriptedGame()
+def test_run_waits_for_the_foreground_window_then_starts(tmp_path, fixture_frame):
+    base = ScriptedGame(cursor_world=CursorWorld(offsets=[(14, -6)]))
+    base.set_view_frames(items=fixture_frame(1))
     game = _ForegroundAfter(base, ready_after=2)
     clock = FakeClock()
     out = io.StringIO()
@@ -285,9 +286,10 @@ def test_run_waits_for_the_foreground_window_then_starts(tmp_path):
     text = out.getvalue()
     assert rc == 0
     assert game.polls == 3               # waited through two not-ready polls, then ran
-    assert clock.now() == pytest.approx(0.4)
     assert text.count("请在 10 秒内点击游戏窗口，让游戏位于最前；程序会在游戏窗口位于最前时继续。") == 1
-    assert base.actions == []            # no input while the game was not in front
+    # No input while the game was not in front: the only move is the aim self-check's park, after it.
+    assert base.actions == [("move", *park_point())]
+    assert base.press_points == []
     assert "等待交易窗口出现" in text    # the run says what it is waiting for once it is ready
 
 
@@ -306,62 +308,50 @@ def test_run_aborts_without_input_when_foreground_never_arrives(tmp_path):
     assert base.actions == []
 
 
-# ---- aimed clicks: the startup self-check ---------------------------------------------------------------------
-def _aim_cfg(tmp_path, enabled=True):
-    path = complete_cfg(tmp_path)
-    if enabled:
-        path.write_text(path.read_text(encoding="utf-8") + "aim_clicks = true\n", encoding="utf-8")
-    return path
-
-
+# ---- the aimed run: the startup self-check ---------------------------------------------------------------------
 def _aim_game(fixture_frame, world):
     game = ScriptedGame(cursor_world=world)
     game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
     return _ForegroundAfter(game, ready_after=0), game
 
 
-def _run_aimed(tmp_path, wrapper):
+def _run_aimed(tmp_path, wrapper, extra=""):
+    path = complete_cfg(tmp_path)
+    if extra:
+        path.write_text(path.read_text(encoding="utf-8") + extra, encoding="utf-8")
     out = io.StringIO()
     with redirect_stdout(out):
-        rc = main(["run", "--config", str(_aim_cfg(tmp_path))],
+        rc = main(["run", "--config", str(path)],
                   game_factory=lambda: wrapper, hotkey_factory=_attach_stop(wrapper), clock=FakeClock())
     return rc, out.getvalue()
 
 
-def test_run_with_aim_clicks_prints_the_offset_and_starts(tmp_path, fixture_frame):
+def test_run_prints_the_cursor_offset_and_starts(tmp_path, fixture_frame):
     wrapper, game = _aim_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
     rc, text = _run_aimed(tmp_path, wrapper)
     assert rc == 0
-    assert "光标尖端相对系统指针偏移 (14,-6)；瞄准点击已启用。" in text
+    assert "光标尖端相对系统指针偏移 (14,-6)；瞄准点击已就绪。" in text
     assert "运行已停止。" in text
 
 
-def test_run_with_aim_clicks_exits_2_when_the_cursor_is_not_found(tmp_path, fixture_frame):
+def test_run_exits_2_without_pressing_when_the_cursor_is_not_found(tmp_path, fixture_frame):
     wrapper, game = _aim_game(fixture_frame, CursorWorld(sprite_visible=False))
     rc, text = _run_aimed(tmp_path, wrapper)
     assert rc == 2 and "找不到游戏光标" in text
-    assert not any(a[0] in ("click", "press") for a in game.actions)
+    assert game.press_points == [] and not any(a[0] == "press" for a in game.actions)
 
 
-def test_run_with_aim_clicks_exits_2_for_a_game_that_cannot_aim(tmp_path, fixture_frame):
-    game = ScriptedGame()
-    game.set_view_frames(items=fixture_frame(1), summons=fixture_frame(6))
-    wrapper = _ForegroundAfter(game, ready_after=0)
-    rc, text = _run_aimed(tmp_path, wrapper)
-    assert rc == 2 and "瞄准点击" in text
-    assert game.actions == []
+def test_a_leftover_aim_clicks_true_in_the_config_is_accepted(tmp_path, fixture_frame):
+    wrapper, game = _aim_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
+    rc, text = _run_aimed(tmp_path, wrapper, extra="aim_clicks = true\n")
+    assert rc == 0 and "瞄准点击已就绪" in text
 
 
-def test_run_without_aim_clicks_never_looks_for_the_cursor(tmp_path, fixture_frame):
-    # The default: no self-check, no aimer -- not even a move before the run starts.
-    game = ScriptedGame()
-    wrapper = _ForegroundAfter(game, ready_after=0)
-    out = io.StringIO()
-    with redirect_stdout(out):
-        rc = main(["run", "--config", str(_aim_cfg(tmp_path, enabled=False))],
-                  game_factory=lambda: wrapper, hotkey_factory=_attach_stop(wrapper), clock=FakeClock())
-    assert rc == 0 and "瞄准" not in out.getvalue()
-    assert game.actions == []
+def test_aim_clicks_false_in_the_config_is_refused_before_the_game_is_touched(tmp_path, fixture_frame):
+    wrapper, game = _aim_game(fixture_frame, CursorWorld(offsets=[(14, -6)]))
+    rc, text = _run_aimed(tmp_path, wrapper, extra="aim_clicks = false\n")
+    assert rc == 2 and "aim_clicks" in text and "删除" in text
+    assert game.calls == []
 
 
 # ---- per-trade console summary -----------------------------------------------------------------------------
@@ -438,7 +428,7 @@ def test_run_prints_one_summary_line_and_still_writes_the_log(
         tmp_path, fixture_frame, monkeypatch):
     cfg = _one_item_cfg(tmp_path, fixture_frame)
     items, summons = trade_frames(fixture_frame)
-    game = ScriptedGame()
+    game = ScriptedGame(cursor_world=CursorWorld(offsets=[(14, -6)]))
     game.set_view_frames(items=items, summons=summons)
     # Stop after the single trade's pass so the test does not spin waiting for another window.
     monkeypatch.setattr(cli_module.TradeRunner, "run_forever", lambda self: self.run_once())
@@ -492,7 +482,8 @@ def test_cli_enroll_digits_silver_clears_and_types_the_value(tmp_path, fixture_f
     cfg = cfg_with_table(tmp_path)
     frame = fixture_frame(4)
     one, zero = segment_glyphs(crop_silver(frame, "own"))[:2]
-    game = ScriptedGame(silver_glyphs={"1": one, "0": zero})
+    game = ScriptedGame(silver_glyphs={"1": one, "0": zero},
+                        cursor_world=CursorWorld(offsets=[(14, -6)], ibeam_over_text=True))
     game.set_view_frames(items=frame)
     game.set_own_silver("11")            # a value the operator left in the box before enrolling
 
@@ -501,12 +492,13 @@ def test_cli_enroll_digits_silver_clears_and_types_the_value(tmp_path, fixture_f
 
     assert rc == 0 and "已自动清空并输入" in out
     rect = silver_rect("own")
-    assert game.actions == [
-        ("click", rect.x + rect.w - 6, rect.y + rect.h // 2),
-        ("backspaces", 16),
-        ("type", "100"),
-        ("move", *park_point()),
-    ]
+    # One aimed press into the right half of the box (where the caret lands behind the old text), and
+    # only then the clearing, the typing and the park.
+    assert len(game.press_points) == 1
+    px, py = game.press_points[0]
+    assert rect.x + rect.w // 2 <= px < rect.x + rect.w and rect.y <= py < rect.y + rect.h
+    assert game.actions[-3:] == [("backspaces", 16), ("type", "100"), ("move", *park_point())]
+    assert game.actions.index(("press",)) < game.actions.index(("backspaces", 16))
     assert game.own_silver_text == "100"      # the old value was cleared, not appended to
     glyphs = TemplateStore(tmp_path / "data").glyphs("silver")
     assert set(glyphs) == {"1", "0"}
@@ -537,7 +529,8 @@ def test_cli_enroll_digits_rejects_bad_text_before_any_input(tmp_path, fixture_f
 def test_cli_enroll_digits_silver_failure_saves_a_diagnostic(tmp_path, fixture_frame):
     cfg = cfg_with_table(tmp_path)
     oversized = np.full((13, 16, 3), 255, np.uint8)   # taller and wider than one digit
-    game = ScriptedGame(silver_glyphs={"5": oversized})
+    game = ScriptedGame(silver_glyphs={"5": oversized},
+                        cursor_world=CursorWorld(offsets=[(14, -6)], ibeam_over_text=True))
     game.set_view_frames(items=fixture_frame(1))
 
     rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
@@ -741,3 +734,32 @@ def test_reason_translations_cover_the_aim_reasons():
     from mhxy_trade.cli import _REASON_ZH
     assert _REASON_ZH["AIM_FAILED"] == "瞄准失败"
     assert _REASON_ZH["AIM_CURSOR_LOST"] == "找不到游戏光标，已停止"
+
+
+def test_enroll_silver_types_nothing_when_the_cursor_cannot_be_found(tmp_path, fixture_frame):
+    cfg = cfg_with_table(tmp_path)
+    game = ScriptedGame(silver_glyphs={"5": np.full((8, 4, 3), 255, np.uint8)},
+                        cursor_world=CursorWorld(sprite_visible=False))
+    game.set_view_frames(items=fixture_frame(1))
+
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
+                   "--text", "5", "--box", "silver"], game=game)
+
+    assert rc == 2 and "找不到游戏光标" in out
+    assert not any(a[0] in ("press", "type", "backspaces") for a in game.actions)
+    assert TemplateStore(tmp_path / "data").glyphs("silver") == {}
+
+
+def test_enroll_silver_types_nothing_when_the_box_cannot_be_aimed(tmp_path, fixture_frame):
+    # The trade window is not on screen: the guarded aim refuses before any press, clear or typing.
+    cfg = cfg_with_table(tmp_path)
+    game = ScriptedGame(silver_glyphs={"5": np.full((8, 4, 3), 255, np.uint8)},
+                        cursor_world=CursorWorld(offsets=[(14, -6)]))
+    game.set_view_frames(items=fixture_frame(1))
+    game.close_trade_window_when(lambda g: any(c[0] == "move" and c[1:] != park_point() for c in g.calls))
+
+    rc, out = cli(["enroll", "digits", "--config", str(cfg), "--font", "silver",
+                   "--text", "5", "--box", "silver"], game=game)
+
+    assert rc == 2 and "没有输入任何内容" in out
+    assert not any(a[0] in ("press", "type", "backspaces") for a in game.actions)

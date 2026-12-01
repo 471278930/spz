@@ -59,93 +59,8 @@ def test_require_foreground_rejects_a_covered_window():
         probe.require_foreground(_ForegroundAfter(ready_after=None))
 
 
-class _TabGame:
-    """A fake game for probe.switch_view: capture() returns the current view string."""
-
-    def __init__(self, swallow: int, switched_to: str = "summons") -> None:
-        self.swallow = swallow
-        self.switched_to = switched_to
-        self.view = "items"
-        self.clicks: list[tuple[int, int]] = []
-        self.captures = 0
-
-    def click(self, x: int, y: int) -> None:
-        self.clicks.append((x, y))
-        if self.swallow > 0:
-            self.swallow -= 1
-            return
-        self.view = self.switched_to
-
-    def capture(self) -> str:
-        self.captures += 1
-        return self.view
-
-
-def _no_sleep(_seconds: float) -> None:
-    return None
-
-
-def test_switch_view_double_clicks_each_attempt():
-    game = _TabGame(swallow=1)
-    switched, frame = probe.switch_view(
-        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
-    assert switched is True
-    assert frame == "summons"
-    # The first click is swallowed, the second click of the same attempt succeeds: no warm-up.
-    assert game.clicks == [(7, 9), (7, 9)]
-    assert (1, 2) not in game.clicks
-    assert game.captures == 1
-
-
-def test_switch_view_warms_up_after_the_first_failed_attempt():
-    game = _TabGame(swallow=2)
-    switched, _ = probe.switch_view(
-        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
-    assert switched is True
-    # Both clicks of attempt 1 swallowed, one warm-up click, then attempt 2's double click.
-    assert game.clicks == [(7, 9), (7, 9), (1, 2), (7, 9), (7, 9)]
-    assert game.clicks.count((1, 2)) == 1
-    assert game.captures == 2
-
-
-def test_switch_view_gives_up_after_four_swallowed_attempts():
-    game = _TabGame(swallow=20)
-    switched, frame = probe.switch_view(
-        game, (7, 9), "summons", view_of=lambda f: f, sleep=_no_sleep, warm_up=(1, 2))
-    assert switched is False
-    assert frame == "items"
-    # Four double-clicked attempts plus exactly one warm-up; never a ninth tab click.
-    assert game.clicks == [(7, 9), (7, 9), (1, 2)] + [(7, 9)] * 6
-    assert game.clicks.count((1, 2)) == 1
-    assert game.captures == 4
-
-
-def test_probe_tools_use_the_production_click_budgets():
-    # The probes must mirror the bot, or their pass/fail tells the operator nothing about production.
-    from mhxy_trade import clicking, reader, runner
-    from tools import checkbox_probe, click_calibration
-
-    assert (checkbox_probe.ATTEMPTS, checkbox_probe.RADIUS, checkbox_probe.STEP,
-            checkbox_probe.SETTLE_S, checkbox_probe.INITIAL_OFFSET) == (
-        runner.CHECKBOX_CLICK_ATTEMPTS, runner.CHECKBOX_SEARCH_RADIUS,
-        runner.CHECKBOX_SEARCH_STEP, runner.CHECKBOX_CLICK_SETTLE_S,
-        runner.CHECKBOX_CLICK_INITIAL_OFFSET)
-    assert runner.CHECKBOX_CLICK_INITIAL_OFFSET == (1, 1)
-    assert reader.SUMMONS_CLICK_INITIAL_OFFSET == (1, 1)
-    assert click_calibration.SUMMONS_INITIAL_OFFSET == reader.SUMMONS_CLICK_INITIAL_OFFSET
-    assert click_calibration.CHECKBOX_INITIAL_OFFSET == runner.CHECKBOX_CLICK_INITIAL_OFFSET
-    assert (click_calibration.VIEW_TRIES, click_calibration.VIEW_RADIUS,
-            click_calibration.VIEW_STEP) == (
-        clicking.VIEW_CLICK_ATTEMPTS, clicking.SEARCH_RADIUS, clicking.FINE_SPIRAL_STEP)
-    assert (click_calibration.CHECKBOX_TRIES, click_calibration.CHECKBOX_RADIUS,
-            click_calibration.CHECKBOX_STEP, click_calibration.CHECKBOX_SETTLE_S) == (
-        runner.CHECKBOX_CLICK_ATTEMPTS, runner.CHECKBOX_SEARCH_RADIUS,
-        runner.CHECKBOX_SEARCH_STEP, runner.CHECKBOX_CLICK_SETTLE_S)
-
-
-@pytest.mark.parametrize("extra", [[], ["--no-click"]])
 def test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front(
-        monkeypatch, tmp_path, extra):
+        monkeypatch, tmp_path):
     fake_win = GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE))
     log = []
     monkeypatch.setattr(winapi, "find_game_windows", lambda: [fake_win])
@@ -157,15 +72,13 @@ def test_main_does_not_capture_or_report_diffs_when_window_never_comes_to_front(
                         lambda self: _record(log, "window_ok", False))
     monkeypatch.setattr(winapi, "capture_client",
                         lambda win, method: _record(log, ("capture", method), None))
-    monkeypatch.setattr(winapi.LiveGame, "click",
-                        lambda self, x, y: _record(log, ("click", x, y), None))
     reports = []
     monkeypatch.setattr(probe, "_write_report", reports.append)
 
-    rc = probe.main([*extra, "--out", str(tmp_path)])
+    rc = probe.main(["--out", str(tmp_path)])
 
     assert rc == 2                     # the same exit code as a foreground timeout elsewhere
-    assert log == ["wait"]             # exactly one initial gate wait, before any capture/input
+    assert log == ["wait"]             # exactly one initial gate wait, before any capture
     assert len(reports) == 1           # one attempt record, with the reason only
     text = "\n".join(reports[0])
     assert "未采集" in text
@@ -185,8 +98,6 @@ def test_main_aborts_when_the_window_leaves_after_the_initial_gate(monkeypatch, 
                         lambda self: _record(log, "window_ok", False))
     monkeypatch.setattr(winapi, "capture_client",
                         lambda win, method: _record(log, ("capture", method), None))
-    monkeypatch.setattr(winapi.LiveGame, "click",
-                        lambda self, x, y: _record(log, ("click", x, y), None))
     reports = []
     monkeypatch.setattr(probe, "_write_report", reports.append)
 
@@ -194,7 +105,7 @@ def test_main_aborts_when_the_window_leaves_after_the_initial_gate(monkeypatch, 
 
     assert rc == 2
     assert log == ["wait", "window_ok"]  # gate passed; the first comparison was then refused
-    assert not any(isinstance(event, tuple) for event in log)  # no capture, no click
+    assert not any(isinstance(event, tuple) for event in log)  # no capture
     text = "\n".join(reports[0])
     assert "未采集" in text
     assert "静态区域差异" not in text
@@ -217,11 +128,9 @@ def test_every_comparison_capture_is_preceded_by_a_foreground_check(monkeypatch,
         return frame.copy()
 
     monkeypatch.setattr(winapi, "capture_client", fake_capture)
-    monkeypatch.setattr(winapi.LiveGame, "click",
-                        lambda self, x, y: log.append(("click", x, y)))
     monkeypatch.setattr(probe, "_write_report", lambda lines: None)
 
-    rc = probe.main(["--no-click", "--out", str(tmp_path)])
+    rc = probe.main(["--out", str(tmp_path)])
 
     assert rc == 3  # the zero frame matches nothing; this test pins the gate order
     assert log == ["wait",
@@ -254,3 +163,11 @@ def test_main_refuses_before_capture_when_input_would_be_blocked(monkeypatch, tm
     out = capsys.readouterr().out
     assert "游戏以管理员身份运行" in out
     assert "请右键以管理员身份重新打开终端，再运行本程序" in out
+
+
+def test_the_probe_has_no_way_to_send_input():
+    # It is a capture-only gate now: no click option, and nothing in it presses or moves the mouse.
+    source = open(probe.__file__, encoding="utf-8").read()
+    assert "--no-click" not in source
+    for forbidden in (".click(", ".press(", ".move_to(", ".move_path_to(", "type_digits"):
+        assert forbidden not in source, forbidden

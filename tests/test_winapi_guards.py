@@ -17,16 +17,14 @@ def sent(monkeypatch):
 @pytest.fixture
 def game(monkeypatch):
     monkeypatch.setattr(winapi, "_client_rect_screen", lambda hwnd: Rect(0, 0, *CLIENT_SIZE))
-    # The guard tests click (5, 5) with a (0, 0) client origin; report the cursor already there so
-    # the warp compensation is a no-op unless a test overrides this.
+    # The guard tests act at (5, 5) with a (0, 0) client origin; report the cursor already there.
     monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
     return LiveGame(GameWindow(1, "t", "c", 2, Rect(0, 0, *CLIENT_SIZE)), "grab")
 
 
 @pytest.mark.parametrize("action", [
     lambda g: g.move_to(5, 5),
-    lambda g: g.click(5, 5),
-    lambda g: g.click_alt(5, 5),
+    lambda g: g.move_path_to(5, 5),
     lambda g: g.press(),
     lambda g: g.type_digits("123"),
     lambda g: g.press_backspaces(3),
@@ -70,69 +68,6 @@ def test_press_backspaces_refuses_a_negative_count(monkeypatch, sent, game):
     with pytest.raises(ValueError):
         game.press_backspaces(-1)
     assert sent == []
-
-
-def test_click_aborts_between_move_and_mouse_down(monkeypatch, sent, game):
-    # The window leaves the foreground after the travel, before the button-down: the interpolated
-    # path may have been sent, but never a down/up pair.
-    answers = iter([True, False])
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    with pytest.raises(GameWindowNotReady):
-        game.click(5, 5)
-    assert len(sent) >= 6  # the interpolated pointer path only
-    assert all(not (i.mi.dwFlags & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP))
-               for (i,) in sent)
-
-
-def test_click_releases_button_when_window_lost_between_down_and_up(monkeypatch, sent, game):
-    # The button was pressed, then the window left the foreground: it must be released (fail closed)
-    # and the click reported as refused.
-    answers = iter([True, True, False])
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    with pytest.raises(GameWindowNotReady) as excinfo:
-        game.click(5, 5)
-    assert "离开了最前" in str(excinfo.value) and "未再发送任何输入" in str(excinfo.value)
-    downs = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTDOWN]
-    ups = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP]
-    assert len(downs) == len(ups) == 1
-    assert sent[-1][0].mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP  # released first, then failed closed
-
-
-def test_click_alt_moves_with_a_tuple_then_presses_and_releases(monkeypatch, game):
-    # SetCursorPos (pywin32 takes one tuple) walks the path, then mouse_event down/up.
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    calls = []
-    monkeypatch.setattr(winapi.win32api, "SetCursorPos", lambda pos: calls.append(("set", pos)) or 1)
-    monkeypatch.setattr(winapi.win32api, "mouse_event",
-                        lambda flag, dx, dy, data, extra: calls.append(("mouse", flag)))
-    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
-    game.click_alt(5, 5)
-    sets = [call[1] for call in calls if call[0] == "set"]
-    assert len(sets) >= 6            # an interpolated path, not a single jump
-    assert all(isinstance(point, tuple) and len(point) == 2 for point in sets)
-    assert sets[-1] == (5, 5)        # the final point is exactly the target
-    assert [call[1] for call in calls if call[0] == "mouse"] == [
-        winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
-    assert game.last_click_offset == (0, 0)
-
-
-def test_click_alt_releases_the_button_when_the_window_leaves_between_down_and_up(monkeypatch, game):
-    answers = iter([True, True, False])  # ready, ready again before the down, then lost
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    calls = []
-    monkeypatch.setattr(winapi.win32api, "SetCursorPos", lambda pos: calls.append(("set", pos)) or 1)
-    monkeypatch.setattr(winapi.win32api, "mouse_event",
-                        lambda flag, dx, dy, data, extra: calls.append(("mouse", flag)))
-    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (5, 5))
-    with pytest.raises(GameWindowNotReady) as excinfo:
-        game.click_alt(5, 5)
-    assert "左键已松开" in str(excinfo.value)
-    assert [call[1] for call in calls if call[0] == "mouse"] == [
-        winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
 
 
 def test_pointer_client_subtracts_the_client_origin(monkeypatch, game):
@@ -195,46 +130,6 @@ def test_client_rect_api_failure_raises(monkeypatch):
     assert str(excinfo.value) == "无法读取游戏窗口的客户区位置"
 
 
-def test_click_compensates_for_an_additive_cursor_warp(monkeypatch, sent, game):
-    # The game warps every commanded point by +(3, 2).  The paced path's final point is the target,
-    # so the read-back is off by the warp; a pre-compensated move then lands on the target and the
-    # button goes down there.
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    state = {"cursor": (0, 0), "commands": []}
-
-    def fake_abs_move_screen(self, sx, sy):
-        state["commands"].append((sx, sy))
-        state["cursor"] = (sx + 3, sy + 2)  # additive warp
-        return winapi._mouse(0)
-
-    monkeypatch.setattr(LiveGame, "_abs_move_screen", fake_abs_move_screen)
-    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: state["cursor"])
-    game.click(5, 5)
-
-    assert state["commands"][-2:] == [(5, 5), (2, 3)]  # final path point, then p + (p - actual)
-    assert game.last_click_offset == (0, 0)
-    assert state["cursor"] == (5, 5)                   # the down happened on the target
-    downs = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTDOWN]
-    ups = [i for (i,) in sent if i.mi.dwFlags & winapi._MOUSEEVENTF_LEFTUP]
-    assert len(downs) == len(ups) == 1
-
-
-def test_click_refuses_without_pressing_when_the_cursor_stays_seven_pixels_off(monkeypatch, sent, game):
-    # The cursor never follows the commands (always 7 px right of the target): three corrections are
-    # not enough, so the click fails closed without a button-down.
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
-    monkeypatch.setattr(winapi.time, "sleep", lambda s: None)
-    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: (12, 5))
-    with pytest.raises(winapi.CursorWarpError) as excinfo:
-        game.click(5, 5)
-    assert game.last_click_offset == (7, 0)
-    assert "未点击" in str(excinfo.value)
-    assert len(sent) >= 6 + 3  # the interpolated path, then three corrections; no down/up
-    assert all(not (i.mi.dwFlags & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP))
-               for (i,) in sent)
-
-
 # ---- interpolated pointer path -------------------------------------------------------------------------------
 class _RecordingClock:
     """A fake clock that records each sleep so the paced path can be inspected."""
@@ -276,78 +171,40 @@ def _pathed_game(monkeypatch, *, start=(0, 0), client_origin=(0, 0),
     return game, clock, moves, sent
 
 
-def test_click_walks_an_interpolated_path_ending_at_the_target_before_the_down(monkeypatch):
+def test_move_path_to_walks_an_interpolated_path_ending_at_the_target(monkeypatch):
     game, clock, moves, sent = _pathed_game(monkeypatch, start=(0, 0))
-    game.click(300, 200)
+    game.move_path_to(300, 200)
 
     assert 6 <= len(moves) <= 10
     assert moves[-1] == (300, 200)  # the last move is exactly the target, not near it
     assert all(0 <= x < CLIENT_SIZE[0] and 0 <= y < CLIENT_SIZE[1] for x, y in moves)
     flags = [i.mi.dwFlags for (i,) in sent]
-    first_button = next(index for index, flag in enumerate(flags)
-                        if flag & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP))
-    assert first_button >= len(moves)  # no button event before the whole path arrived
-    assert sum(1 for flag in flags if flag & winapi._MOUSEEVENTF_MOVE) == len(moves)
-    assert sum(1 for flag in flags if flag & winapi._MOUSEEVENTF_LEFTDOWN) == 1
-    assert sum(1 for flag in flags if flag & winapi._MOUSEEVENTF_LEFTUP) == 1
+    assert len(flags) == len(moves) and all(flag & winapi._MOUSEEVENTF_MOVE for flag in flags)
+    assert not any(flag & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP) for flag in flags)
 
 
-def test_click_path_sleeps_lie_in_their_allowed_ranges(monkeypatch):
+def test_move_path_sleeps_lie_in_their_allowed_range(monkeypatch):
     game, clock, moves, _ = _pathed_game(monkeypatch)
-    game.click(300, 200)
+    game.move_path_to(300, 200)
 
-    steps = clock.sleeps[:len(moves)]
-    assert all(winapi._PATH_STEP_SLEEP_MIN_S <= s <= winapi._PATH_STEP_SLEEP_MAX_S for s in steps)
-    assert winapi._PATH_DWELL_MIN_S <= clock.sleeps[len(moves)] <= winapi._PATH_DWELL_MAX_S
-    assert clock.sleeps[len(moves) + 1] == 0.05  # the down-to-up settle is unchanged
-
-
-def test_click_stops_before_the_down_when_the_window_is_lost_after_the_path(monkeypatch):
-    game, clock, moves, sent = _pathed_game(monkeypatch)
-    answers = iter([True, False])  # ready before the path, lost before the button-down
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: next(answers))
-
-    with pytest.raises(GameWindowNotReady):
-        game.click(300, 200)
-
-    assert len(moves) >= 6
-    assert all(not (i.mi.dwFlags & (winapi._MOUSEEVENTF_LEFTDOWN | winapi._MOUSEEVENTF_LEFTUP))
-               for (i,) in sent)
+    assert len(clock.sleeps) == len(moves)
+    assert all(winapi._PATH_STEP_SLEEP_MIN_S <= s <= winapi._PATH_STEP_SLEEP_MAX_S for s in clock.sleeps)
 
 
 def test_interpolated_points_stay_inside_the_client_area_even_from_outside(monkeypatch):
     game, clock, moves, _ = _pathed_game(monkeypatch, start=(-50, -40), client_origin=(100, 200))
-    game.click(30, 40)  # screen target (130, 240)
+    game.move_path_to(30, 40)  # screen target (130, 240)
 
     assert moves[-1] == (130, 240)
     assert all(100 <= x < 100 + CLIENT_SIZE[0] and 200 <= y < 200 + CLIENT_SIZE[1]
                for x, y in moves)
 
 
-def test_click_alt_walks_with_setcursorpos_and_presses_with_mouse_event(monkeypatch, game):
-    monkeypatch.setattr(LiveGame, "window_ok", lambda self: True)
-    clock = _RecordingClock()
-    game._clock = clock
-    points: list[tuple[int, int]] = []
-    mouse: list[int] = []
-    state = {"cursor": (0, 0)}
-
-    def fake_set_cursor_pos(point):
-        points.append(point)
-        state["cursor"] = point
-        return 1
-
-    monkeypatch.setattr(winapi.win32api, "SetCursorPos", fake_set_cursor_pos)
-    monkeypatch.setattr(winapi.win32api, "mouse_event",
-                        lambda flag, dx, dy, data, extra: mouse.append(flag))
-    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: state["cursor"])
-
-    game.click_alt(300, 200)
-
-    assert 6 <= len(points) <= 10
-    assert points[-1] == (300, 200)  # SetCursorPos places the final point exactly on the target
-    assert all(isinstance(point, tuple) and len(point) == 2 for point in points)
-    assert mouse == [winapi.win32con.MOUSEEVENTF_LEFTDOWN, winapi.win32con.MOUSEEVENTF_LEFTUP]
+def test_move_path_to_falls_back_to_one_move_without_a_readable_cursor(monkeypatch):
+    game, clock, moves, _ = _pathed_game(monkeypatch)
+    monkeypatch.setattr(winapi, "_get_cursor_pos", lambda: None)
+    game.move_path_to(300, 200)
+    assert moves == [(300, 200)]
 
 
 class _ForegroundAfter:

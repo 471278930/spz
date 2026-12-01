@@ -2,9 +2,13 @@
 
 ScriptedGame is a fake of the game's *visible* behaviour, not of the components' internals: it owns
 a current view and a mouse position, returns the current view's frame, replaces that frame with the
-hover frame while a slot is hovered, switches views when a tab's centre is clicked, paints typed
-digits into the own silver box, ticks the own confirm box when it is clicked, and reacts to the
+hover frame while a slot is hovered, switches views when a tab is pressed, paints typed digits
+into the own silver box, ticks the own confirm box when it is pressed, and reacts to the
 trade/cancel buttons.  Every call is recorded so tests can assert the actions taken.
+
+Without a ``CursorWorld`` the OS pointer is the game's click point and no cursor sprite is drawn;
+pair such a game with a ``DirectAimer`` to test the flow of a run without testing the aim.  With a
+``CursorWorld`` the game draws its own sprite and clicks by its tip, and the real ``Aimer`` is used.
 """
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from typing import Callable, Literal, Sequence
 
 import numpy as np
 
+from mhxy_trade.aiming import OUTCOME_PRESSED, OUTCOME_REFUSED, AimResult
 from mhxy_trade.assets import load_assets
 from mhxy_trade.config import Config
 from mhxy_trade.imaging import paste
@@ -51,6 +56,10 @@ NATIVE_CURSOR_TIPS = {1: (668, 259), 2: (664, 357), 3: (405, 285), 4: (508, 255)
 AIM_CONTROL_RECTS: list[Rect] = [tab_rect("items"), tab_rect("summons"), checkbox_rect("own", "items"),
                                  silver_rect("own"), trade_button_rect(), cancel_button_rect(),
                                  neutral_rect()]
+
+
+# How many closed-window captures pass before a queued second trade window appears.
+_NEXT_TRADE_AFTER_GONE_CAPTURES = 12
 
 
 class CursorWorld:
@@ -116,6 +125,39 @@ class FakeClock:
         self._now += seconds
 
 
+class DirectAimer:
+    """An aimer for flow tests: no sprite is drawn or searched, the pointer is the tip.
+
+    It has the call pattern of the real ``Aimer`` with one measurement -- one guarded capture, a
+    guarded move only if the pointer is not yet on the control's centre, then the caller's guarded
+    ``press`` -- so capture counts in flow tests stay close to a live run.  A guard that says no is a
+    ``REFUSED`` aim, exactly as with the real ``Aimer``.  ``press_in_place`` presses unconditionally
+    (nothing was measured, so nothing can have drifted).
+    """
+
+    def __init__(self) -> None:
+        self.last: AimResult | None = None
+        self.aimed: list[Rect] = []            # every rect an aim was asked for, in order
+
+    def aim_press(self, game, rect: Rect, *, capture, move, press, text_field: bool = False) -> AimResult:
+        target = rect.center()
+        self.aimed.append(rect)
+        pressed = (capture() is not None
+                   and (game.pointer_client() == target or move(*target))
+                   and press())
+        outcome = OUTCOME_PRESSED if pressed else OUTCOME_REFUSED
+        self.last = AimResult(outcome, target, target if pressed else None,
+                              target if pressed else None, ((0, 0),) if pressed else ())
+        return self.last
+
+    def press_in_place(self, game) -> bool:
+        game.press()
+        return True
+
+    def log(self, control: str, hit: bool | None = None) -> None:
+        pass
+
+
 class ScriptedGame:
     def __init__(self, silver_glyphs: dict[str, Image] | None = None, *,
                  after_trade: str = "gone", corrupt_typing: bool = False,
@@ -128,14 +170,12 @@ class ScriptedGame:
                  trade_button_never_enables: bool = False,
                  swallow_trade_clicks: int = 0,
                  swallow_own_confirm_clicks: int = 0,
-                 tab_hot_offset: tuple[int, int] | None = None,
-                 own_confirm_hot_offset: tuple[int, int] | None = None,
                  require_defocus_for_checkbox: bool = False,
                  cursor_world: CursorWorld | None = None,
                  own_confirm_sticky: bool = False) -> None:
         if after_trade not in ("gone", "popup", "same", "disabled"):
             raise ValueError(f"bad after_trade: {after_trade!r}")
-        self.actions: list[tuple] = []        # ("move",x,y) / ("click",x,y) / ("type",text) / ("backspaces",n)
+        self.actions: list[tuple] = []        # ("move",x,y) / ("press",) / ("type",text) / ("backspaces",n)
         self.calls: list[tuple] = []          # every Game call, including capture/window_ok
         self.stray_clicks: list[tuple[int, int]] = []
         self.ignore_move_away = False         # simulate a tooltip that stays after the mouse leaves
@@ -165,10 +205,6 @@ class ScriptedGame:
         self.trade_button_never_enables = trade_button_never_enables
         self._swallow_trade_clicks = swallow_trade_clicks
         self._swallow_own_confirm_clicks = swallow_own_confirm_clicks
-        # When set, the control reacts only when clicked at centre + this offset (a position the
-        # verified-click spiral must discover); None means the exact centre works.
-        self.tab_hot_offset = tab_hot_offset
-        self.own_confirm_hot_offset = own_confirm_hot_offset
         # Model the live defocus problem: while the silver edit box has keyboard focus the next
         # click elsewhere only leaves the box.  A neutral click on the dialog clears that focus.
         self.require_defocus_for_checkbox = require_defocus_for_checkbox
@@ -199,16 +235,12 @@ class ScriptedGame:
         self._unknown_view_captures: set[int] = set()  # these captures are unrecognizable but present
         self._absent_captures: set[int] = set()  # these captures transiently miss the trade window
         self.trades_presented = 1            # how many distinct trade windows have been shown
-        # With a cursor world the game draws its own cursor sprite and clicks by its tip; the aim
-        # primitives exist only then, so a game without a world looks exactly like it always did.
+        # With a cursor world the game draws its own cursor sprite and clicks by its tip.  Without one
+        # the pointer is the tip and nothing is drawn: the flow tests, which run with a DirectAimer.
         self.cursor_world = cursor_world
-        self.press_points: list[tuple[int, int]] = []   # where every press/click really landed
+        self.press_points: list[tuple[int, int]] = []   # where every press really landed
         self._lag_tip: tuple[int, int] = (0, 0)
         self._lag_left = 0
-        if cursor_world is not None:
-            self.pointer_client = self._world_pointer_client
-            self.move_path_to = self._world_move_path_to
-            self.press = self._world_press
 
     # ---- test setup -----------------------------------------------------------------------------------------
     def set_view_frames(self, items: Image | None = None, summons: Image | None = None,
@@ -315,14 +347,14 @@ class ScriptedGame:
         self._frames["items"] = out
 
     def queue_trade(self, items: Image, summons: Image, *, start_view: View = "items") -> None:
-        """After the current trade window closes, present this second trade on the sixth capture.
+        """After the current trade window closes, present this second trade on the twelfth capture.
 
-        The captures after closing are the closed-window frame, so both a finishing ``run_once``
-        (which now captures the closed frame twice: once after the click, once in its close poll) and
+        The captures after closing are the closed-window frame, so both a finishing ``run_once`` and
         the following two-consecutive-captures "window is gone" confirmation see it gone; the next
-        capture installs the second trade, optionally starting in the summons view.  The threshold has
-        one capture of margin over the observed gone-capture count so the confirmation can never be
-        starved by an extra diagnostic capture.
+        capture installs the second trade, optionally starting in the summons view.  A run_once that
+        presses 交易 captures the closed frame up to six times (the guard's re-samples before the
+        park, then the close poll), plus two for the confirmation, so the threshold keeps a margin
+        and the confirmation can never be starved by an extra diagnostic capture.
         """
         if start_view not in ("items", "summons"):
             raise ValueError(f"bad view: {start_view!r}")
@@ -333,7 +365,7 @@ class ScriptedGame:
         self._record(("capture",))
         if self._gone and self._next is not None:
             self._gone_captures += 1
-            if self._gone_captures >= 6:
+            if self._gone_captures >= _NEXT_TRADE_AFTER_GONE_CAPTURES:
                 items, summons, start_view = self._next
                 self._next = None
                 self._frames = {"items": items, "summons": summons}
@@ -382,9 +414,14 @@ class ScriptedGame:
         self._record(("move", x, y))
         self._set_mouse(x, y)
 
-    def click(self, x: int, y: int) -> None:
-        self._record(("click", x, y))
-        self._set_mouse(x, y)
+    def move_path_to(self, x: int, y: int) -> None:
+        self.move_to(x, y)
+
+    def pointer_client(self) -> tuple[int, int]:
+        return (self._x, self._y)
+
+    def press(self) -> None:
+        self._record(("press",))
         self._press_at_pointer()
 
     def _press_at_pointer(self) -> None:
@@ -401,10 +438,6 @@ class ScriptedGame:
             if self._swallow_tab_clicks > 0:
                 self._swallow_tab_clicks -= 1
                 return
-            if self.tab_hot_offset is not None:
-                cx, cy = tab_rect(tab).center()
-                if (x - cx, y - cy) != self.tab_hot_offset:
-                    return  # this position misses the tab
             self._view = tab
         elif _in_rect(checkbox_rect("own", "items"), x, y):
             self._own_checkbox_clicked(x, y, was_focused)
@@ -414,10 +447,6 @@ class ScriptedGame:
             self._trade_clicked()
         else:
             self.stray_clicks.append((x, y))
-
-    def click_alt(self, x: int, y: int) -> None:
-        """The alternate input channel behaves exactly like ``click`` for the scripted game."""
-        self.click(x, y)
 
     def _tab_at(self, x: int, y: int) -> View | None:
         for view in ("items", "summons"):
@@ -488,10 +517,6 @@ class ScriptedGame:
         if self._swallow_own_confirm_clicks > 0:
             self._swallow_own_confirm_clicks -= 1
             return
-        if self.own_confirm_hot_offset is not None:
-            cx, cy = checkbox_rect("own", "items").center()
-            if (x - cx, y - cy) != self.own_confirm_hot_offset:
-                return  # this position misses the box
         if self.own_confirm_sticky and self._own_checkbox_checked():
             return  # the live game keeps a ticked confirm box ticked
         frame = self._frames["items"]
@@ -553,7 +578,7 @@ class ScriptedGame:
     # ---- internals ------------------------------------------------------------------------------------------
     def _record(self, call: tuple) -> None:
         self.calls.append(call)
-        if call[0] in ("move", "click", "type", "backspaces", "press"):
+        if call[0] in ("move", "type", "backspaces", "press"):
             self.actions.append(call)
             self._idle_captures = 0
         elif call[0] == "capture":
@@ -591,16 +616,6 @@ class ScriptedGame:
         if world is not None and world.hit == "tip":
             return world.tip((self._x, self._y))
         return (self._x, self._y)
-
-    def _world_pointer_client(self) -> tuple[int, int]:
-        return (self._x, self._y)
-
-    def _world_move_path_to(self, x: int, y: int) -> None:
-        self.move_to(x, y)
-
-    def _world_press(self) -> None:
-        self._record(("press",))
-        self._press_at_pointer()
 
     def _maybe_paint_sprite(self, frame: Image) -> None:
         world = self.cursor_world

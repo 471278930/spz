@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .aiming import AimSetupError, build_aimer
+from .aiming import OUTCOME_PRESSED, AimSetupError, build_aimer
 from .config import Config, ConfigError
 from .enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon, enroll_variant,
                      validate_digits_text)
@@ -21,11 +21,12 @@ from .hotkey import StopHotkey
 from .imaging import load_png
 from .layout import park_point, qty_rect, silver_rect, slot_rect, summon_row_rect
 from .logbook import Logbook
-from .model import Clock, Game, Image
+from .model import Clock, Game, Image, Rect
 from .pricebook import PriceBook, PriceBookError
 from .reader import TradeReader
 from .runner import TradeRunner
 from .templates import TemplateStore
+from .ui_state import trade_window_present
 from .winapi import (ElevationMismatch, GameWindowNotReady, LiveGame, check_input_elevation,
                      find_game_windows, foreground_hint, wait_for_foreground)
 
@@ -328,6 +329,48 @@ def _pause(clock: Clock, seconds: float) -> None:
         clock.sleep(seconds)
 
 
+def _press_silver_box(game: Game, cfg: Config, clock: Clock) -> None:
+    """Aim the game's cursor tip into the right half of our own silver box and press once.
+
+    ``enroll digits --box silver`` needs the edit box focused with the caret behind any old text, so
+    the aim targets the half of the box away from where the digits are drawn.  The box is a text
+    field, so the aim looks for the I-beam the game draws over it.  Guarded like the run: the
+    game window must be in front and the trade window on screen before every capture, move and
+    press.  Raises ``_CliError`` (nothing typed) when the cursor cannot be found or aimed.
+    """
+    try:
+        aimer, _offset = build_aimer(game, cfg, clock)
+    except AimSetupError as exc:
+        raise _CliError(str(exc)) from exc
+    box = silver_rect("own")
+    target = Rect(box.x + box.w // 2, box.y, box.w - box.w // 2, box.h)
+
+    def capture() -> Image | None:
+        if not game.window_ok():
+            return None
+        frame = game.capture()
+        return frame if trade_window_present(frame) else None
+
+    def move(x: int, y: int) -> bool:
+        if capture() is None:
+            return False
+        game.move_path_to(x, y)
+        return True
+
+    def press() -> bool:
+        if capture() is None:
+            return False
+        return aimer.press_in_place(game)
+
+    if not move(*target.center()):
+        raise _CliError("录入前交易窗口不在最前或已关闭；已停止，没有输入任何内容。")
+    _pause(clock, cfg.settle_s)
+    result = aimer.aim_press(game, target, capture=capture, move=move, press=press, text_field=True)
+    if result.outcome != OUTCOME_PRESSED:
+        raise _CliError(f"没能把游戏光标对准己方银两框（{result.outcome}）；已停止，没有输入任何内容。"
+                        "请确认交易窗口开着、停在物品视图。")
+
+
 # ---- commands -----------------------------------------------------------------------------------------------
 def _cmd_check_table(args, **_kwargs) -> int:
     cfg = _load_config(args.config)
@@ -382,13 +425,11 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
                 f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
                 "请点击游戏窗口使其位于最前后再试。")
         if ready:
-            aimer = None
-            if cfg.aim_clicks:
-                try:
-                    aimer, (dx, dy) = build_aimer(game, cfg, clock)
-                except AimSetupError as exc:
-                    raise _CliError(str(exc)) from exc
-                print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已启用。")
+            try:
+                aimer, (dx, dy) = build_aimer(game, cfg, clock)
+            except AimSetupError as exc:
+                raise _CliError(str(exc)) from exc
+            print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已就绪。")
             reader = TradeReader(game, store, book, cfg, clock, stop, aimer=aimer)
             runner = TradeRunner(game, reader, book, store, cfg,
                                  _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock, aimer=aimer,
@@ -494,9 +535,9 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
     if kind == "silver":
         # The silver box is a real edit box: an old value or a leftover caret would merge into
-        # the glyphs.  Click near the right end so any caret jumps behind the old text, clear
+        # the glyphs.  Press on the right half so any caret jumps behind the old text, clear
         # generously, and type the requested value ourselves instead of trusting the operator.
-        game.click(rect.x + rect.w - 6, rect.y + rect.h // 2)
+        _press_silver_box(game, cfg, clock)
         _pause(clock, cfg.settle_s)
         game.press_backspaces(16)
         game.type_digits(args.text)

@@ -11,7 +11,7 @@ offset between the sprite's tip (its top-left corner, an assumption to verify la
 OS pointer, and checks four things:
 
   A. Is the offset constant across places, and does it depend on where the pointer came from?
-  B. Does the game see SetCursorPos moves (the channel `click_alt` uses) as well as SendInput moves?
+  B. Does the game see SetCursorPos moves (the channel the removed `click_alt` used) as well as SendInput moves?
   C. Does an unseen SetCursorPos jump change the offset of later SendInput moves (a game that
      integrates relative deltas would drift)?
   D. Does the offset drift while the pointer sits still?
@@ -157,7 +157,7 @@ class Probe:
         pts = [("确认框", layout.checkbox_rect("own", "items").center()),
                ("召唤兽标签", layout.tab_rect("summons").center()),
                ("对方银两标签", (160, 310)),
-               ("中性点", layout.neutral_point()),
+               ("中性点", layout.neutral_rect().center()),
                ("格子区", (420, 260)),
                ("左侧空白", (200, 200))]
 
@@ -177,7 +177,7 @@ class Probe:
             if off and prev:
                 self.log(f"  - 与 A 的差：({off[0] - prev[0]:+d},{off[1] - prev[1]:+d})")
 
-        self.log("## B. SetCursorPos 移动（click_alt 用的通道）：每次从停放点出发")
+        self.log("## B. SetCursorPos 移动（已移除的 click_alt 用过的通道）：每次从停放点出发")
         for name, p in pts[:3]:
             self.fresh_ref()
             self.setcursor_to(p)
