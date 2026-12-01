@@ -355,7 +355,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     win = wins[0]
     game = winapi.LiveGame(win)
-    winapi.check_input_elevation(win.pid)
+    try:
+        winapi.check_input_elevation(win.pid)
+    except winapi.ElevationMismatch as exc:
+        print(str(exc))
+        return 2
     print(f"窗口 {hex(win.hwnd)} 客户区 屏幕原点=({win.client.x},{win.client.y})")
     print(f"请打开交易窗口（物品视图），并在 {WAIT_S} 秒内点击游戏窗口，让它到最前……")
     sys.stdout.flush()

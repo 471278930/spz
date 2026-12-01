@@ -233,3 +233,19 @@ def test_summarize_reports_rates_steps_and_why_clicks_missed(tool):
     line = tool.summarize("标签往返", clicks)
     assert "2/4（50%）" in line and "平均测量 2.3 次" in line and "平均耗时 4.0 秒" in line
     assert "找不到游戏光标 ×1" in line and "已点击但未命中 ×1" in line
+
+
+def test_main_says_so_in_chinese_when_the_game_is_elevated_and_the_tool_is_not(tool, monkeypatch, capsys):
+    from mhxy_trade import winapi
+    from mhxy_trade.model import Rect
+
+    window = winapi.GameWindow(1, "t", "c", 2, Rect(0, 0, 1036, 831))
+    monkeypatch.setattr(winapi, "find_game_windows", lambda: [window])
+
+    def refuse(pid):
+        raise winapi.ElevationMismatch(winapi.ELEVATION_MISMATCH_MESSAGE)
+
+    monkeypatch.setattr(winapi, "check_input_elevation", refuse)
+    monkeypatch.setattr(winapi, "capture_client", lambda *a, **k: pytest.fail("nothing may be captured"))
+    assert tool.main([]) == 2
+    assert "请右键以管理员身份重新打开终端" in capsys.readouterr().out
