@@ -2,3 +2,8 @@ __pycache__/
 logs/
 probe_out/
 .pytest_cache/
+
+# 打包产物与构建缓存
+/dist/
+/dist-test/
+/build/

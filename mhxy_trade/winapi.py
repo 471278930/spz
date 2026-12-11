@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import ctypes
 import random
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol
+from typing import Callable, Literal, Protocol, Sequence
 
 import numpy as np
 from PIL import ImageGrab
@@ -17,26 +18,66 @@ from PIL import ImageGrab
 from .model import Clock, Image, Rect
 
 GAME_EXES = ("mhtab.exe", "mhmain.exe")
+_IGNORED_WINDOW_CLASSES = frozenset({"XYWZ_CHAT"})
+DEFAULT_SERVER = "默认区服"
 PW_CLIENTONLY = 0x1
 PW_RENDERFULLCONTENT = 0x2
 
+WM_ACTIVATEAPP = 0x001C
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+
 _user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
-_advapi32 = ctypes.windll.advapi32
+_gdi32 = ctypes.windll.gdi32
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
 _TOKEN_ELEVATION_CLASS = 20
+_ERROR_ACCESS_DENIED = 5
 
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
 _MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_ABSOLUTE = 0x8000
 _MOUSEEVENTF_VIRTUALDESK = 0x4000
 _KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
 _VK_BACK = 0x08
+_VK_RETURN = 0x0D
+_VK_END = 0x23
+# The keys the storage and chat flows tap.
+_KEY_NAMES = {
+    "alt": 0x12,
+    "ctrl": 0x11,
+    "a": 0x41,
+    "e": 0x45,
+    "v": 0x56,
+    "f9": 0x78,
+    "enter": _VK_RETURN,
+    "end": _VK_END,
+    "backspace": _VK_BACK,
+}
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+_CLIPBOARD_LOCK = threading.Lock()
+_KEY_HOLD_S = 0.06
+_KEY_CHORD_GAP_S = 0.03
 _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 # The pointer travels from its current position to a target in short interpolated absolute moves
@@ -113,6 +154,14 @@ _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 _kernel32.GetCurrentProcess.argtypes = []
 _kernel32.CloseHandle.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+_kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+_kernel32.GlobalLock.restype = ctypes.c_void_p
+_kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+_kernel32.GlobalUnlock.restype = wintypes.BOOL
+_kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+_kernel32.GlobalFree.restype = wintypes.HGLOBAL
+_kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
 _advapi32.OpenProcessToken.restype = wintypes.BOOL
 _advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
                                        ctypes.POINTER(wintypes.HANDLE)]
@@ -120,11 +169,64 @@ _advapi32.GetTokenInformation.restype = wintypes.BOOL
 _advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
 
+_LRESULT = getattr(wintypes, "LRESULT", ctypes.c_ssize_t)
+_user32.IsWindow.restype = wintypes.BOOL
+_user32.IsWindow.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsIconic.restype = wintypes.BOOL
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetForegroundWindow.argtypes = []
+_user32.EnumChildWindows.restype = wintypes.BOOL
+_user32.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM]
+_user32.PostMessageW.restype = wintypes.BOOL
+_user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.MapVirtualKeyW.restype = wintypes.UINT
+_user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+_user32.GetDC.restype = wintypes.HDC
+_user32.GetDC.argtypes = [wintypes.HWND]
+_user32.ReleaseDC.restype = ctypes.c_int
+_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_user32.PrintWindow.restype = wintypes.BOOL
+_user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+_user32.OpenClipboard.restype = wintypes.BOOL
+_user32.OpenClipboard.argtypes = [wintypes.HWND]
+_user32.CloseClipboard.restype = wintypes.BOOL
+_user32.CloseClipboard.argtypes = []
+_user32.EmptyClipboard.restype = wintypes.BOOL
+_user32.EmptyClipboard.argtypes = []
+_user32.GetClipboardData.restype = wintypes.HANDLE
+_user32.GetClipboardData.argtypes = [wintypes.UINT]
+_user32.SetClipboardData.restype = wintypes.HANDLE
+_user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+_user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+_user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
 
-def _token_elevated(process: int) -> bool | None:
+_gdi32.CreateCompatibleDC.restype = wintypes.HDC
+_gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi32.SelectObject.restype = wintypes.HGDIOBJ
+_gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi32.GetDIBits.restype = ctypes.c_int
+_gdi32.GetDIBits.argtypes = [
+    wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+]
+_gdi32.DeleteObject.restype = wintypes.BOOL
+_gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi32.DeleteDC.restype = wintypes.BOOL
+_gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+
+def _token_elevated(process: int, *, infer_denied_as_elevated: bool = False) -> bool | None:
     """Read TokenElevation from an already-open process handle; None when it cannot be read."""
     token = wintypes.HANDLE()
     if not _advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+        if (infer_denied_as_elevated and ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+                and current_process_elevated() is False):
+            return True
         return None
     try:
         info = _TOKEN_ELEVATION()
@@ -144,9 +246,11 @@ def token_elevated(pid: int) -> bool | None:
     except (OSError, AttributeError):
         return None
     if not handle:
-        return None  # access denied or the process is gone
+        if ctypes.get_last_error() == _ERROR_ACCESS_DENIED and current_process_elevated() is False:
+            return True
+        return None  # process is gone or another error
     try:
-        return _token_elevated(handle)
+        return _token_elevated(handle, infer_denied_as_elevated=True)
     finally:
         _kernel32.CloseHandle(handle)
 
@@ -191,6 +295,29 @@ def _text(fn, hwnd: int) -> str:
     return buf.value
 
 
+def parse_window_title(title: str) -> tuple[str, str]:
+    """Extract ``(server, role)`` from a 梦幻西游 window title.
+
+    Examples::
+        '梦幻西游 ONLINE - (山东5区[威海卫] - 暮雪厶栖鸦[57286309])' -> ('山东5区[威海卫]', '暮雪厶栖鸦[57286309]')
+        '梦幻西游 ONLINE - (畅玩服[再续前缘])' -> ('畅玩服[再续前缘]', '')
+        '自定义窗口' -> (DEFAULT_SERVER, '自定义窗口')
+    """
+    text = (title or "").strip()
+    if not text:
+        return DEFAULT_SERVER, ""
+    marker = "- ("
+    idx = text.find(marker)
+    if idx != -1 and text.endswith(")"):
+        inner = text[idx + len(marker):-1].strip()
+        if inner:
+            if " - " in inner:
+                server, role = inner.split(" - ", 1)
+                return (server.strip() or DEFAULT_SERVER, role.strip())
+            return (inner, "")
+    return DEFAULT_SERVER, text
+
+
 def find_game_windows() -> list[GameWindow]:
     set_dpi_aware()
     found: list[GameWindow] = []
@@ -202,16 +329,53 @@ def find_game_windows() -> list[GameWindow]:
         pid = wintypes.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if _process_image_name(pid.value) in GAME_EXES:
+            cls = _text(_user32.GetClassNameW, hwnd)
+            if cls in _IGNORED_WINDOW_CLASSES:
+                return True
+            try:
+                client = _client_rect_screen(hwnd)
+            except GameWindowNotReady:
+                # The game process also owns helper windows with a 0x0 client area.  They are not
+                # the game window; skip them and keep enumerating (an exception must never escape
+                # this ctypes callback, and a FALSE return would end the scan early).
+                return True
             found.append(GameWindow(
                 hwnd=int(hwnd),
                 title=_text(_user32.GetWindowTextW, hwnd),
-                cls=_text(_user32.GetClassNameW, hwnd),
+                cls=cls,
                 pid=pid.value,
-                client=_client_rect_screen(hwnd),
+                client=client,
             ))
         return True
 
     _user32.EnumWindows(visit, 0)
+    return found
+
+
+def find_input_child(top_hwnd: int) -> int | None:
+    """Return the visible ``WSGAME`` child HWND with a non-empty client area, or None."""
+    found: int | None = None
+    cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    @cb_type
+    def visit(hwnd, _lparam):
+        nonlocal found
+        if found is not None:
+            return True
+        try:
+            if not _user32.IsWindowVisible(hwnd):
+                return True
+            if _text(_user32.GetClassNameW, hwnd) != "WSGAME":
+                return True
+            _client_rect_screen(int(hwnd))
+            found = int(hwnd)
+        except Exception:  # noqa: BLE001 - never let exceptions escape ctypes callback
+            pass
+        return True
+
+    cb = visit
+    _user32.EnumChildWindows(top_hwnd, cb, 0)
+    del cb
     return found
 
 
@@ -222,13 +386,21 @@ def _capture_grab(win: GameWindow) -> Image:
 
 
 def _capture_printwindow(win: GameWindow) -> Image:
-    gdi32 = ctypes.windll.gdi32
     w, h = win.client.w, win.client.h
     screen_dc = _user32.GetDC(0)
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    bmp = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
-    old = gdi32.SelectObject(mem_dc, bmp)
+    if not screen_dc:
+        raise OSError("无法获取屏幕 DC")
+    mem_dc = 0
+    bmp = 0
+    old = 0
     try:
+        mem_dc = _gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            raise OSError("创建兼容 DC 失败")
+        bmp = _gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+        if not bmp:
+            raise OSError("创建兼容位图失败")
+        old = _gdi32.SelectObject(mem_dc, bmp)
         if not _user32.PrintWindow(win.hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
             raise OSError("PrintWindow 截图失败")
 
@@ -241,14 +413,17 @@ def _capture_printwindow(win: GameWindow) -> Image:
 
         bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
         buf = ctypes.create_string_buffer(w * h * 4)
-        if not gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
+        if not _gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
             raise OSError("GetDIBits 读取截图数据失败")
         bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
         return np.ascontiguousarray(bgra[:, :, 2::-1])
     finally:
-        gdi32.SelectObject(mem_dc, old)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mem_dc)
+        if mem_dc and old:
+            _gdi32.SelectObject(mem_dc, old)
+        if bmp:
+            _gdi32.DeleteObject(bmp)
+        if mem_dc:
+            _gdi32.DeleteDC(mem_dc)
         _user32.ReleaseDC(0, screen_dc)
 
 
@@ -291,10 +466,83 @@ def _mouse(flags: int, dx: int = 0, dy: int = 0) -> _INPUT:
     return i
 
 
+def _scan_code(vk: int) -> int:
+    try:
+        return int(_user32.MapVirtualKeyW(vk, 0))
+    except (OSError, AttributeError):
+        return 0
+
+
 def _key(vk: int, up: bool) -> _INPUT:
     i = _INPUT(type=_INPUT_KEYBOARD)
-    i.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, 0)
+    i.ki = _KEYBDINPUT(vk, _scan_code(vk), _KEYEVENTF_KEYUP if up else 0, 0, 0)
     return i
+
+
+def _unicode_key(codepoint: int, up: bool) -> _INPUT:
+    i = _INPUT(type=_INPUT_KEYBOARD)
+    flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if up else 0)
+    i.ki = _KEYBDINPUT(0, codepoint & 0xFFFF, flags, 0, 0)
+    return i
+
+
+def _get_clipboard_text() -> str | None:
+    if not _user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+        return None
+    for _ in range(5):
+        if _user32.OpenClipboard(0):
+            break
+        time.sleep(0.02)
+    else:
+        return None
+    try:
+        handle = _user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+
+
+def _set_clipboard_text(text: str) -> bool:
+    raw = (text + "\x00").encode("utf-16-le")
+    for _ in range(5):
+        if _user32.OpenClipboard(0):
+            break
+        time.sleep(0.02)
+    else:
+        return False
+    hmem = 0
+    try:
+        _user32.EmptyClipboard()
+        hmem = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(raw))
+        if not hmem:
+            return False
+        ptr = _kernel32.GlobalLock(hmem)
+        if not ptr:
+            _kernel32.GlobalFree(hmem)
+            hmem = 0
+            return False
+        try:
+            ctypes.memmove(ptr, raw, len(raw))
+        finally:
+            _kernel32.GlobalUnlock(hmem)
+        if not _user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+            _kernel32.GlobalFree(hmem)
+            hmem = 0
+            return False
+        hmem = 0  # owned by the OS once SetClipboardData succeeds
+        return True
+    finally:
+        if hmem:
+            _kernel32.GlobalFree(hmem)
+        _user32.CloseClipboard()
 
 
 _user32.GetCursorPos.restype = wintypes.BOOL
@@ -313,6 +561,8 @@ def _get_cursor_pos() -> tuple[int, int] | None:
 
 
 class LiveGame:
+    chat_needs_click: bool = True
+
     def __init__(self, win: GameWindow, method: str = "grab", clock: Clock | None = None):
         self.win = win
         self.method = method
@@ -382,6 +632,7 @@ class LiveGame:
                 point = (round(start[0] + (target[0] - start[0]) * fraction),
                          round(start[1] + (target[1] - start[1]) * fraction))
             point = (min(max(point[0], client.x), max_x), min(max(point[1], client.y), max_y))
+            self._require_ready()
             self._move_point(point)
             self._sleep(random.uniform(_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S))
 
@@ -412,24 +663,85 @@ class LiveGame:
         """
         self._require_ready()
         _send(_mouse(_MOUSEEVENTF_LEFTDOWN))
-        self._sleep(0.05)
-        if not self.window_ok():
-            # Never leave the left button held: release it first, then fail closed.
+        try:
+            self._sleep(0.05)
+            still_ok = self.window_ok()
+        finally:
+            # Never leave the left button held, even on KeyboardInterrupt or a lost foreground.
             _send(_mouse(_MOUSEEVENTF_LEFTUP))
+        if not still_ok:
             raise GameWindowNotReady(
                 "游戏窗口在按下与松开鼠标左键之间离开了最前；"
                 "左键已松开，未再发送任何输入")
-        _send(_mouse(_MOUSEEVENTF_LEFTUP))
+
+    def right_press(self) -> None:
+        """Press and release the right button where the pointer is, with the same guards as ``press``.
+
+        Used by the storage flow to deposit an item with one right click; like the left press, it
+        must not move the pointer (the aim has already steered the game's cursor tip onto the slot).
+        """
+        self._require_ready()
+        _send(_mouse(_MOUSEEVENTF_RIGHTDOWN))
+        try:
+            self._sleep(0.05)
+            still_ok = self.window_ok()
+        finally:
+            _send(_mouse(_MOUSEEVENTF_RIGHTUP))
+        if not still_ok:
+            raise GameWindowNotReady(
+                "游戏窗口在按下与松开鼠标右键之间离开了最前；"
+                "右键已松开，未再发送任何输入")
+
+    def tap_key(self, name: str) -> None:
+        """Press and release one named key (``alt`` / ``e`` / ``f9``)."""
+        self.tap_keys((name,))
+
+    def tap_keys(self, keys: Sequence[str]) -> None:
+        """Press ``keys`` in order, hold briefly, then release them in reverse order.
+
+        Used for Alt+E (open/close the bag) and F9 (hide players).  Unknown names are rejected
+        before anything is sent.  If the window leaves the foreground while the keys are held, every
+        key is released first and then the call fails closed, so no key is left stuck down.
+        """
+        vks = []
+        for name in keys:
+            vk = _KEY_NAMES.get(name)
+            if vk is None:
+                raise ValueError(f"不认识的按键：{name!r}（只支持 {', '.join(_KEY_NAMES)}）")
+            vks.append(vk)
+        if not vks:
+            return
+        self._require_ready()
+        pressed: list[int] = []
+        try:
+            for idx, vk in enumerate(vks):
+                if idx > 0:
+                    self._sleep(_KEY_CHORD_GAP_S)
+                _send(_key(vk, False))
+                pressed.append(vk)
+            self._sleep(_KEY_HOLD_S)
+            if not self.window_ok():
+                raise GameWindowNotReady(
+                    "游戏窗口在按键按下与松开之间离开了最前；"
+                    "按键已全部松开，未再发送任何输入")
+        finally:
+            for idx, vk in enumerate(reversed(pressed)):
+                if idx > 0:
+                    self._sleep(_KEY_CHORD_GAP_S)
+                _send(_key(vk, True))
 
     def type_digits(self, text: str) -> None:
         self.validate_digits(text)
         self._require_ready()
         for ch in text:
+            self._require_ready()
             vk = 0x30 + int(ch)
             _send(_key(vk, False))
-            time.sleep(0.03)
-            _send(_key(vk, True))
-            time.sleep(0.03)
+            try:
+                self._sleep(0.03)
+            finally:
+                _send(_key(vk, True))
+            self._sleep(0.03)
 
     def press_backspaces(self, times: int) -> None:
         """Send ``times`` Backspace presses to clear the focused edit box."""
@@ -437,10 +749,328 @@ class LiveGame:
             raise ValueError(f"退格次数不能为负数（收到 {times}）")
         self._require_ready()
         for _ in range(times):
+            self._require_ready()
             _send(_key(_VK_BACK, False))
-            time.sleep(0.03)
-            _send(_key(_VK_BACK, True))
-            time.sleep(0.03)
+            try:
+                self._sleep(0.03)
+            finally:
+                _send(_key(_VK_BACK, True))
+            self._sleep(0.03)
+
+    def clear_chat_text(self, times: int = 20) -> None:
+        """Select all and delete in the foreground chat input box."""
+        if times < 0:
+            raise ValueError(f"退格次数不能为负数（收到 {times}）")
+        self.tap_keys(("ctrl", "a"))
+        self._sleep(0.03)
+        self.tap_key("backspace")
+
+    def input_chat_text(self, text: str) -> None:
+        """Paste ``text`` into the foreground chat box via clipboard (restoring previous clipboard);
+        fall back to ``KEYEVENTF_UNICODE`` if the clipboard cannot be opened."""
+        if not text:
+            return
+        self._require_ready()
+        with _CLIPBOARD_LOCK:
+            previous = _get_clipboard_text()
+            if _set_clipboard_text(text):
+                try:
+                    self._sleep(0.03)
+                    self.tap_keys(("ctrl", "v"))
+                    self._sleep(0.05)
+                finally:
+                    if previous is not None:
+                        _set_clipboard_text(previous)
+                return
+        # Clipboard unavailable: send Unicode characters directly.
+        for ch in text:
+            self._require_ready()
+            raw = ch.encode("utf-16-le")
+            for idx in range(0, len(raw), 2):
+                code = int.from_bytes(raw[idx:idx + 2], "little")
+                _send(_unicode_key(code, False))
+                try:
+                    self._sleep(0.015)
+                finally:
+                    _send(_unicode_key(code, True))
+            self._sleep(0.015)
+
+    def submit_chat(self) -> None:
+        """Press Enter in the foreground chat input box."""
+        self.tap_key("enter")
+
+
+def _make_lparam(x: int, y: int) -> int:
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _key_lparam(scan: int, *, up: bool = False, alt: bool = False) -> int:
+    val = 1 | ((scan & 0xFF) << 16)
+    if alt:
+        val |= 1 << 29
+    if up:
+        val |= (1 << 30) | (1 << 31)
+    return val
+
+
+def _post_message(hwnd: int, msg: int, wparam: int, lparam: int) -> None:
+    if not _user32.PostMessageW(hwnd, msg, wparam, lparam):
+        raise OSError(f"后台发送窗口消息失败（PostMessageW 0x{msg:x}）")
+
+
+class BackgroundGame:
+    """Control one game window in the background via PrintWindow + PostMessageW to its WSGAME child.
+
+    Coordinates accepted by all methods are top-level client coordinates (``1036x831``). Mouse moves
+    and clicks are translated into the ``WSGAME`` child's client coordinates and posted without
+    moving the physical OS pointer or stealing foreground focus.
+    """
+    chat_needs_click: bool = False
+
+    def __init__(self, win: GameWindow, method: str = "printwindow",
+                 clock: Clock | None = None, input_hwnd: int | None = None):
+        self.win = win
+        self.method = method
+        self._clock = clock
+        self._input_hwnd: int | None = input_hwnd if input_hwnd is not None else find_input_child(win.hwnd)
+        self._pointer: tuple[int, int] | None = None
+
+    @staticmethod
+    def validate_digits(text: str) -> None:
+        LiveGame.validate_digits(text)
+
+    def _client(self) -> Rect:
+        return _client_rect_screen(self.win.hwnd)
+
+    def _sleep(self, seconds: float) -> None:
+        (self._clock.sleep if self._clock is not None else time.sleep)(seconds)
+
+    def _resolve_input_hwnd(self) -> int:
+        if self._input_hwnd is None or not _user32.IsWindow(self._input_hwnd):
+            self._input_hwnd = find_input_child(self.win.hwnd)
+        if self._input_hwnd is None or not _user32.IsWindow(self._input_hwnd) or not _user32.IsWindowVisible(self._input_hwnd):
+            raise GameWindowNotReady("找不到可见的游戏画面子窗口（WSGAME），无法发送后台输入")
+        return self._input_hwnd
+
+    def window_ok(self) -> bool:
+        h = self.win.hwnd
+        if not (_user32.IsWindow(h) and _user32.IsWindowVisible(h) and not _user32.IsIconic(h)):
+            return False
+        try:
+            self._client()
+            if self._input_hwnd is None or not _user32.IsWindow(self._input_hwnd):
+                self._input_hwnd = find_input_child(h)
+            if self._input_hwnd is None:
+                return False
+            if not (_user32.IsWindow(self._input_hwnd) and _user32.IsWindowVisible(self._input_hwnd)):
+                return False
+            _client_rect_screen(self._input_hwnd)
+        except GameWindowNotReady:
+            return False
+        return True
+
+    def _require_ready(self) -> None:
+        if not self.window_ok():
+            raise GameWindowNotReady("游戏窗口不可用或已最小化，未发送任何后台输入")
+
+    def capture(self) -> Image:
+        win = GameWindow(self.win.hwnd, self.win.title, self.win.cls, self.win.pid, self._client())
+        return capture_client(win, self.method)  # type: ignore[arg-type]
+
+    def _to_input_coords(self, x: int, y: int) -> tuple[int, int, int]:
+        child = self._resolve_input_hwnd()
+        top_c = self._client()
+        child_c = _client_rect_screen(child)
+        return child, int(x) + top_c.x - child_c.x, int(y) + top_c.y - child_c.y
+
+    @staticmethod
+    def _ensure_bg_active(child: int) -> None:
+        """Keep ``WSGAME`` internally active for background text-field I-beam & key handling.
+
+        Live 2026-12-10 probe (``bg-msg-20261210-090934.txt``): when a sibling game window owns
+        foreground, an inactive ``WSGAME`` draws the blue arrow on plain controls but draws neither
+        arrow nor I-beam over ``silver_rect('own')``.  ``WM_ACTIVATE`` (0x0006) steals foreground
+        focus from sibling game windows, whereas ``WM_ACTIVATEAPP(1, 0)`` restores I-beam rendering
+        without changing OS foreground or Z-order.
+        """
+        _post_message(child, WM_ACTIVATEAPP, 1, 0)
+
+    def move_to(self, x: int, y: int) -> None:
+        self._require_ready()
+        child, tx, ty = self._to_input_coords(x, y)
+        self._ensure_bg_active(child)
+        _post_message(child, WM_MOUSEMOVE, 0, _make_lparam(tx, ty))
+        self._pointer = (int(x), int(y))
+
+    def move_path_to(self, x: int, y: int) -> None:
+        self._require_ready()
+        c = self._client()
+        target = (min(max(int(x), 0), c.w - 1), min(max(int(y), 0), c.h - 1))
+        if self._pointer is None:
+            self.move_to(*target)
+            return
+        start = self._pointer
+        steps = random.randint(_PATH_MOVES_MIN, _PATH_MOVES_MAX)
+        child = self._resolve_input_hwnd()
+        child_c = _client_rect_screen(child)
+        self._ensure_bg_active(child)
+        for i in range(1, steps + 1):
+            if i == steps:
+                pt = target
+            else:
+                frac = i / steps
+                pt = (
+                    min(max(round(start[0] + (target[0] - start[0]) * frac), 0), c.w - 1),
+                    min(max(round(start[1] + (target[1] - start[1]) * frac), 0), c.h - 1),
+                )
+            _post_message(child, WM_MOUSEMOVE, 0, _make_lparam(pt[0] + c.x - child_c.x, pt[1] + c.y - child_c.y))
+            self._pointer = pt
+            self._sleep(random.uniform(_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S))
+
+    def pointer_client(self) -> tuple[int, int]:
+        if self._pointer is None:
+            raise GameWindowNotReady("后台虚拟指针尚未初始化")
+        return self._pointer
+
+    def _press_button(self, down_msg: int, down_wparam: int, up_msg: int, label: str) -> None:
+        self._require_ready()
+        if self._pointer is None:
+            raise GameWindowNotReady("后台虚拟指针尚未初始化")
+        child, tx, ty = self._to_input_coords(*self._pointer)
+        lp = _make_lparam(tx, ty)
+        self._ensure_bg_active(child)
+        _post_message(child, down_msg, down_wparam, lp)
+        try:
+            self._sleep(0.05)
+            still_ok = self.window_ok()
+        finally:
+            try:
+                _post_message(child, up_msg, 0, lp)
+            except OSError:
+                pass
+        if not still_ok:
+            raise GameWindowNotReady(f"游戏窗口在按下与松开鼠标{label}之间不可用；{label}已松开，未再发送任何输入")
+
+    def press(self) -> None:
+        self._press_button(WM_LBUTTONDOWN, MK_LBUTTON, WM_LBUTTONUP, "左键")
+
+    def right_press(self) -> None:
+        self._press_button(WM_RBUTTONDOWN, MK_RBUTTON, WM_RBUTTONUP, "右键")
+
+    def tap_key(self, name: str) -> None:
+        self.tap_keys((name,))
+
+    def tap_keys(self, keys: Sequence[str]) -> None:
+        vks: list[tuple[str, int]] = []
+        for name in keys:
+            vk = _KEY_NAMES.get(name)
+            if vk is None:
+                raise ValueError(f"不认识的按键：{name!r}（只支持 {', '.join(_KEY_NAMES)}）")
+            vks.append((name, vk))
+        if not vks:
+            return
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        self._ensure_bg_active(child)
+        pressed: list[tuple[str, int, bool]] = []
+        alt_held = False
+        try:
+            for idx, (name, vk) in enumerate(vks):
+                if idx > 0:
+                    self._sleep(_KEY_CHORD_GAP_S)
+                if name == "alt":
+                    alt_held = True
+                use_sys = alt_held
+                msg = WM_SYSKEYDOWN if use_sys else WM_KEYDOWN
+                _post_message(child, msg, vk, _key_lparam(_scan_code(vk), alt=use_sys))
+                pressed.append((name, vk, use_sys))
+            self._sleep(_KEY_HOLD_S)
+            if not self.window_ok():
+                raise GameWindowNotReady("游戏窗口在按键按下与松开之间不可用；按键已全部松开，未再发送任何输入")
+        finally:
+            for idx, (name, vk, was_sys) in enumerate(reversed(pressed)):
+                if idx > 0:
+                    self._sleep(_KEY_CHORD_GAP_S)
+                if name == "alt":
+                    msg = WM_KEYUP
+                    alt_bit = False
+                else:
+                    msg = WM_SYSKEYUP if was_sys else WM_KEYUP
+                    alt_bit = was_sys
+                _post_message(child, msg, vk, _key_lparam(_scan_code(vk), up=True, alt=alt_bit))
+
+    def type_digits(self, text: str) -> None:
+        self.validate_digits(text)
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        self._ensure_bg_active(child)
+        for ch in text:
+            vk = 0x30 + int(ch)
+            sc = _scan_code(vk)
+            _post_message(child, WM_KEYDOWN, vk, _key_lparam(sc))
+            self._sleep(0.03)
+            _post_message(child, WM_KEYUP, vk, _key_lparam(sc, up=True))
+            self._sleep(0.03)
+
+    def press_backspaces(self, times: int) -> None:
+        if times < 0:
+            raise ValueError(f"退格次数不能为负数（收到 {times}）")
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        self._ensure_bg_active(child)
+        sc = _scan_code(_VK_BACK)
+        for _ in range(times):
+            _post_message(child, WM_KEYDOWN, _VK_BACK, _key_lparam(sc))
+            self._sleep(0.03)
+            _post_message(child, WM_KEYUP, _VK_BACK, _key_lparam(sc, up=True))
+            self._sleep(0.03)
+
+    def clear_chat_text(self, times: int = 20) -> None:
+        """Silently clear leftover chat input with End + Backspace (no WM_ACTIVATEAPP, no click)."""
+        if times < 0:
+            raise ValueError(f"退格次数不能为负数（收到 {times}）")
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        end_sc = _scan_code(_VK_END)
+        _post_message(child, WM_KEYDOWN, _VK_END, _key_lparam(end_sc))
+        self._sleep(0.02)
+        _post_message(child, WM_KEYUP, _VK_END, _key_lparam(end_sc, up=True))
+        self._sleep(0.02)
+        back_sc = _scan_code(_VK_BACK)
+        for _ in range(times):
+            if not self.window_ok():
+                raise GameWindowNotReady("游戏窗口不可用或已最小化，未继续清空聊天框")
+            _post_message(child, WM_KEYDOWN, _VK_BACK, _key_lparam(back_sc))
+            self._sleep(0.015)
+            _post_message(child, WM_KEYUP, _VK_BACK, _key_lparam(back_sc, up=True))
+            self._sleep(0.015)
+
+    def input_chat_text(self, text: str) -> None:
+        """Silently write ``text`` into the covered chat box via WM_CHAR (no click, no Z-order pop).
+
+        Live 2026-12-10 probes proved clipboard paste fails in background and clicking the chat box
+        pops the covered game window to the top, whereas pure ``PostMessageW(WSGAME, WM_CHAR)``
+        writes Chinese and ASCII cleanly without stealing focus or changing Z-order.
+        """
+        if not text:
+            return
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        for ch in text:
+            if not self.window_ok():
+                raise GameWindowNotReady("游戏窗口不可用或已最小化，未继续输入喊话文本")
+            _post_message(child, WM_CHAR, ord(ch), 1)
+            self._sleep(0.015)
+
+    def submit_chat(self) -> None:
+        """Silently press Enter in the covered chat box (no WM_ACTIVATEAPP, no Z-order pop)."""
+        self._require_ready()
+        child = self._resolve_input_hwnd()
+        sc = _scan_code(_VK_RETURN)
+        _post_message(child, WM_KEYDOWN, _VK_RETURN, _key_lparam(sc))
+        self._sleep(0.04)
+        _post_message(child, WM_KEYUP, _VK_RETURN, _key_lparam(sc, up=True))
+        self._sleep(0.03)
 
 
 _FOREGROUND_POLL_S = 0.2

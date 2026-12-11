@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from mhxy_trade.aiming import AIM_CLICK_ATTEMPTS, AimResult, Aimer, AimLog, SpriteFinder
+from mhxy_trade.assets import load_assets
 from mhxy_trade.digits import enroll_sample
+from mhxy_trade.imaging import paste
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, neutral_rect, park_point,
-                               silver_rect, tab_rect, trade_button_rect)
+                               silver_rect, summon_row_rect, tab_rect, trade_button_rect)
 from mhxy_trade.model import TradeReading
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import AimCursorLost, ReadError, TradeReader
@@ -17,7 +19,7 @@ from mhxy_trade.templates import TemplateStore
 from mhxy_trade.ui_state import detect_view, trade_window_present
 from tests.fakes import (AUTO_CFG, CursorWorld, DirectAimer, FakeClock, ScriptedGame, StubLogbook,
                          closed_frame, popup_overlay, trade_frames)
-from tests.helpers import center, crop_qty, crop_silver, crop_slot, in_rect
+from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot, in_rect
 
 TAB_CENTERS = {center(tab_rect("items")), center(tab_rect("summons"))}
 
@@ -1242,3 +1244,186 @@ def test_a_confirm_timeout_is_announced_as_a_wait_not_as_a_hang(one_item_trade):
     out = _runner_with_status(s, "observe", messages).run_once()
     assert out.kind == "cancelled" and out.reasons == ("CONFIRM_TIMEOUT",)
     assert messages == [f"发现交易窗口，等待对方勾选确认（最多 2 秒）……"]
+
+
+# ---- the cumulative quota ----------------------------------------------------------------------------------------
+def _goods_for(tmp_path, *, target, collected=0):
+    from mhxy_trade.goods import Good, GoodsStore
+    goods = GoodsStore(tmp_path / "goods.json")
+    goods.upsert(Good("物品", "精魄灵石", "图标", "", 100, target=target, collected=collected))
+    return goods
+
+
+def _quota_runner(s, goods):
+    runner = s.runner(mode="auto")
+    runner.goods = goods
+    return runner
+
+
+def test_a_completed_trade_counts_toward_the_quota_and_is_saved(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="gone")
+    goods = _goods_for(tmp_path, target=5)
+    assert _quota_runner(s, goods).run_once().kind == "completed"
+    assert goods.get("物品", "精魄灵石", "").collected == 1
+    from mhxy_trade.goods import GoodsStore
+    assert GoodsStore(tmp_path / "goods.json").get("物品", "精魄灵石", "").collected == 1
+
+
+def test_a_full_row_cancels_the_trade_and_presses_nothing_else(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="gone")
+    goods = _goods_for(tmp_path, target=3, collected=3)
+    out = _quota_runner(s, goods).run_once()
+    assert out.kind == "rejected" and "QUOTA_FULL" in out.reasons
+    assert hits(s.game, trade_button_rect()) == [] and goods.get("物品", "精魄灵石", "").collected == 3
+
+
+def test_a_trade_that_never_closed_is_not_counted(one_item_trade, tmp_path):
+    s = one_item_trade(after_trade="gone")
+    goods = _goods_for(tmp_path, target=5)
+    out = s.runner(mode="fill")
+    out.goods = goods
+    assert out.run_once().kind == "filled" and goods.get("物品", "精魄灵石", "").collected == 0
+
+
+def test_a_summons_only_auto_trade_completes(one_item_trade, fixture_frame):
+    s = one_item_trade(price_table="召唤兽,大海龟,名称,,100\n")
+    s.store.add_summon("大海龟", crop_row(fixture_frame(6), 0))
+    summons = fixture_frame(6).copy()
+    empty = load_assets().empty_summon_row
+    for i in (1, 2):
+        paste(summons, summon_row_rect("other", i), empty)
+    # Fixture 02 keeps the other side confirmed in the items view, where the runner waits for it;
+    # fixture 06 (with rows 1 and 2 blanked) holds the one summon and the same confirmation.
+    s.game.set_view_frames(items=fixture_frame(2), summons=summons)
+    s.cfg = replace(s.cfg, trade_kind="summons")
+
+    outcome = s.runner(mode="auto").run_once()
+
+    assert outcome.kind == "completed" and outcome.total == 100
+    assert s.game.own_confirm_checked   # ticked in the items view after the reader switched back
+    assert [a for a in s.game.actions if a[0] == "type"] == [("type", "100")]
+
+
+# ---- the storage hook after a completed trade ---------------------------------------------------------------
+def test_run_forever_calls_on_completed_after_a_completed_trade_and_the_window_is_gone(one_item_trade):
+    s = one_item_trade()
+    present_at_call = []
+
+    def on_completed():
+        present_at_call.append(trade_window_present(s.game.capture()))
+        s.stop.set()
+
+    s.runner(mode="auto").run_forever(on_completed=on_completed)
+    assert [o.kind for o, _ in s.logbook.records] == ["completed"]
+    assert present_at_call == [False]
+
+
+def test_run_forever_does_not_call_on_completed_for_a_rejected_trade(one_item_trade):
+    s = one_item_trade(other_confirms=False)
+    s.stop = _ClockStop(s.clock, after=70.0)
+    calls = []
+    s.runner(mode="auto").run_forever(on_completed=lambda: calls.append(1))
+    assert calls == []
+    assert [o.kind for o, _ in s.logbook.records] == ["cancelled"]
+
+
+def test_a_callback_that_sets_stop_ends_the_loop(one_item_trade, fixture_frame):
+    s = one_item_trade()
+    items, summons = trade_frames(fixture_frame)
+    s.game.queue_trade(items, summons)
+    calls = []
+
+    def on_completed():
+        calls.append(1)
+        s.stop.set()
+
+    s.runner(mode="auto").run_forever(on_completed=on_completed)
+    assert calls == [1]
+    assert s.game.trades_presented == 1
+
+
+def test_stop_during_confirm_own_aim_capture_reports_stopped_not_cursor_lost(one_item_trade):
+    # Bug from review (3.4): aim_capture in _confirm_own forgot to store last["guard"] when
+    # refused, so a stop triggered during aim_capture was misreported instead of STOPPED.
+    from mhxy_trade.aiming import AimResult, OUTCOME_CURSOR_NOT_FOUND, OUTCOME_PRESSED, OUTCOME_REFUSED
+
+    s = one_item_trade()
+    confirm_calls = 0
+
+    class _StopOnConfirmAimCapture(DirectAimer):
+        def aim_press(self, game, rect, *, capture, move, press, text_field=False, button="left"):
+            nonlocal confirm_calls
+            if rect == checkbox_rect("own", "items"):
+                confirm_calls += 1
+                if confirm_calls == 1:
+                    return AimResult(OUTCOME_CURSOR_NOT_FOUND, rect.center(), (), None, None)
+                s.stop.set()
+                assert capture() is None
+                return AimResult(OUTCOME_REFUSED, rect.center(), (), None, None)
+            return super().aim_press(game, rect, capture=capture, move=move, press=press,
+                                     text_field=text_field, button=button)
+
+    runner = s.runner(mode="fill")
+    runner.aimer = _StopOnConfirmAimCapture()
+    out = runner.run_once()
+    assert out.kind == "aborted" and out.reasons == ("STOPPED",)
+
+
+def test_completed_trade_does_not_burn_extra_samples_parking_a_closed_window(one_item_trade):
+    # Issue 3.3: when pressing 交易 closes the window immediately, don't spend TRADE_WINDOW_SAMPLES
+    # extra settle intervals inside _park_if_window_present before reporting completed.
+    s = one_item_trade()
+    s.cfg = replace(s.cfg, settle_s=0.3)
+    press_times: list[float] = []
+    real_press = s.game.press
+
+    def spy_press():
+        real_press()
+        if s.game.press_points and in_rect(trade_button_rect(), s.game.press_points[-1]):
+            press_times.append(s.clock.now())
+
+    s.game.press = spy_press
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed" and len(press_times) == 1
+    assert s.clock.now() - press_times[0] < s.cfg.settle_s * 2
+
+
+def test_runner_completes_a_trade_on_a_dragged_trade_window(one_item_trade):
+    from mhxy_trade.layout import dialog_rect, reset_trade_origin
+
+    dx, dy = -30, 18
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[(14, -6)], ibeam_over_text=True))
+    r = dialog_rect()
+
+    def shift(frame):
+        out = frame.copy()
+        patch = frame[r.y:r.y + r.h, r.x:r.x + r.w].copy()
+        out[r.y:r.y + r.h, r.x:r.x + r.w] = 0
+        out[r.y + dy:r.y + dy + r.h, r.x + dx:r.x + dx + r.w] = patch
+        return out
+
+    s.game.set_view_frames(items=shift(s.game._frames["items"]),
+                           summons=shift(s.game._frames["summons"]))
+    reset_trade_origin()
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed" and out.total == 100
+
+
+def test_silver_box_falls_back_to_staged_arrow_when_background_window_hides_ibeam(one_item_trade):
+    # Real-machine 2026-12-09 (22:54:00 on background 12007422): hovering the own silver box hid
+    # the blue arrow AND did not draw the I-beam (aim-fail-20261209-225400.png had 0 cursor px).
+    # Aiming the blue arrow just right of the silver box and stepping left 24 px lands inside it.
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[(14, -6)], ibeam_over_text=False))
+    real_paint = s.game._maybe_paint_sprite
+    box = silver_rect("own")
+
+    def paint_no_cursor_in_silver(frame):
+        tip = s.game.cursor_world.tip(s.game.pointer_client())
+        if in_rect(box, tip):
+            return   # cursor disappears inside the edit box in an unfocused background window
+        real_paint(frame)
+
+    s.game._maybe_paint_sprite = paint_no_cursor_in_silver
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed" and out.total == 100
+    assert any(in_rect(box, p) for p in s.game.press_points)

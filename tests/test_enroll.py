@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from mhxy_trade.aiming import Aimer, SpriteFinder
 from mhxy_trade.assets import load_assets
 from mhxy_trade.digits import segment_glyphs
 from mhxy_trade.enroll import (EnrollError, enroll_digits, enroll_item, enroll_summon,
@@ -9,7 +10,7 @@ from mhxy_trade.enroll import (EnrollError, enroll_digits, enroll_item, enroll_s
 from mhxy_trade.pricebook import PriceBook, PriceRow
 from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
-from tests.fakes import FakeClock, ScriptedGame
+from tests.fakes import CursorWorld, DirectAimer, FakeClock, ScriptedGame, three_item_base, tooltip_over
 from tests.helpers import crop_qty, crop_row, crop_silver, crop_slot, paste_glyphs
 
 # The Task 7 reference price table.
@@ -317,33 +318,33 @@ def test_enroll_digits_read_back_rejects_a_wrong_non_target_digit(tmp_path):
 def test_enroll_variant_requires_hover_row_in_table(tmp_path, fixture_frame):
     game, store = hovering(fixture_frame(7), slot=0), TemplateStore(tmp_path)
     with pytest.raises(EnrollError):
-        enroll_variant(game, store, BOOK, "材料甲", "x", 0, tmp_path)          # not a 悬停 item
+        enroll_variant(game, store, BOOK, "材料甲", "x", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())          # not a 悬停 item
     with pytest.raises(EnrollError):
-        enroll_variant(game, store, BOOK, "魔兽要诀", "技能丙", 0, tmp_path)   # variant not in the table
+        enroll_variant(game, store, BOOK, "魔兽要诀", "技能丙", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())   # variant not in the table
 
 
 def test_enroll_variant_detects_unstable_tooltip(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     frame = fixture_frame(7)
     store.add_icon("魔兽要诀", crop_slot(frame, 0))
-    enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
     flipped = flip_one_text_pixel(frame)
     with pytest.raises(EnrollError):
-        enroll_variant(hovering(flipped, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+        enroll_variant(hovering(flipped, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
 
 
 def test_enroll_variant_rejects_a_wrong_slot_icon(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     store.add_icon("魔兽要诀", crop_slot(fixture_frame(8), 0))     # not what fixture 7 slot 0 shows
     with pytest.raises(EnrollError):
-        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
     assert store.variants("魔兽要诀") == []
 
 
 def test_enroll_variant_requires_an_enrolled_icon(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     with pytest.raises(EnrollError) as e:
-        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+        enroll_variant(hovering(fixture_frame(7), slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
     assert "enroll item" in str(e.value)
     assert store.variants("魔兽要诀") == []
 
@@ -355,7 +356,7 @@ def test_enroll_variant_rejects_signature_of_another_variant(tmp_path, fixture_f
     store.add_variant("魔兽要诀", "技能甲",
                       variant_signature(text_mask(frame, find_tooltip(frame, 0))))
     with pytest.raises(EnrollError) as e:
-        enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能乙", 0, tmp_path)
+        enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能乙", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
     # The dedicated guard names the conflicting variant; add_variant's generic ValueError
     # would not be enough to prove this check ran.
     assert "技能甲" in str(e.value) and "不能再录成" in str(e.value)
@@ -367,7 +368,7 @@ def test_enroll_variant_stores_signature_and_screenshot(tmp_path, fixture_frame)
     store = TemplateStore(tmp_path)
     frame = fixture_frame(7)
     store.add_icon("魔兽要诀", crop_slot(frame, 0))
-    image_path = enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    image_path = enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path, aimer=DirectAimer(), clock=FakeClock())
     assert store.variants("魔兽要诀") == ["技能甲"]
     expected = variant_signature(text_mask(frame, find_tooltip(frame, 0)))
     assert store.match_variant("魔兽要诀", expected) == "技能甲"
@@ -382,4 +383,100 @@ def test_enroll_variant_requires_a_visible_tooltip(tmp_path, fixture_frame):
     game.set_view_frames(items=frame)
     with pytest.raises(EnrollError):
         enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path,
-                       clock=FakeClock(), step_timeout_s=1)
+                       aimer=DirectAimer(), clock=FakeClock(), step_timeout_s=1)
+
+
+def aimed_variant_scene(fixture_frame, tmp_path, world):
+    idle = three_item_base(fixture_frame)
+    store = TemplateStore(tmp_path / "store")
+    store.add_icon("魔兽要诀", crop_slot(idle, 0))
+    game = ScriptedGame(cursor_world=world)
+    game.set_view_frames(items=idle, hover={0: tooltip_over(idle, fixture_frame(7), 0),
+                                            1: tooltip_over(idle, fixture_frame(8), 1)})
+    return game, store
+
+
+def test_enroll_variant_aims_the_tip_onto_the_slot_before_reading(tmp_path, fixture_frame):
+    game, store = aimed_variant_scene(fixture_frame, tmp_path, CursorWorld(offsets=[(40, 10)]))
+    clock = FakeClock()
+    enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path / "out",
+                   aimer=Aimer(SpriteFinder.from_assets(), clock), clock=clock,
+                   settle_s=0.05, step_timeout_s=1)
+    f7 = fixture_frame(7)
+    expected = variant_signature(text_mask(f7, find_tooltip(f7, 0)))
+    assert store.match_variant("魔兽要诀", expected) == "技能甲"      # slot 0's text, not slot 1's
+    assert game.press_points == []
+
+
+def test_enroll_variant_stores_nothing_when_the_cursor_cannot_be_found(tmp_path, fixture_frame):
+    # Review focus 5.
+    game, store = aimed_variant_scene(fixture_frame, tmp_path, CursorWorld(sprite_visible=False))
+    clock = FakeClock()
+    with pytest.raises(EnrollError) as e:
+        enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path / "out",
+                       aimer=Aimer(SpriteFinder.from_assets(), clock), clock=clock,
+                       settle_s=0.05, step_timeout_s=1)
+    assert "找不到游戏光标" in str(e.value) and "没有录入任何内容" in str(e.value)
+    assert store.variants("魔兽要诀") == [] and not (tmp_path / "out").exists()
+
+
+def test_enroll_variant_stops_when_the_game_window_is_gone(tmp_path, fixture_frame):
+    game, store = aimed_variant_scene(fixture_frame, tmp_path, CursorWorld())
+    game.window_ok_flag = False
+    with pytest.raises(EnrollError) as e:
+        enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path / "out",
+                       aimer=DirectAimer(), clock=FakeClock())
+    assert "已关闭" in str(e.value) and store.variants("魔兽要诀") == []
+
+
+def test_enroll_variant_replace_overwrites_a_stale_signature(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    frame = fixture_frame(7)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))
+    store.add_variant("魔兽要诀", "技能甲", b"old-signature-with-title")
+    args = (hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path)
+    with pytest.raises(EnrollError):                       # without replace the old one is kept
+        enroll_variant(*args, aimer=DirectAimer(), clock=FakeClock())
+    enroll_variant(*args, aimer=DirectAimer(), clock=FakeClock(), replace=True)
+    expected = variant_signature(text_mask(frame, find_tooltip(frame, 0)))
+    assert store.match_variant("魔兽要诀", expected) == "技能甲"
+
+
+def test_enroll_variant_replace_still_refuses_another_variants_signature(tmp_path, fixture_frame):
+    store = TemplateStore(tmp_path)
+    frame = fixture_frame(7)
+    store.add_icon("魔兽要诀", crop_slot(frame, 0))
+    store.add_variant("魔兽要诀", "技能甲", variant_signature(text_mask(frame, find_tooltip(frame, 0))))
+    with pytest.raises(EnrollError):
+        enroll_variant(hovering(frame, slot=0), store, BOOK, "魔兽要诀", "技能乙", 0, tmp_path,
+                       aimer=DirectAimer(), clock=FakeClock(), replace=True)
+    assert store.variants("魔兽要诀") == ["技能甲"]
+
+
+def test_enroll_variant_works_on_a_dragged_trade_window(tmp_path, fixture_frame):
+    from mhxy_trade.layout import dialog_rect
+    from mhxy_trade.model import Rect
+    from tests.fakes import paste
+
+    dx, dy = 35, 20
+    idle = three_item_base(fixture_frame)
+    r = dialog_rect()
+    moved_idle = idle.copy()
+    patch = idle[r.y:r.y + r.h, r.x:r.x + r.w].copy()
+    moved_idle[r.y:r.y + r.h, r.x:r.x + r.w] = 0
+    moved_idle[r.y + dy:r.y + dy + r.h, r.x + dx:r.x + dx + r.w] = patch
+    f7 = fixture_frame(7)
+    box = find_tooltip(f7, 0)
+    moved_hover = moved_idle.copy()
+    paste(moved_hover, Rect(box.x + dx, box.y + dy, box.w, box.h), box.crop(f7).copy())
+
+    store = TemplateStore(tmp_path / "store")
+    store.add_icon("魔兽要诀", crop_slot(idle, 0))
+    game = ScriptedGame(cursor_world=CursorWorld(offsets=[(20, 8)]))
+    game.set_view_frames(items=moved_idle, hover={0: moved_hover})
+    clock = FakeClock()
+    enroll_variant(game, store, BOOK, "魔兽要诀", "技能甲", 0, tmp_path / "out",
+                   aimer=Aimer(SpriteFinder.from_assets(), clock), clock=clock,
+                   settle_s=0.05, step_timeout_s=1)
+    expected = variant_signature(text_mask(f7, box))
+    assert store.match_variant("魔兽要诀", expected) == "技能甲"

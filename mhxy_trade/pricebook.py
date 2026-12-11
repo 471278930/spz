@@ -9,6 +9,7 @@ exactly.
 from __future__ import annotations
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,8 +55,13 @@ class PriceBook:
 
     @classmethod
     def load(cls, path: Path) -> PriceBook:
-        with open(path, encoding="utf-8-sig", newline="") as f:
-            records = list(enumerate(csv.reader(f), start=1))
+        raw = Path(path).read_bytes()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # Excel's plain "CSV" save is GBK on a Chinese Windows; read it as is, never ask to convert.
+            text = raw.decode("gb18030")
+        records = list(enumerate(csv.reader(io.StringIO(text, newline="")), start=1))
 
         if not records:
             raise PriceBookError(1, "missing header")

@@ -2,9 +2,29 @@
 # 复制成 config.toml 后按需修改。模板库和价格表都放在 data_dir 里：
 #   data_dir/index.json、icons/、summons/、glyphs/   （由 enroll 命令生成）
 #   data_dir/price.csv                                （手工维护的价格表）
+# 时间服用 data/，畅玩服用 data_changwan/，两套素材与货物清单互不相通。
 
 # 运行模式：observe（观察，不做任何交易操作）、fill（填价并勾选，不点交易）、auto（全自动）
 mode = "observe"
+
+# 游戏客户端版本：time（时间服，默认）或 changwan（畅玩服）。
+# 两服的交易窗口、背包、仓库布局不同，模板库与货物清单也完全独立。
+# 命令行使用畅玩服时，把下面的 data_dir 改成 "data_changwan"（图形界面会自动切换）。
+server = "time"
+
+# 交易品类：items（只交易物品）、summons（只交易召唤兽）、both（两者都交易，默认）。
+# 只交易某一类时，另一类不读取、也不算钱。
+# trade_kind = "both"
+
+# 背包占用达到这个格数时，自动模式在成交后去仓库存物；0 = 关闭自动存仓。
+storage_threshold = 17
+
+# 非交易空闲间隙定时自动喊话：开启后先立刻喊一次，之后每隔 shout_interval_s + 3~5 秒随机抖动再喊。
+# auto_shout = false
+# shout_interval_s = 30
+# shout_jitter_min_s = 3
+# shout_jitter_max_s = 5
+# shout_text = "#Y天台收兽决=====3W"
 
 # 单笔交易允许支付的银两上限。全自动（auto）之前必须填写。
 # max_total = 50000

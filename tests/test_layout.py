@@ -155,7 +155,8 @@ def test_park_point_is_away_from_every_ui_panel():
     panels = [
         dialog_rect(),
         Rect(0, 40, 107, 230),        # left-side (bag/activity) panels
-        Rect(850, 40, 186, 280),      # right icon column and quest tracker
+        Rect(850, 112, 186, 208),     # right icon column and quest tracker (below the player portrait,
+                                      # the one read-only spot the pointer is parked on)
         Rect(960, 690, 76, 70),       # round bottom-right button
         Rect(0, 648, CLIENT_W, 107),  # bottom chat panel
         Rect(0, 755, CLIENT_W, 76),   # bottom hotbar
@@ -164,14 +165,26 @@ def test_park_point_is_away_from_every_ui_panel():
         assert not (panel.x <= x < panel.x + panel.w and panel.y <= y < panel.y + panel.h), panel
 
 
-def test_park_point_lies_on_scene_pixels_in_fixture_01(fixture_frame):
-    # Fixture 01 is the client area exactly; (900, 580) is grass: its 11x11 neighbourhood has many
-    # distinct colours (scene texture), unlike a flat UI panel.
-    f1 = fixture_frame(1)
+@pytest.mark.parametrize("offset", [(0, 0), (30, 17), (-40, 20), (25, -25), (19, 66), (30, 70), (-40, -30)])
+def test_the_cursor_is_found_at_the_park_point_even_with_a_large_offset(fixture_frame, offset):
+    # Live: the game's cursor tip sat (19,66) and (30,66) from the pointer and was outside the search
+    # window, so the start-up check failed.  The park point must be far enough from every edge of the
+    # client that such a tip is never clipped, and the search window must cover it.
+    from mhxy_trade.aiming import SETUP_ROI_PAD, SpriteFinder, aim_roi
+    from tests.helpers import paint_cursor
     x, y = park_point()
-    patch = f1[y - 5:y + 6, x - 5:x + 6].reshape(-1, 3)
-    assert len(np.unique(patch, axis=0)) >= 16
-    assert tuple(int(c) for c in f1[y, x]) == (102, 147, 50)
+    tip = (x + offset[0], y + offset[1])
+    finder = SpriteFinder.from_assets()
+    for n in range(1, 10):
+        frame = fixture_frame(n)
+        paint_cursor(frame, tip)
+        hit = finder.find(frame, aim_roi(Rect(x, y, 1, 1), SETUP_ROI_PAD))
+        assert hit is not None and hit[:2] == tip, n
+
+
+def test_park_point_keeps_a_wide_margin_to_the_client_edges():
+    x, y = park_point()
+    assert 100 <= x <= CLIENT_W - 100 and 100 <= y <= CLIENT_SIZE[1] - 100
 
 
 def test_neutral_rect_is_static_clear_and_big_enough(fixture_frame):
@@ -252,3 +265,16 @@ def test_assets_have_the_layout_sizes():
     assert a.cursor_ibeam_mask.shape == (22, 5, 3)
     assert set(np.unique(a.cursor_ibeam_mask).tolist()) == {0, 255}
     assert int((a.cursor_ibeam_mask[:, :, 0] == 255).sum()) == 30
+
+
+def test_chat_input_rect_matches_both_servers_and_ignores_trade_origin():
+    from mhxy_trade.server import use_server
+
+    layout.set_trade_origin((-30, 15))
+    try:
+        with use_server("time"):
+            assert layout.chat_input_rect() == Rect(100, 802, 502, 21)
+        with use_server("changwan"):
+            assert layout.chat_input_rect() == Rect(89, 801, 371, 23)
+    finally:
+        layout.reset_trade_origin()

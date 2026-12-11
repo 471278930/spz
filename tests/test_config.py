@@ -100,6 +100,7 @@ settle_s = 0.1
 finalize_timeout_s = 12
 foreground_wait_s = 7
 stop_hotkey = "ctrl+f9"
+trade_kind = "items"
 data_dir = "d:/data"
 log_dir = "d:/logs"
 
@@ -116,6 +117,7 @@ log_dir = "d:/logs"
     assert cfg.finalize_timeout_s == 12.0
     assert cfg.foreground_wait_s == 7.0 and isinstance(cfg.foreground_wait_s, float)
     assert cfg.stop_hotkey == "ctrl+f9"
+    assert cfg.trade_kind == "items"
     assert cfg.data_dir == Path("d:/data") and cfg.log_dir == Path("d:/logs")
     assert cfg.tooltip_lines == {"魔兽要诀": (0, -1), "九眼天珠": (1,)}
 
@@ -193,3 +195,110 @@ def test_the_example_config_no_longer_mentions_the_old_switch():
 def test_invalid_toml_is_wrapped_as_config_error(tmp_path):
     with pytest.raises(ConfigError):
         Config.load(write(tmp_path, "mode = observe\n"))
+
+
+def test_trade_kind_defaults_to_both(tmp_path):
+    cfg = Config.load(write(tmp_path, 'mode = "observe"\n'))
+    assert cfg.trade_kind == "both"
+
+
+@pytest.mark.parametrize("kind", ["items", "summons", "both"])
+def test_trade_kind_is_loaded(tmp_path, kind):
+    cfg = Config.load(write(tmp_path, f'mode = "observe"\ntrade_kind = "{kind}"\n'))
+    assert cfg.trade_kind == kind
+
+
+def test_unknown_trade_kind_is_refused_naming_the_key(tmp_path):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "observe"\ntrade_kind = "全部"\n'))
+    assert "trade_kind" in str(e.value)
+
+
+def test_direct_bad_trade_kind_is_refused():
+    with pytest.raises(ConfigError) as e:
+        Config(mode="observe", trade_kind="summon")
+    assert "trade_kind" in str(e.value)
+
+
+def test_storage_threshold_defaults_to_17_and_accepts_zero():
+    assert Config(mode="observe").storage_threshold == 17
+    assert Config(mode="observe", storage_threshold=0).storage_threshold == 0
+
+
+def test_storage_threshold_rejects_negative_and_non_int():
+    with pytest.raises(ConfigError):
+        Config(mode="observe", storage_threshold=-1)
+    with pytest.raises(ConfigError):
+        Config(mode="observe", storage_threshold=True)
+    with pytest.raises(ConfigError):
+        Config(mode="observe", storage_threshold="17")
+
+
+def test_storage_threshold_is_loaded_and_parsed_strictly(tmp_path):
+    assert Config.load(write(tmp_path, 'mode = "observe"\nstorage_threshold = 19\n')).storage_threshold == 19
+    assert Config.load(write(tmp_path, 'mode = "observe"\nstorage_threshold = 0\n')).storage_threshold == 0
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "observe"\nstorage_threshold = -1\n'))
+    assert "storage_threshold" in str(e.value)
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "observe"\nstorage_threshold = "17"\n'))
+    assert "storage_threshold" in str(e.value)
+
+
+def test_server_defaults_to_time():
+    assert Config(mode="observe").server == "time"
+
+
+def test_server_is_loaded_and_validated(tmp_path):
+    assert Config.load(write(tmp_path, 'mode = "observe"\nserver = "changwan"\n')).server == "changwan"
+    assert Config.load(write(tmp_path, 'mode = "observe"\nserver = "time"\n')).server == "time"
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, 'mode = "observe"\nserver = "free"\n'))
+    assert "server" in str(e.value)
+
+
+def test_direct_bad_server_is_refused():
+    with pytest.raises(ConfigError) as e:
+        Config(mode="observe", server="free")
+    assert "server" in str(e.value)
+    with pytest.raises(ConfigError):
+        Config(mode="observe", server=1)
+
+
+def test_auto_shout_defaults_and_loading(tmp_path):
+    default_cfg = Config(mode="observe")
+    assert default_cfg.auto_shout is False
+    assert default_cfg.shout_interval_s == 30.0
+    assert default_cfg.shout_jitter_min_s == 3.0
+    assert default_cfg.shout_jitter_max_s == 5.0
+    assert default_cfg.shout_text == ""
+
+    loaded = Config.load(write(tmp_path, """\
+mode = "observe"
+auto_shout = true
+shout_interval_s = 25
+shout_jitter_min_s = 3
+shout_jitter_max_s = 5.5
+shout_text = "#Y天台收兽决=====3W"
+"""))
+    assert loaded.auto_shout is True
+    assert loaded.shout_interval_s == 25.0
+    assert loaded.shout_jitter_min_s == 3.0
+    assert loaded.shout_jitter_max_s == 5.5
+    assert loaded.shout_text == "#Y天台收兽决=====3W"
+
+
+@pytest.mark.parametrize("line,key", [
+    ('auto_shout = "yes"', "auto_shout"),
+    ("auto_shout = 1", "auto_shout"),
+    ("shout_interval_s = 0", "shout_interval_s"),
+    ("shout_interval_s = -5", "shout_interval_s"),
+    ("shout_interval_s = true", "shout_interval_s"),
+    ("shout_jitter_min_s = -1", "shout_jitter_min_s"),
+    ("shout_jitter_min_s = 6\nshout_jitter_max_s = 5", "shout_jitter"),
+    ("shout_text = 123", "shout_text"),
+])
+def test_bad_shout_config_values_are_rejected(tmp_path, line, key):
+    with pytest.raises(ConfigError) as e:
+        Config.load(write(tmp_path, f'mode = "observe"\n{line}\n'))
+    assert key in str(e.value)

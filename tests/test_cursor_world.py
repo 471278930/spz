@@ -5,8 +5,11 @@ import pytest
 
 from mhxy_trade import layout, ui_state
 from mhxy_trade.aiming import SpriteFinder, aim_roi
+from mhxy_trade.layout import slot_rect
 from mhxy_trade.model import Rect
-from tests.fakes import AIM_CONTROL_RECTS, NATIVE_CURSOR_TIPS, CursorWorld, ScriptedGame
+from mhxy_trade.tooltip import find_tooltip
+from tests.fakes import (AIM_CONTROL_RECTS, NATIVE_CURSOR_TIPS, CursorWorld, ScriptedGame,
+                         three_item_base, tooltip_over)
 
 SUMMONS_CENTRE = layout.tab_rect("summons").center()
 
@@ -102,3 +105,23 @@ def test_native_sprites_in_fixtures_01_to_06_never_sit_fully_inside_an_aim_roi(n
         roi = aim_roi(rect)
         inside = (roi.x <= tx and tx + 27 <= roi.x + roi.w and roi.y <= ty and ty + 27 <= roi.y + roi.h)
         assert not inside, f"fixture {n:02d}'s own cursor sits inside the aim window of {rect}"
+
+
+def test_a_slot_is_hovered_by_the_tip_not_the_pointer(fixture_frame):
+    game = ScriptedGame(cursor_world=CursorWorld(offsets=[(40, 10)]))
+    idle = three_item_base(fixture_frame)
+    game.set_view_frames(items=idle, hover={0: tooltip_over(idle, fixture_frame(7), 0),
+                                            1: tooltip_over(idle, fixture_frame(8), 1)})
+    cx, cy = slot_rect("other", 0).center()
+    game.move_to(cx, cy)                          # the pointer is in slot 0, the tip (+40,+10) in slot 1
+    assert find_tooltip(game.capture(), 1) is not None
+    game.move_to(cx - 40, cy - 10)                # now the tip is on slot 0's centre
+    assert find_tooltip(game.capture(), 0) is not None
+
+
+def test_a_pointer_hit_world_hovers_by_the_pointer(fixture_frame):
+    game = ScriptedGame(cursor_world=CursorWorld(offsets=[(40, 10)], hit="pointer"))
+    idle = three_item_base(fixture_frame)
+    game.set_view_frames(items=idle, hover={0: tooltip_over(idle, fixture_frame(7), 0)})
+    game.move_to(*slot_rect("other", 0).center())
+    assert find_tooltip(game.capture(), 0) is not None

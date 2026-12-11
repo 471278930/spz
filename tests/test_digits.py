@@ -143,6 +143,23 @@ def test_read_number_splits_two_touching_glyphs(tmp_path, fixture_frame):
     assert read_number(box, "silver", store) == NumberRead("number", 10)
 
 
+def test_read_number_splits_flush_adjacent_glyphs_without_dropping_a_column(tmp_path, fixture_frame):
+    """Live 2026-12-06 (60200 / 70200): '0' and '2' sit flush with 0 blank columns between them;
+    dropping a valley column shaved off the first column of '2' and made both sums unreadable.
+    """
+    store = TemplateStore(tmp_path)
+    enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
+    glyphs = store.glyphs("silver")
+    box = _blank_box(fixture_frame, "silver")
+    # Place "1" and "0" completely flush (0 gap, no bridging column) inside the trimmed interior.
+    g1, g0 = glyphs["1"], glyphs["0"]
+    y0, x0 = 5, 10
+    box[y0:y0 + g1.shape[0], x0:x0 + g1.shape[1]] = g1
+    box[y0:y0 + g0.shape[0], x0 + g1.shape[1]:x0 + g1.shape[1] + g0.shape[1]] = g0
+
+    assert read_number(box, "silver", store) == NumberRead("number", 10)
+
+
 def test_read_number_rejects_a_segment_with_two_valid_splits(tmp_path, fixture_frame):
     store = TemplateStore(tmp_path)
     enroll_sample(crop_silver(fixture_frame(4), "own"), store, "silver", "100")
@@ -213,7 +230,8 @@ def test_glyph_mask_must_match_exactly_without_tolerance(tmp_path, fixture_frame
     enroll_sample(box, store, "silver", "0")
 
     zero = segment_glyphs(box)[0]
-    bg = np.array([184, 180, 224], dtype=np.uint8)
+    colours, counts = np.unique(zero.reshape(-1, 3), axis=0, return_counts=True)
+    bg = colours[np.argmax(counts)]
     fg = (zero != bg).any(axis=2)
     h, w = fg.shape
     interior = [(y, x) for y in range(1, h - 1) for x in range(1, w - 1) if fg[y, x]]
@@ -391,3 +409,32 @@ def test_caret_between_digits_does_not_corrupt_the_number(tmp_path, fixture_fram
     box = _caret_bar_box(box, gap_start + 2)       # centred in the 6 px gap
 
     assert read_number(box, "silver", store) == NumberRead("number", 50)
+
+
+def _digit_box(background) -> np.ndarray:
+    """A 20x40 quantity box with one 7x11 vertical glyph, over the given background rows."""
+    box = np.zeros((20, 40, 3), np.uint8)
+    for y in range(20):
+        box[y, :] = background[y % len(background)]
+    box[4:15, 10:17] = (255, 255, 255)
+    return box
+
+
+def test_striped_rows_are_removed_like_a_solid_background(tmp_path):
+    """The Changwan other-side silver box alternates two background colours by row parity."""
+    solid = _digit_box([(177, 184, 200)])
+    striped = _digit_box([(47, 55, 78), (51, 62, 87)])
+    store = TemplateStore(tmp_path)
+    enroll_sample(solid, store, "qty", "1")
+    assert read_number(striped, "qty", store) == NumberRead("number", 1)
+    assert read_number(solid, "qty", store) == NumberRead("number", 1)
+
+
+def test_a_two_tone_but_not_striped_box_keeps_the_old_background_rule():
+    """Only a clean row-parity split counts as a striped background; noise stays noise."""
+    box = _digit_box([(177, 184, 200)])
+    box[0::2, :20] = (47, 55, 78)       # half of every even row, not a full-row stripe
+    from mhxy_trade.digits import _foreground
+    mask = _foreground(box)
+    assert mask.any()
+    assert not mask[5:, :].all()        # the glyph-free lower area is not all foreground

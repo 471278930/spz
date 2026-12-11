@@ -103,3 +103,24 @@ def test_icon_badge_masking_still_rejects_a_different_icon(tmp_path, fixture_fra
     store = TemplateStore(tmp_path)
     store.add_icon("甲", _with_stack_badge(crop_slot(fixture_frame(2), 0)))
     assert store.match_icon(crop_slot(fixture_frame(8), 0)) == []
+
+
+def test_changwan_icon_match_tolerates_tiny_subpixel_border_drift(tmp_path):
+    # Real-machine 2026-12-09 (22:43:32 on 12007422): 1 pixel at (3, 53) of Changwan's 56x56 slot
+    # differed by 1 RGB unit ([142,151,187] vs [143,152,188]), causing a false UNKNOWN_ITEM.
+    from mhxy_trade.server import use_server
+
+    icon = np.full((56, 56, 3), 150, dtype=np.uint8)
+    icon[10:46, 10:46] = (40, 120, 200)
+    drifted = icon.copy()
+    drifted[53, 3] = (149, 149, 149)
+    different = icon.copy()
+    different[20:40, 20:40] = (220, 40, 40)
+
+    store = TemplateStore(tmp_path)
+    store.add_icon("制造指南书", icon)
+    with use_server("changwan"):
+        assert store.match_icon(drifted) == ["制造指南书"]
+        assert store.match_icon(different) == []
+    with use_server("time"):
+        assert store.match_icon(drifted) == []   # time server stays exact

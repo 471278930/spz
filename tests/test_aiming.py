@@ -317,6 +317,36 @@ def test_a_refused_press_is_reported_as_refused():
     assert result.outcome == "REFUSED"
 
 
+def test_aim_hover_aims_and_never_presses():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer,
+                           press=lambda: pytest.fail("a hover must never press"))
+    aimer = make_aimer(world)
+    result = aimer.aim_hover(game, RECT, capture=world.capture, move=world.move)
+    assert result.outcome == "aimed" and result.tip == (335, 111)
+    assert aimer.last is result
+    assert world.events[-1] == ("capture",)      # the last thing is a measurement: the pointer stays put
+
+
+def test_aim_hover_reports_a_lost_cursor_and_a_refusal():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    lost = make_aimer(world, visible=False).aim_hover(game, RECT, capture=world.capture, move=world.move)
+    assert lost.outcome == "CURSOR_NOT_FOUND"
+    refused = make_aimer(world).aim_hover(game, RECT, capture=lambda: None, move=world.move)
+    assert refused.outcome == "REFUSED"
+
+
+def test_tip_inside_now_is_true_only_for_a_found_tip_inside_the_rect():
+    world = World([(12, -5)], reroll=False, start=(323, 116))      # tip (335, 111): RECT's centre
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    assert make_aimer(world).tip_inside_now(game, RECT, capture=world.capture) is True
+    assert make_aimer(world, visible=False).tip_inside_now(game, RECT, capture=world.capture) is False
+    assert make_aimer(world).tip_inside_now(game, RECT, capture=lambda: None) is False
+    world.pointer = (200, 200)                                     # tip (212, 195): outside RECT
+    assert make_aimer(world).tip_inside_now(game, RECT, capture=world.capture) is False
+
+
 class _TextAwareFinder(WorldFinder):
     def __init__(self, world):
         super().__init__(world)
@@ -369,6 +399,19 @@ def test_press_in_place_refuses_when_the_pointer_moved_after_the_last_measuremen
     assert result.outcome == "NOT_CONVERGED"            # an aim failure to retry, not a guard refusal
 
 
+def test_aim_press_right_uses_right_press_in_place():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    pressed = []
+    game = SimpleNamespace(pointer_client=world.read_pointer,
+                           press=lambda: pressed.append("left"),
+                           right_press=lambda: pressed.append("right"))
+    aimer = make_aimer(world)
+    result = aimer.aim_press(game, RECT, capture=world.capture, move=world.move,
+                             press=lambda: aimer.press_in_place(game), button="right")
+    assert result.outcome == "pressed"
+    assert pressed == ["right"]
+
+
 def test_log_without_a_last_result_or_a_log_does_nothing(tmp_path):
     world = World([(12, -5)], reroll=False, start=(335, 111))
     make_aimer(world).log("x")                                    # no AimLog
@@ -383,6 +426,11 @@ def test_describe_aim_attempts_is_chinese_and_counts_every_try():
         "尝试 5 次：第 1 次找不到游戏光标、第 2 次瞄准未收敛、第 3 次已点击但未命中、"
         "第 4 次命中、第 5 次已点击（无法验证）")
     assert describe_aim_attempts([]) == "尝试 0 次：无"
+
+
+def test_describe_aim_attempts_covers_hover_attempts():
+    assert describe_aim_attempts([("aimed", True), ("aimed", False)]) == (
+        "尝试 2 次：第 1 次读到提示框、第 2 次没读到提示框（或光标已离开这一格）")
 
 
 def test_all_cursor_lost():
@@ -412,3 +460,10 @@ def test_build_aimer_refuses_when_the_cursor_cannot_be_found(fixture_frame, tmp_
     with pytest.raises(AimSetupError, match="找不到游戏光标"):
         build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
     assert not any(a[0] == "press" for a in game.actions)
+
+
+def test_build_aimer_saves_the_frame_it_could_not_find_the_cursor_in(fixture_frame, tmp_path):
+    game = _check_game(fixture_frame, CursorWorld(sprite_visible=False))
+    with pytest.raises(AimSetupError):
+        build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
+    assert list((tmp_path / "diag").glob("aim-setup-fail-*.png"))

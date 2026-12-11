@@ -22,7 +22,9 @@ from .model import Image, Rect
 from .templates import TemplateStore
 
 # The frame is drawn in the same near-white as white text: only a long straight run distinguishes it.
-_FRAME_MIN_CHANNEL = 200
+# The time server's border is 248,252,248; the Changwan server's is a flat 187,187,187, so the floor
+# is 180 (validated against all time-server fixtures 01-09: no false positive).
+_FRAME_MIN_CHANNEL = 180
 _MIN_ROW_RUN = 150          # observed frame width 314 px; a text line never forms a run this long
 _MIN_COL_RUN = 80           # observed frame height 168-170 px
 _MIN_FRAME_HEIGHT = 40
@@ -35,6 +37,11 @@ _TEXT_MIN_CHANNEL = 200     # white text (255,255,255) and frame white (248,252,
 _YELLOW_MAX_BLUE = 120      # yellow text (255,255,0)/(255,255,1); excludes every channel of the 0..89 noise
 
 _SIG_MAGIC = b"mhxy-tooltip-v1\n"
+# Which text bands identify a variant when the config names none: only the last one (the description
+# and the "所带技能"/"五行" line).  The title is not compared: variants are looked up per item, and its
+# yellow edge pixels follow whatever the semi-transparent box covers, so the same tooltip over another
+# slot differed from the enrolled one by a few title pixels and matched nothing.
+DEFAULT_LINES: tuple[int, ...] = (-1,)
 
 
 def _longest_run(flags: np.ndarray) -> int:
@@ -129,7 +136,7 @@ def _line_segments(mask: np.ndarray) -> list[tuple[int, int]]:
     return segments
 
 
-def variant_signature(mask: np.ndarray, lines: tuple[int, ...] = (0, -1)) -> bytes:
+def variant_signature(mask: np.ndarray, lines: tuple[int, ...] = DEFAULT_LINES) -> bytes:
     """Canonical bytes for the selected text lines of `mask`; independent of where the mask sits.
 
     Lines are the row bands of the horizontal projection. `lines` indexes them (negative indices allowed;
@@ -166,7 +173,7 @@ class TooltipRead:
 
 
 def read_tooltip(frame: Image, slot_index: int, item: str, store: TemplateStore,
-                 lines: tuple[int, ...] = (0, -1)) -> TooltipRead:
+                 lines: tuple[int, ...] = DEFAULT_LINES) -> TooltipRead:
     """Find the slot's tooltip and look its text up among `item`'s enrolled variants.
 
     A present tooltip whose text cannot be used (no text bands, or `lines` names a band it does not have) is

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Literal, Protocol, Sequence
 
 import numpy as np
 
@@ -51,6 +51,9 @@ class TradeReading:
     other_silver: int | None
     # keys like "item0", "summon1": raw crops of unreadable slots/rows, for logging
     unknown_crops: dict[str, Image] = field(default_factory=dict, compare=False, repr=False)
+    own_summons_non_empty: bool = field(default=False, compare=False)
+    # Clean parked other-side crops captured during reading; re-verified before silver/confirm/trade.
+    offer_snapshot: tuple[Image, ...] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -66,8 +69,13 @@ class Game(Protocol):
     def move_path_to(self, x: int, y: int) -> None: ...  # a paced walk onto the point
     def pointer_client(self) -> tuple[int, int]: ...  # the OS pointer, client coordinates
     def press(self) -> None: ...  # left button down and up right where the pointer is
+    def right_press(self) -> None: ...  # right button down and up right where the pointer is
+    def tap_keys(self, keys: Sequence[str]) -> None: ...  # press keys in order, release in reverse
     def type_digits(self, text: str) -> None: ...
     def press_backspaces(self, times: int) -> None: ...
+    def clear_chat_text(self, times: int = 20) -> None: ...
+    def input_chat_text(self, text: str) -> None: ...
+    def submit_chat(self) -> None: ...
     def window_ok(self) -> bool: ...
 
 

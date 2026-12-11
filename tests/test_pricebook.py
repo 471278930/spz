@@ -82,3 +82,10 @@ def test_duplicate_summon_row_rejected(tmp_path):
 def test_empty_file_rejected(tmp_path):
     with pytest.raises(PriceBookError) as e: PriceBook.load(write(tmp_path, ""))
     assert e.value.row == 1
+
+
+def test_a_gbk_file_saved_by_excel_is_read_without_converting_it(tmp_path):
+    path = tmp_path / "price.csv"
+    path.write_bytes("类别,名称,识别方式,变体,单价\n物品,魔兽要诀,悬停,否定信仰,10000\n".encode("gbk"))
+    book = PriceBook.load(path)
+    assert book.variants("魔兽要诀") == ["否定信仰"] and book.item_price("魔兽要诀", "否定信仰") == 10000

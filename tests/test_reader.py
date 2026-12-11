@@ -8,7 +8,7 @@ import pytest
 from mhxy_trade.aiming import AIM_CLICK_ATTEMPTS, AimLog, Aimer, SpriteFinder
 from mhxy_trade.clicking import VERIFY_POLLS
 from mhxy_trade.digits import NumberRead, enroll_sample, read_number
-from mhxy_trade.imaging import load_png
+from mhxy_trade.imaging import load_png, paste
 from mhxy_trade.layout import slot_rect, tab_rect
 from mhxy_trade.pricebook import PriceBook
 from mhxy_trade.reader import AimCursorLost, ReadError, TradeReader, is_plausible_frame
@@ -16,7 +16,7 @@ from mhxy_trade.templates import TemplateStore
 from mhxy_trade.tooltip import find_tooltip, text_mask, variant_signature
 from mhxy_trade.ui_state import title_band_diff_count
 from tests.fakes import (CFG, CursorWorld, DirectAimer, FakeClock, ScriptedGame, closed_frame,
-                         three_item_base)
+                         three_item_base, tooltip_over)
 from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot, in_rect
 
 
@@ -101,6 +101,34 @@ def test_three_items_only_hovers_the_hover_item(enrolled, base3, fixture_frame):
     assert game.stray_clicks == []
 
 
+def test_reads_a_dragged_trade_window(tmp_path, base3):
+    # The operator can drag the trade dialog (real machine 2026-12-09: (-27, -8) on changwan).  The
+    # reader must locate the window in the frame and read every control where it really is.
+    from mhxy_trade.layout import dialog_rect
+
+    store = TemplateStore(tmp_path / "moved")
+    for name, slot in (("魔兽要诀", 0), ("九眼天珠", 1), ("精魄灵石", 2)):
+        store.add_icon(name, crop_slot(base3, slot))
+    enroll_sample(crop_qty(base3, "other", 0), store, "qty", "1")
+    csv_path = tmp_path / "moved.csv"
+    csv_path.write_text("类别,名称,识别方式,变体,单价\n物品,魔兽要诀,图标,,2000\n", encoding="utf-8")
+
+    r = dialog_rect()
+    dx, dy = -27, -8
+    moved = base3.copy()
+    patch = moved[r.y:r.y + r.h, r.x:r.x + r.w].copy()
+    moved[r.y:r.y + r.h, r.x:r.x + r.w] = 0
+    moved[r.y + dy:r.y + dy + r.h, r.x + dx:r.x + dx + r.w] = patch
+    game = ScriptedGame()
+    game.set_view_frames(items=moved)
+
+    reading = make_reader(game, (store, PriceBook.load(csv_path)),
+                          cfg=replace(CFG, trade_kind="items")).read()
+
+    assert [s.name for s in reading.items] == ["魔兽要诀", "九眼天珠", "精魄灵石"]
+    assert [s.qty for s in reading.items] == [1, 1, 1]
+
+
 def test_summons_only_trade(enrolled, fixture_frame):
     game = ScriptedGame()
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
@@ -115,6 +143,43 @@ def test_starts_in_summons_view(enrolled, fixture_frame):
     game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
     make_reader(game, enrolled).read()
     assert game.press_points[0] == center(tab_rect("items"))
+
+
+def test_trade_kind_items_only_never_touches_the_summons_tab(enrolled, base3, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    r = make_reader(game, enrolled, cfg=replace(CFG, trade_kind="items")).read()
+    assert [s.name for s in r.items] == ["魔兽要诀", "九眼天珠", "精魄灵石"]
+    assert r.summons == ()
+    assert game.press_points == []
+
+
+def test_trade_kind_items_only_switches_from_the_summons_view_to_items(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.start_in("summons")
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    r = make_reader(game, enrolled, cfg=replace(CFG, trade_kind="items")).read()
+    assert r.summons == ()
+    assert game.press_points == [center(tab_rect("items"))]
+
+
+def test_trade_kind_summons_only_goes_straight_to_the_summons_view_and_back(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    r = make_reader(game, enrolled, cfg=replace(CFG, trade_kind="summons")).read()
+    assert r.items == ()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert r.other_silver == 0
+    assert game.press_points == [center(tab_rect("summons")), center(tab_rect("items"))]
+
+
+def test_trade_kind_summons_only_already_on_the_summons_view_only_switches_back(enrolled, fixture_frame):
+    game = ScriptedGame()
+    game.start_in("summons")
+    game.set_view_frames(items=fixture_frame(5), summons=fixture_frame(6))
+    r = make_reader(game, enrolled, cfg=replace(CFG, trade_kind="summons")).read()
+    assert [s.name for s in r.summons] == ["大海龟", "树怪", "赌徒"]
+    assert game.press_points == [center(tab_rect("items"))]
 
 
 def test_swallowed_first_tab_press_is_retried(enrolled, base3, fixture_frame):
@@ -282,7 +347,7 @@ def test_unmatched_tooltip_saves_item_and_tooltip_crops(enrolled, base3, fixture
     tooltip_rect = find_tooltip(hovered, 0)
     assert tooltip_rect is not None
     ys, xs = np.nonzero(text_mask(hovered, tooltip_rect))
-    hovered[tooltip_rect.y + ys[0], tooltip_rect.x + xs[0]] = 0  # change the signature
+    hovered[tooltip_rect.y + ys[-1], tooltip_rect.x + xs[-1]] = 0  # change the signature (last band: the title is not compared)
     game = ScriptedGame()
     game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: hovered})
     r = make_reader(game, enrolled).read()
@@ -561,3 +626,213 @@ def test_the_aim_log_has_one_line_per_attempt(enrolled, fixture_frame, tmp_path)
     assert len(rows) == 2                                    # 物品 -> 召唤兽 -> 物品: two switches
     assert all(row["hit"] is True and "视图标签" in row["control"] and row["outcome"] == "pressed"
                for row in rows)
+
+
+# ---- hovering aims the tip into the slot --------------------------------------------------------------------------
+SLOT_OFFSET = (40, 10)     # unaimed, a pointer on slot 0's centre puts the tip inside slot 1
+
+
+def hover_scene(fixture_frame, world, *, two_items=False):
+    """base3 plus the tooltips of fixtures 07 (slot 0) and 08 (slot 1); optionally slot 1 also holds 魔兽要诀."""
+    idle = three_item_base(fixture_frame)
+    if two_items:
+        paste(idle, slot_rect("other", 1), slot_rect("other", 0).crop(idle).copy())
+    game = ScriptedGame(cursor_world=world)
+    game.set_view_frames(items=idle, summons=fixture_frame(6),
+                         hover={0: tooltip_over(idle, fixture_frame(7), 0),
+                                1: tooltip_over(idle, fixture_frame(8), 1)})
+    return game
+
+
+def test_aimed_hover_reads_the_slot_even_when_the_tip_is_a_slot_away(enrolled, fixture_frame, tmp_path):
+    game = hover_scene(fixture_frame, CursorWorld(offsets=[SLOT_OFFSET]))
+    r = aimed_reader(game, enrolled, tmp_path).read()
+    assert r.items[0].variant == "神佑复生" and game.stray_clicks == []
+    assert [in_rect(tab_rect(v), p) for v, p in zip(("summons", "items"), game.press_points)] == [True, True]
+    assert len(game.press_points) == 2                  # only the two view tabs: a hover never presses
+
+
+def test_adjacent_slots_of_the_same_item_each_read_their_own_variant(enrolled, fixture_frame, tmp_path):
+    # Review focus 1.  Slot 1's tooltip (fixture 08's text) stands in for a second skill of the same icon.
+    store, _book = enrolled
+    f8 = fixture_frame(8)
+    store.add_variant("魔兽要诀", "技能乙", variant_signature(text_mask(f8, find_tooltip(f8, 1))))
+    game = hover_scene(fixture_frame, CursorWorld(offsets=[SLOT_OFFSET]), two_items=True)
+    r = aimed_reader(game, enrolled, tmp_path).read()
+    assert [s.variant for s in r.items[:2]] == ["神佑复生", "技能乙"]
+
+
+def test_a_cursor_that_is_never_found_stops_the_run_at_the_hover(enrolled, fixture_frame, tmp_path):
+    # Review focus 3.
+    game = hover_scene(fixture_frame, CursorWorld(sprite_visible=False))
+    stop = threading.Event()
+    with pytest.raises(AimCursorLost) as excinfo:
+        aimed_reader(game, enrolled, tmp_path, stop=stop).read()
+    assert "悬停" in str(excinfo.value) and "魔兽要诀" in str(excinfo.value)
+    assert stop.is_set() and game.press_points == []
+    assert list((tmp_path / "diag").glob("aim-fail-*.png"))
+
+
+def test_stop_during_the_hover_aim_sends_nothing_more(enrolled, fixture_frame, tmp_path):
+    # Review focus 4.
+    game = hover_scene(fixture_frame, CursorWorld(offsets=[SLOT_OFFSET]))
+    stop = _StopWhenAimed(game, center(slot_rect("other", 0)))
+    with pytest.raises(ReadError):
+        aimed_reader(game, enrolled, tmp_path, stop=stop).read()
+    assert game.press_points == []
+
+
+def test_the_hover_attempt_is_in_the_aim_log(enrolled, fixture_frame, tmp_path):
+    game = hover_scene(fixture_frame, CursorWorld(offsets=[SLOT_OFFSET]))
+    aimed_reader(game, enrolled, tmp_path, log=AimLog(tmp_path)).read()
+    rows = [json.loads(line) for line in
+            next(tmp_path.glob("*/aim.jsonl")).read_text(encoding="utf-8").splitlines()]
+    assert [(r["outcome"], r["hit"]) for r in rows if r["control"] == "悬停：魔兽要诀"] == [("aimed", True)]
+
+
+# ---- hover variants named by the tooltip text (no enrolled signature needed) ---------------------------------------
+class FakeTextReader:
+    """Returns the scripted readings for each tooltip it is shown, in order."""
+
+    def __init__(self, *per_tooltip):
+        self.per_tooltip, self.seen = list(per_tooltip), []
+
+    def read(self, tooltip):
+        self.seen.append(tooltip.shape)
+        return self.per_tooltip.pop(0)
+
+
+def text_book(tmp_path, *rows):
+    path = tmp_path / "text-prices.csv"
+    path.write_text("类别,名称,识别方式,变体,单价\n" + "".join(f"物品,魔兽要诀,悬停,{v},{p}\n" for v, p in rows),
+                    encoding="utf-8")
+    return PriceBook.load(path)
+
+
+def text_reader_for(game, enrolled, tmp_path, text_reader, rows=(("否定信仰", 1), ("神佑复生", 2))):
+    store, _ = enrolled
+    store._variants.clear()                      # nothing enrolled: only the text can name the variant
+    return TradeReader(game, store, text_book(tmp_path, *rows), CFG, FakeClock(), None,
+                       aimer=DirectAimer(), text_reader=text_reader)
+
+
+def test_a_variant_nobody_enrolled_is_named_by_its_tooltip_text(enrolled, base3, fixture_frame, tmp_path):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    ok = "所带技能：否定信仰"
+    r = text_reader_for(game, enrolled, tmp_path, FakeTextReader([ok, ok, ok])).read()
+    assert r.items[0].state == "known" and r.items[0].variant == "否定信仰"
+    assert "tooltip0" not in r.unknown_crops
+
+
+def test_a_tooltip_the_text_cannot_name_is_unknown_and_kept_as_evidence(enrolled, base3, fixture_frame, tmp_path):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    bad = "所带技能：申佑复生"
+    r = text_reader_for(game, enrolled, tmp_path, FakeTextReader([bad, bad, bad])).read()
+    assert r.items[0].state == "unknown" and "tooltip0" in r.unknown_crops
+    assert "魔兽要诀" in r.items[0].note and "OCR未匹配" in r.items[0].note and bad in r.items[0].note
+
+
+def test_two_slots_of_the_same_item_are_each_named_by_their_own_text(enrolled, fixture_frame, tmp_path):
+    idle = three_item_base(fixture_frame)
+    paste(idle, slot_rect("other", 1), slot_rect("other", 0).crop(idle).copy())
+    game = ScriptedGame()
+    game.set_view_frames(items=idle, summons=fixture_frame(6),
+                         hover={0: tooltip_over(idle, fixture_frame(7), 0),
+                                1: tooltip_over(idle, fixture_frame(8), 1)})
+    a, b = "所带技能：否定信仰", "所带技能：神佑复生"
+    r = text_reader_for(game, enrolled, tmp_path, FakeTextReader([a] * 3, [b] * 3)).read()
+    assert [s.variant for s in r.items[:2]] == ["否定信仰", "神佑复生"]
+
+
+def test_without_a_text_reader_an_unenrolled_variant_stays_unknown(enrolled, base3, fixture_frame, tmp_path):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    store, _ = enrolled
+    store._variants.clear()
+    reader = TradeReader(game, store, text_book(tmp_path, ("否定信仰", 1)), CFG, FakeClock(), None,
+                         aimer=DirectAimer())
+    assert reader.read().items[0].state == "unknown"
+
+
+# ---- the recognition method is chosen per item (goods.json) --------------------------------------------------------
+def goods_for(tmp_path, match, variant="神佑复生"):
+    from mhxy_trade.goods import Good, GoodsStore
+    goods = GoodsStore(tmp_path / "goods.json")
+    goods.upsert(Good("物品", "魔兽要诀", "悬停", variant, 100, match=match))
+    return goods
+
+
+def glyph_reader_for(game, enrolled, tmp_path, match, text_reader=None):
+    store, _ = enrolled
+    store._variants.clear()
+    goods = goods_for(tmp_path, match)
+    return store, goods, TradeReader(game, store, goods.price_book(), CFG, FakeClock(), None,
+                                     aimer=DirectAimer(), text_reader=text_reader, goods=goods)
+
+
+def test_a_glyph_item_is_named_by_the_enrolled_characters(enrolled, base3, fixture_frame, tmp_path):
+    from mhxy_trade.glyphtext import enroll_line
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    store, goods, reader = glyph_reader_for(game, enrolled, tmp_path, "glyph")
+    f7 = fixture_frame(7)
+    enroll_line(find_tooltip(f7, 0).crop(f7).copy(), store, "所带技能：神佑复生")
+    assert reader.read().items[0].variant == "神佑复生"
+
+
+def test_a_glyph_item_with_an_unenrolled_character_is_unknown(enrolled, base3, fixture_frame, tmp_path):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    _store, _goods, reader = glyph_reader_for(game, enrolled, tmp_path, "glyph")
+    r = reader.read()
+    assert r.items[0].state == "unknown" and "tooltip0" in r.unknown_crops
+    assert "魔兽要诀" in r.items[0].note and "逐字未匹配" in r.items[0].note and "?" in r.items[0].note
+
+
+def test_an_ocr_item_ignores_the_glyph_library_and_a_glyph_item_ignores_ocr(enrolled, base3, fixture_frame, tmp_path):
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    ok = "所带技能：神佑复生"
+    _s, _g, ocr_item = glyph_reader_for(game, enrolled, tmp_path, "ocr", FakeTextReader([ok] * 3))
+    assert ocr_item.read().items[0].variant == "神佑复生"
+    game2 = ScriptedGame()
+    game2.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: fixture_frame(7)})
+    _s, _g, glyph_item = glyph_reader_for(game2, enrolled, tmp_path, "glyph", FakeTextReader([ok] * 3))
+    assert glyph_item.read().items[0].state == "unknown"          # OCR would have named it; glyph must not use it
+
+
+def test_ocr_and_glyph_items_are_not_overridden_by_a_stale_legacy_variant_signature(
+        enrolled, base3, fixture_frame, tmp_path):
+    """Live 2026-12-06: a wrong legacy signature stored under 否定信仰 overrode OCR for 神佑复生."""
+    from mhxy_trade.glyphtext import enroll_line
+    from mhxy_trade.goods import Good, GoodsStore
+    from mhxy_trade.tooltip import DEFAULT_LINES, text_mask, variant_signature
+
+    store, _ = enrolled
+    f7 = fixture_frame(7)
+    box = find_tooltip(f7, 0)
+    # Poison the legacy pixel signature table: store the 神佑复生 tooltip under 否定信仰.
+    store._variants.clear()
+    store.add_variant("魔兽要诀", "否定信仰", variant_signature(text_mask(f7, box), DEFAULT_LINES))
+
+    goods_ocr = GoodsStore(tmp_path / "goods_ocr.json")
+    goods_ocr.upsert(Good("物品", "魔兽要诀", "悬停", "否定信仰", 10000, match="ocr"))
+    goods_ocr.upsert(Good("物品", "魔兽要诀", "悬停", "神佑复生", 20000, match="ocr"))
+    game = ScriptedGame()
+    game.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: f7})
+    r_ocr = TradeReader(game, store, goods_ocr.price_book(), CFG, FakeClock(), None,
+                        aimer=DirectAimer(), text_reader=FakeTextReader(["所带技能：神佑复生"] * 3),
+                        goods=goods_ocr).read()
+    assert r_ocr.items[0].variant == "神佑复生"
+
+    enroll_line(box.crop(f7).copy(), store, "所带技能：神佑复生")
+    goods_glyph = GoodsStore(tmp_path / "goods_glyph.json")
+    goods_glyph.upsert(Good("物品", "魔兽要诀", "悬停", "否定信仰", 10000, match="glyph"))
+    goods_glyph.upsert(Good("物品", "魔兽要诀", "悬停", "神佑复生", 20000, match="glyph"))
+    game2 = ScriptedGame()
+    game2.set_view_frames(items=base3, summons=fixture_frame(6), hover={0: f7})
+    r_glyph = TradeReader(game2, store, goods_glyph.price_book(), CFG, FakeClock(), None,
+                          aimer=DirectAimer(), goods=goods_glyph).read()
+    assert r_glyph.items[0].variant == "神佑复生"

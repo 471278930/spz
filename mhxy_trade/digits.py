@@ -51,6 +51,13 @@ _TRIM_MIN_WIDTH = 4
 _CARET_MAX_WIDTH = 2
 _CARET_MIN_HEIGHT = 8
 
+# Background pixels of a segment are repainted to this colour when the segment is cropped out of the
+# box.  The box-level background detection (solid or row-striped) is reliable on the whole box but not
+# on a small glyph crop, where the strokes can outnumber the background on one row parity; a uniform
+# sentinel makes every later mask computation see one plain background.  (0,0,0) never occurs as the
+# background of either box style, and a pasted join pixel of (1,1,1) still counts as ink.
+_NORMALISED_BG = (0, 0, 0)
+
 
 @dataclass(frozen=True)
 class NumberRead:
@@ -65,16 +72,48 @@ def _interior(box: Image) -> Image:
     return box[_MARGIN_Y:h - _MARGIN_Y, _MARGIN_X:w - _MARGIN_X]
 
 
-def _foreground(inner: Image) -> np.ndarray:
-    flat = np.ascontiguousarray(inner).reshape(-1, 3)
+def _most_frequent_colour(pixels: np.ndarray) -> tuple[np.ndarray, float]:
+    """The most frequent colour in a flat Nx3 array and the share of pixels it covers."""
+    flat = np.ascontiguousarray(pixels).reshape(-1, 3)
     colours, counts = np.unique(flat, axis=0, return_counts=True)
-    bg = colours[np.argmax(counts)]
+    best = int(np.argmax(counts))
+    return colours[best], float(counts[best]) / float(flat.shape[0])
+
+
+def _foreground(inner: Image) -> np.ndarray:
+    """Bool mask of every pixel that differs from the box background.
+
+    The Changwan server paints the other side's silver box with a 1 px horizontal double stripe: even
+    rows use one background colour and odd rows another.  Treating the whole box as one colour would
+    let every stripe pixel count as ink.  When *each row parity* has its own dominant colour covering
+    most of its rows, the two colours are the background of their parity; otherwise the old
+    whole-box most-frequent-colour rule applies.  The resulting mask is identical to the one a solid
+    background produces for the same glyph, so templates enrolled in one box read in the other.
+    """
+    height = inner.shape[0]
+    if height >= 4:
+        even_bg, even_share = _most_frequent_colour(inner[0::2])
+        odd_bg, odd_share = _most_frequent_colour(inner[1::2])
+        if not np.array_equal(even_bg, odd_bg) and even_share >= 0.6 and odd_share >= 0.6:
+            fg = np.empty(inner.shape[:2], dtype=bool)
+            fg[0::2] = (inner[0::2] != even_bg).any(axis=2)
+            fg[1::2] = (inner[1::2] != odd_bg).any(axis=2)
+            return fg
+    bg, _ = _most_frequent_colour(inner)
     return (inner != bg).any(axis=2)
+
+
+def _normalised(inner: Image, fg: np.ndarray) -> Image:
+    """A copy of ``inner`` with every background pixel repainted to :data:`_NORMALISED_BG`."""
+    out = np.array(inner, copy=True)
+    out[~fg] = _NORMALISED_BG
+    return out
 
 
 def _segments(box: Image) -> list[Image]:
     inner = _interior(box)
     fg = _foreground(inner)
+    normalised = _normalised(inner, fg)
     cols = fg.any(axis=0)
     out: list[Image] = []
     x = 0
@@ -87,7 +126,7 @@ def _segments(box: Image) -> list[Image]:
         while x < w and cols[x]:
             x += 1
         rows = np.flatnonzero(fg[:, x0:x].any(axis=1))
-        out.append(inner[rows[0]:rows[-1] + 1, x0:x].copy())
+        out.append(normalised[rows[0]:rows[-1] + 1, x0:x].copy())
     return out
 
 
@@ -267,6 +306,7 @@ def _valley_segments(box: Image, expected: int) -> tuple[list[Image], tuple[int,
     """
     inner = _interior(box)
     fg = _foreground(inner)
+    normalised = _normalised(inner, fg)
     ink = np.flatnonzero(fg.any(axis=0))
     if len(ink) == 0:
         return [], ()
@@ -278,7 +318,7 @@ def _valley_segments(box: Image, expected: int) -> tuple[list[Image], tuple[int,
     cuts = tuple(span_start + end for _, end in ranges[:-1])
     out: list[Image] = []
     for start, end in ranges:
-        part = _crop_part(inner, fg, span_start + start, span_start + end)
+        part = _crop_part(normalised, fg, span_start + start, span_start + end)
         if part is None:
             return [], ()
         out.append(part)
@@ -386,7 +426,7 @@ def segments_for_enrollment(box: Image, text: str,
     return split if len(split) == len(text) else zero_gap
 
 
-_MAX_SPLIT_DEPTH = 3
+_MAX_SPLIT_DEPTH = 6
 
 
 def _glyph_mask(glyph: Image) -> np.ndarray:
@@ -395,7 +435,9 @@ def _glyph_mask(glyph: Image) -> np.ndarray:
     The background is chosen by the same most-frequent-colour rule used for the whole box
     (:func:`_foreground`), so the mask is independent of the *exact* background colour: the own
     silver box and the other side's silver box draw different backgrounds, but the boolean shape
-    of a digit is the same in both.  The raw crop is still what enrollment stores.
+    of a digit is the same in both.  Segments produced by :func:`_segments` / :func:`_valley_segments`
+    already have their background repainted to :data:`_NORMALISED_BG`; a crop taken straight from the
+    box still works through the row-parity rule in :func:`_foreground`.
     """
     return _foreground(glyph)
 
@@ -428,11 +470,13 @@ def _valley_candidates(counts: np.ndarray) -> list[int]:
 
 def _parse_span(seg: Image, known: dict[str, Image], depth: int,
                 cache: dict[tuple, str | None]) -> str | None:
-    """Parse one connected ink span, splitting at valleys, or None when absent/ambiguous.
+    """Parse one connected ink span, splitting flush or at valleys, or None when absent/ambiguous.
 
-    A span is accepted only when it is one known glyph or when exactly one valley split yields
-    two halves that each parse unambiguously.  Two or more valid split positions are ambiguous
-    and therefore unreadable; the parser never guesses.  ``depth`` limits nested splits.
+    A span is accepted only when it is one known glyph, when a unique zero-drop flush split
+    (adjacent glyphs with zero blank column between them, e.g. live "02" in 60200/70200) peels one
+    exact glyph on the left and parses the rest unambiguously, or when a unique valley split
+    (dropping one bridging column) yields two valid halves.  Two or more valid split positions are
+    ambiguous and therefore unreadable; the parser never guesses.  ``depth`` limits nested splits.
     """
     key = (seg.shape, seg.tobytes(), depth)
     if key in cache:
@@ -445,6 +489,30 @@ def _parse_span(seg: Image, known: dict[str, Image], depth: int,
     fg = _foreground(seg)
     counts = fg.sum(axis=0)
     width = int(counts.shape[0])
+
+    # 1) Clean zero-drop splits: peel one exact known glyph on the left without discarding any
+    #    column (handles flush touching pairs like "02" where col 7 is the first column of '2').
+    clean: list[str] = []
+    for cut in range(MIN_GLYPH_WIDTH, min(width, MAX_GLYPH_WIDTH + 1)):
+        left = _crop_part(seg, fg, 0, cut)
+        if left is None:
+            continue
+        left_text = _match_glyph(left, known)
+        if left_text is None:
+            continue
+        right = _crop_part(seg, fg, cut, width)
+        if right is None:
+            continue
+        right_text = _parse_span(right, known, depth - 1, cache)
+        if right_text is None:
+            continue
+        clean.append(left_text + right_text)
+    if clean:
+        result = clean[0] if len(clean) == 1 else None
+        cache[key] = result
+        return result
+
+    # 2) Valley splits: two glyphs bridged by a 1-px separator column belonging to neither side.
     valid: list[str] = []
     for cut in _valley_candidates(counts):
         left = _crop_part(seg, fg, 0, cut)

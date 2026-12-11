@@ -9,6 +9,7 @@ import argparse
 import re
 import threading
 import time
+from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
@@ -25,10 +26,16 @@ from .model import Clock, Game, Image, Rect
 from .pricebook import PriceBook, PriceBookError
 from .reader import TradeReader
 from .runner import TradeRunner
+from .server import set_server
+from .shout import ShoutScheduler
+from .storage import StorageOutcome, StorageRunner
+from .storage_log import StorageLog
+from .textread import RapidTextReader
+from .tooltip import DEFAULT_LINES
 from .templates import TemplateStore
-from .ui_state import trade_window_present
-from .winapi import (ElevationMismatch, GameWindowNotReady, LiveGame, check_input_elevation,
-                     find_game_windows, foreground_hint, wait_for_foreground)
+from .ui_state import title_band_diff_count, trade_window_present
+from .winapi import (BackgroundGame, ElevationMismatch, GameWindow, GameWindowNotReady, LiveGame,
+                     check_input_elevation, find_game_windows, foreground_hint, wait_for_foreground)
 
 PRICE_FILE = "price.csv"
 MODES = ("observe", "fill", "auto")
@@ -56,6 +63,8 @@ _REASON_ZH = {
     "ZERO_TOTAL": "总价为零",
     "OVER_CAP": "超过上限",
     "DIGITS_OVERFLOW": "位数超限",
+    "QUOTA_FULL": "已收满",
+    "DISABLED": "未勾选收购",
     # runner.TradeRunner
     "STOPPED": "已停止",
     "WINDOW_LOST": "游戏窗口丢失",
@@ -75,10 +84,49 @@ _REASON_ZH = {
     "OWN_SILVER_UNREADABLE": "己方银两无法识别",
     "OWN_CONFIRM_CHECKED": "己方确认框已勾选",
     "OWN_CONFIRM_UNKNOWN": "己方确认框无法识别",
+    "OWN_ITEMS_NOT_EMPTY": "己方物品格非空",
+    "OWN_SUMMONS_NOT_EMPTY": "己方召唤兽格非空",
+    "OFFER_CHANGED": "对方交易内容已变动",
+}
+_STORAGE_REASON_ZH = {
+    "TRADE_WINDOW": "交易窗口开着",
+    "UNEXPECTED_SCREEN": "画面不是预期的存仓画面",
+    "BAG_NOT_OPENED": "背包没有打开",
+    "BAG_NOT_CLOSED": "背包没有关上",
+    "UNKNOWN_SLOT": "有格子判不准是空还是占用",
+    "BAG_OBSCURED": "背包上有提示遮挡，等待超时",
+    "FLAG_MISSING": "第 1、2 格不是两面导标旗",
+    "FLAG_1_MISSING": "回程导标旗不在第 2 格",
+    "FLAG_DIALOG_TIMEOUT": "右键导标旗后没有出现对话框",
+    "FLAG_OPTION_FAILED": "点“送我去那里”失败",
+    "TELEPORT_TIMEOUT": "传送超时",
+    "NPC_NOT_FOUND": "没有找到仓库管理员",
+    "WAREHOUSE_NOT_OPENED": "仓库窗口没有打开",
+    "WAREHOUSE_NOT_CLOSED": "仓库窗口没有关上",
+    "PAGE_UNKNOWN": "页号按钮认不出",
+    "PAGE_UNVERIFIED": "页号按钮未验证（第 2、3 行）",
+    "PAGE_CLICK_FAILED": "切页失败",
+    "WAREHOUSE_FULL": "仓库页都满了",
+    "RIGHT_CLICK_LOST": "右键没有反应",
+    "POPUP_STUCK": "弹框点不掉",
+    "WINDOWS_STILL_OPEN": "回到收货点后窗口还开着",
+    "KEY_FAILED": "按键失败",
+    "WINDOW_LOST": "游戏窗口丢失",
+    "STOPPED": "已停止",
 }
 
 
-def format_outcome(outcome, reading) -> str:
+def _format_unknown_note(note: str) -> str:
+    text = (note or "").strip()
+    if not text or text == "no enrolled template matches these pixels":
+        return ""
+    prefix = "ambiguous: pixels equal several templates: "
+    if text.startswith(prefix):
+        return f"模板冲突：{text[len(prefix):]}"
+    return text
+
+
+def format_outcome(outcome, reading, log_path: Path | None = None) -> str:
     """One Chinese summary line for the console: kind, total, items, summons, reasons, silver.
 
     ``reading`` may be None (a trade that never got read); missing fields never raise.
@@ -90,7 +138,11 @@ def format_outcome(outcome, reading) -> str:
         for slot in reading.items:
             if slot.state == "empty":
                 continue
-            name = slot.name or "未知物品"
+            if slot.name:
+                name = slot.name
+            else:
+                detail = _format_unknown_note(getattr(slot, "note", ""))
+                name = f"未知物品({detail})" if detail else "未知物品"
             if slot.qty is None:
                 parts.append(name)
             else:
@@ -98,14 +150,41 @@ def format_outcome(outcome, reading) -> str:
         for slot in reading.summons:
             if slot.state == "empty":
                 continue
-            parts.append(slot.name or "未知召唤兽")
+            if slot.name:
+                parts.append(slot.name)
+            else:
+                detail = _format_unknown_note(getattr(slot, "note", ""))
+                parts.append(f"未知召唤兽({detail})" if detail else "未知召唤兽")
     reasons = getattr(outcome, "reasons", ()) or ()
     if reasons:
         translated = "、".join(_REASON_ZH.get(reason, reason) for reason in reasons)
         parts.append(f"原因：{translated}")
     other_silver = getattr(reading, "other_silver", None) if reading is not None else None
     parts.append(f"对方银两 {other_silver if other_silver is not None else '未知'}")
+    if log_path is not None and reading is not None and getattr(reading, "unknown_crops", None):
+        parts.append(f"日志 {log_path.parent.name}/{log_path.name}")
     return "｜".join(parts)
+
+
+def format_storage_outcome(outcome: StorageOutcome) -> str:
+    """One Chinese summary line for a storage check / run."""
+    if outcome.kind == "stored":
+        return f"存仓完成：存入 {outcome.stored} 件（出发时背包占用 {outcome.occupied} 格）。"
+    if outcome.kind == "not_needed":
+        if outcome.detail:
+            return f"不需要存仓：{outcome.detail}。"
+        return f"不需要存仓：背包占用 {outcome.occupied} 格，少于 17 格。"
+    if outcome.kind == "busy":
+        return "有交易窗口开着，先处理交易，跳过存仓。"
+    if outcome.kind == "aborted":
+        return "存仓已停止。"
+    reason_text = "、".join(_STORAGE_REASON_ZH.get(reason, reason)
+                           for reason in outcome.reasons)
+    if not outcome.detail:
+        return f"存仓失败：{reason_text}"
+    if outcome.detail.startswith("截图 ") and reason_text:
+        return f"存仓失败：{reason_text}；{outcome.detail}"
+    return f"存仓失败：{outcome.detail}"
 
 
 class _SummaryLogbook:
@@ -116,7 +195,7 @@ class _SummaryLogbook:
 
     def record(self, outcome, reading, frame):
         result = self._inner.record(outcome, reading, frame)
-        print(format_outcome(outcome, reading))
+        print(format_outcome(outcome, reading, log_path=result))
         return result
 
 
@@ -140,6 +219,7 @@ _UNRECOGNIZED_ERROR = re.compile(r"^unrecognized arguments: (.+)$")
 _EXPECTED_ONE_ERROR = re.compile(r"^argument (\S+): expected one argument$")
 _INT_ERROR = re.compile(r"^argument (\S+): invalid int value: (.*?)$")
 _MUTEX_ERROR = re.compile(r"^argument (\S+): not allowed with argument (\S+)$")
+_ARGUMENT_ERROR = re.compile(r"^argument (\S+): (.*)$")
 
 
 def _translate_usage_error(message: str) -> str:
@@ -161,6 +241,9 @@ def _translate_usage_error(message: str) -> str:
     match = _MUTEX_ERROR.match(message)
     if match:
         return f"参数 {match.group(1)} 不能和 {match.group(2)} 一起使用"
+    match = _ARGUMENT_ERROR.match(message)
+    if match:
+        return f"参数 {match.group(1)}：{match.group(2)}"
     return "参数不正确，请用 --help 查看用法"
 
 
@@ -200,7 +283,7 @@ class _SystemClock:
 # ---- loading ------------------------------------------------------------------------------------------------
 def _load_config(path: Path) -> Config:
     try:
-        return Config.load(path)
+        cfg = Config.load(path)
     except FileNotFoundError as exc:
         raise _CliError(f"找不到配置文件：{path}") from exc
     except UnicodeDecodeError as exc:
@@ -209,6 +292,10 @@ def _load_config(path: Path) -> Config:
         raise _CliError(f"配置文件有误：{exc}") from exc
     except OSError as exc:
         raise _CliError(f"读取配置文件失败：{path}（{exc}）") from exc
+    # The client decides every window rectangle and every reference asset, so select it before any
+    # command touches the screen.
+    set_server(cfg.server)
+    return cfg
 
 
 def _load_book(cfg: Config) -> PriceBook:
@@ -223,6 +310,18 @@ def _load_book(cfg: Config) -> PriceBook:
         raise _CliError(f"价格表 {path} 第 {exc.row} 行有问题：{exc.message}") from exc
     except OSError as exc:
         raise _CliError(f"读取价格表失败：{path}（{exc}）") from exc
+
+
+def _load_goods(cfg: Config):
+    """The catalogue the GUI maintains (``goods.json``), when there is one; the run then uses its prices and quotas."""
+    from .goods import GoodsError, GoodsStore
+    path = cfg.data_dir / "goods.json"
+    if not path.exists():
+        return None
+    try:
+        return GoodsStore(path)
+    except (OSError, ValueError, TypeError, GoodsError) as exc:
+        raise _CliError(f"货物清单读取失败：{path}（{exc}）") from exc
 
 
 def _load_store(cfg: Config) -> TemplateStore:
@@ -256,8 +355,7 @@ def _all_gaps(book: PriceBook, store: TemplateStore) -> list[str]:
             continue
         if not store.has_icon(row.name):
             add(f"缺少物品图标模板：{row.name}")
-        if row.mode == "悬停" and row.variant not in store.variants(row.name):
-            add(f"缺少悬停变体模板：{row.name} / {row.variant}")
+        # A 悬停 variant needs no template: its tooltip text is matched against the price table (textread).
 
     for font in ("qty", "silver"):
         known = store.glyphs(font)
@@ -301,6 +399,64 @@ def _game_window_pid(game: Game) -> int | None:
     return pid if isinstance(pid, int) else None
 
 
+def _window_handle(text: str) -> int:
+    """argparse type for ``--hwnd``: a decimal handle or one written as ``0x...``."""
+    try:
+        value = int(text, 0)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"窗口句柄需要十进制整数或 0x 开头的十六进制（收到 {text}）") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"窗口句柄必须是正整数（收到 {text}）")
+    return value
+
+
+def _pick_game_window(hwnd: int | None) -> GameWindow:
+    """The one game window to control: ``hwnd`` when given, else the only one open."""
+    try:
+        windows = find_game_windows()
+    except OSError as exc:
+        raise GameUnavailable(f"查找游戏窗口失败：{exc}") from exc
+    if not windows:
+        raise GameUnavailable("没有找到梦幻西游游戏窗口，请先打开游戏并登录")
+    if hwnd is not None:
+        for win in windows:
+            if win.hwnd == hwnd:
+                return win
+        raise GameUnavailable(f"没有找到句柄 {hwnd:#x} 的梦幻西游窗口，请刷新窗口列表后重试")
+    if len(windows) > 1:
+        listing = "、".join(f"{w.title}（{w.hwnd:#x}）" for w in windows)
+        raise GameUnavailable(f"找到 {len(windows)} 个梦幻西游游戏窗口，请用 --hwnd 指定一个：{listing}")
+    return windows[0]
+
+
+def _game_from_args(args, game_factory: Callable[[], Game] | None) -> Game:
+    """The foreground ``LiveGame`` or a ``BackgroundGame``, chosen by ``--background`` / ``--hwnd``.
+
+    A ``game_factory`` (tests and embedders) always wins; ``--background`` still decides whether the
+    run waits for the window to come to the front.
+    """
+    if game_factory is not None:
+        return _require_game(game_factory)
+    background = bool(getattr(args, "background", False))
+    try:
+        win = _pick_game_window(getattr(args, "hwnd", None))
+    except GameUnavailable as exc:
+        raise _CliError(str(exc)) from exc
+    if background:
+        game = BackgroundGame(win)
+        if not game.window_ok():
+            raise _CliError("游戏窗口不可用或已最小化；后台模式请保持窗口还原（可以被其他窗口完全挡住）后重试")
+        return game
+    return LiveGame(win)
+
+
+def _check_game_elevation(game: Game) -> None:
+    pid = _game_window_pid(game)
+    if pid is not None:
+        check_input_elevation(pid)
+
+
 def _require_input_game(game_factory: Callable[[], Game] | None,
                         cfg: Config | None = None, clock: Clock | None = None) -> Game:
     """Open the game and refuse when UIPI would drop this process's synthetic input.
@@ -329,27 +485,75 @@ def _pause(clock: Clock, seconds: float) -> None:
         clock.sleep(seconds)
 
 
+def _save_guard_failure(cfg: Config, frame: Image) -> Path | None:
+    """Keep the frame the silver-box guard rejected, under ``log_dir/diag`` (best effort).
+
+    Returns the saved path, or None when nothing could be written - a failed diagnostic must never
+    change the refusal itself.
+    """
+    try:
+        from .imaging import save_png
+        diag = Path(cfg.log_dir) / "diag"
+        diag.mkdir(parents=True, exist_ok=True)
+        path = diag / f"silver-guard-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.png"
+        save_png(frame, path)
+        return path
+    except Exception:  # noqa: BLE001 - a failed diagnostic never masks the real failure
+        return None
+
+
 def _press_silver_box(game: Game, cfg: Config, clock: Clock) -> None:
     """Aim the game's cursor tip into the right half of our own silver box and press once.
 
     ``enroll digits --box silver`` needs the edit box focused with the caret behind any old text, so
     the aim targets the half of the box away from where the digits are drawn.  The box is a text
-    field, so the aim looks for the I-beam the game draws over it.  Guarded like the run: the
-    game window must be in front and the trade window on screen before every capture, move and
-    press.  Raises ``_CliError`` (nothing typed) when the cursor cannot be found or aimed.
+    field, so the aim looks for the I-beam the game draws over it.  Guarded like the run: before
+    every capture, move and press the game window must be usable (foreground for ``LiveGame``, a
+    visible WSGAME child for ``BackgroundGame``) and the trade window must be on screen.  A refusal
+    keeps the rejected frame under ``log_dir/diag`` and says why.  Raises ``_CliError`` (nothing
+    typed) when the cursor cannot be found or aimed.
     """
     try:
         aimer, _offset = build_aimer(game, cfg, clock)
     except AimSetupError as exc:
         raise _CliError(str(exc)) from exc
-    box = silver_rect("own")
-    target = Rect(box.x + box.w // 2, box.y, box.w - box.w // 2, box.h)
+    rejected: list[Image] = []          # the frame the guard last refused, kept for the diagnostic
+    reason = ""
 
     def capture() -> Image | None:
+        nonlocal reason
         if not game.window_ok():
+            rejected.clear()
+            reason = "游戏窗口当前不可用（不可见、已最小化，或找不到可输入的游戏画面）"
             return None
         frame = game.capture()
-        return frame if trade_window_present(frame) else None
+        if trade_window_present(frame):
+            return frame
+        rejected[:] = [frame]
+        reason = f"标题栏与参考图相差 {title_band_diff_count(frame)} 像素"
+        return None
+
+    def fail_guard() -> None:
+        # The message alone cannot tell a closed window from an occluded capture, so keep what the
+        # guard actually saw (the GUI shows the path in its log line).  When the window itself was
+        # unusable the guard took no frame; try one anyway, best effort, purely as evidence.
+        shown = rejected[-1] if rejected else None
+        if shown is None:
+            try:
+                shown = game.capture()
+            except Exception:  # noqa: BLE001 - a diagnostic must never add a new failure
+                shown = None
+        path = _save_guard_failure(cfg, shown) if shown is not None else None
+        kept = f"；画面已存到 {path}" if path is not None else ""
+        raise _CliError(f"录入前交易窗口不在最前或已关闭；已停止，没有输入任何内容。"
+                        f"（{reason or '窗口状态无法确认'}{kept}）")
+
+    # Locate the (possibly dragged) trade dialog before computing the silver box rectangle so the
+    # initial move and aim target where the box actually sits on screen.
+    if capture() is None:
+        fail_guard()
+    box = silver_rect("own")
+    target = Rect(box.x + box.w // 2, box.y, box.w - box.w // 2, box.h)
 
     def move(x: int, y: int) -> bool:
         if capture() is None:
@@ -363,7 +567,7 @@ def _press_silver_box(game: Game, cfg: Config, clock: Clock) -> None:
         return aimer.press_in_place(game)
 
     if not move(*target.center()):
-        raise _CliError("录入前交易窗口不在最前或已关闭；已停止，没有输入任何内容。")
+        fail_guard()
     _pause(clock, cfg.settle_s)
     result = aimer.aim_press(game, target, capture=capture, move=move, press=press, text_field=True)
     if result.outcome != OUTCOME_PRESSED:
@@ -378,7 +582,7 @@ def _cmd_check_table(args, **_kwargs) -> int:
     store = _load_store(cfg)
     gaps = _all_gaps(book, store)
     if not gaps:
-        print("模板库检查通过：价格表需要的图标、悬停变体、召唤兽名称和 0-9 字模都已录入。")
+        print("模板库检查通过：价格表需要的图标、召唤兽名称和 0-9 字模都已录入（悬停变体按提示框文字识别，不用录入）。")
         return 0
     _print_gaps(gaps)
     print("请先用 enroll 命令补齐以上模板，再运行。")
@@ -392,7 +596,8 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
             cfg = replace(cfg, mode=args.mode)
         except ConfigError as exc:
             raise _CliError(str(exc)) from exc
-    book = _load_book(cfg)
+    goods = _load_goods(cfg)
+    book = goods.active_price_book() if goods is not None else _load_book(cfg)
     store = _load_store(cfg)
 
     gaps = _all_gaps(book, store)
@@ -402,7 +607,9 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
             f"不能开始运行：请先运行 check-table --config {args.config} 并补齐缺失的模板。"
         )
 
-    game = _require_input_game(game_factory)  # elevated game + non-elevated helper: UIPI drops all input
+    background = bool(getattr(args, "background", False))
+    game = _game_from_args(args, game_factory)  # elevated game + non-elevated helper: UIPI drops all input
+    _check_game_elevation(game)
     clock = clock or _SystemClock()
     stop = threading.Event()
     hotkey = None
@@ -414,28 +621,68 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
             hotkey.close()
         raise _CliError(f"启动停止热键失败：{exc}") from exc
 
-    print(f"开始运行（模式：{cfg.mode}，停止热键：{cfg.stop_hotkey}）")
+    mode_tag = "后台" if background else "前台"
+    print(f"开始运行（模式：{cfg.mode}，{mode_tag}，停止热键：{cfg.stop_hotkey}）")
     try:
-        ready = wait_for_foreground(
-                game, cfg.foreground_wait_s, clock,
-                on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s)),
-                is_stopped=stop.is_set)
-        if not ready and not stop.is_set():
-            raise _CliError(
-                f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
-                "请点击游戏窗口使其位于最前后再试。")
+        if background:
+            # Background input is posted to the window; it never needs the foreground.
+            ready = not stop.is_set()
+        else:
+            ready = wait_for_foreground(
+                    game, cfg.foreground_wait_s, clock,
+                    on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s)),
+                    is_stopped=stop.is_set)
+            if not ready and not stop.is_set():
+                raise _CliError(
+                    f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
+                    "请点击游戏窗口使其位于最前后再试。")
         if ready:
             try:
                 aimer, (dx, dy) = build_aimer(game, cfg, clock)
             except AimSetupError as exc:
                 raise _CliError(str(exc)) from exc
             print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已就绪。")
-            reader = TradeReader(game, store, book, cfg, clock, stop, aimer=aimer)
+            reader = TradeReader(game, store, book, cfg, clock, stop, aimer=aimer,
+                                 text_reader=RapidTextReader(), goods=goods)
             runner = TradeRunner(game, reader, book, store, cfg,
                                  _SummaryLogbook(Logbook(cfg.log_dir)), stop, clock, aimer=aimer,
-                                 status=print)
+                                 status=print, goods=goods)
+            storage = None
+            if cfg.mode == "auto" and cfg.storage_threshold > 0:
+                storage = StorageRunner(game, aimer, cfg, clock, stop,
+                                        threshold=cfg.storage_threshold, status=print,
+                                        log=StorageLog(cfg.log_dir))
+                outcome = storage.check_and_run(skip_if_trade_window=True)
+                print(format_storage_outcome(outcome))
+                if outcome.kind in ("failed", "aborted"):
+                    print("运行已停止。")
+                    return 0
+
+            def storage_after_trade() -> None:
+                print("背包检查：交易完成后查看背包。")
+                print(format_storage_outcome(storage.check_and_run(skip_if_trade_window=True)))
+
+            shout = None
+            if cfg.auto_shout:
+                from .goods import build_shout_text
+
+                def _cli_shout_text() -> str:
+                    if cfg.shout_text.strip():
+                        return cfg.shout_text
+                    if goods is not None:
+                        return build_shout_text(goods.sorted_goods())
+                    return ""
+
+                shout = ShoutScheduler(
+                    game, aimer, cfg, clock, stop,
+                    text_provider=_cli_shout_text, status=print,
+                )
+
             print("等待交易窗口出现……")
-            runner.run_forever()
+            run_kwargs: dict = {"on_completed": storage_after_trade if storage is not None else None}
+            if shout is not None:
+                run_kwargs["on_idle"] = shout.maybe_shout
+            runner.run_forever(**run_kwargs)
     except KeyboardInterrupt:
         print("收到 Ctrl+C，已停止。")
         return 0
@@ -443,6 +690,56 @@ def _cmd_run(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
         hotkey.close()
     print("运行已停止。")
     return 0
+
+
+def _cmd_store(args, *, game_factory, hotkey_factory, clock, **_kwargs) -> int:
+    cfg = _load_config(args.config)
+    background = bool(getattr(args, "background", False))
+    game = _game_from_args(args, game_factory)
+    _check_game_elevation(game)
+    clock = clock or _SystemClock()
+    stop = threading.Event()
+    hotkey = None
+    try:
+        hotkey = (hotkey_factory or StopHotkey)(cfg.stop_hotkey, stop)
+        hotkey.start()
+    except (RuntimeError, ValueError) as exc:
+        if hotkey is not None:
+            hotkey.close()
+        raise _CliError(f"启动停止热键失败：{exc}") from exc
+
+    mode_tag = "后台" if background else "前台"
+    print(f"开始存仓检查（{mode_tag}，停止热键：{cfg.stop_hotkey}）")
+    try:
+        if background:
+            ready = not stop.is_set()
+        else:
+            ready = wait_for_foreground(
+                game, cfg.foreground_wait_s, clock,
+                on_wait=lambda: print(foreground_hint(cfg.foreground_wait_s)),
+                is_stopped=stop.is_set)
+            if not ready and not stop.is_set():
+                raise _CliError(
+                    f"游戏窗口在 {cfg.foreground_wait_s:g} 秒内没有来到最前，已停止。"
+                    "请点击游戏窗口使其位于最前后再试。")
+        if ready:
+            try:
+                aimer, (dx, dy) = build_aimer(game, cfg, clock)
+            except AimSetupError as exc:
+                raise _CliError(str(exc)) from exc
+            print(f"光标尖端相对系统指针偏移 ({dx},{dy})；瞄准点击已就绪。")
+            threshold = cfg.storage_threshold if cfg.storage_threshold > 0 else 17
+            runner = StorageRunner(game, aimer, cfg, clock, stop, threshold=threshold,
+                                   status=print, log=StorageLog(cfg.log_dir))
+            outcome = runner.check_and_run()
+            print(format_storage_outcome(outcome))
+            return 0 if outcome.kind in ("stored", "not_needed", "busy") else 1
+    except KeyboardInterrupt:
+        print("收到 Ctrl+C，已停止。")
+        return 0
+    finally:
+        hotkey.close()
+    return 1
 
 
 def _slot_index(value: int | None, label: str) -> int:
@@ -467,7 +764,10 @@ def _cmd_enroll_item(args, *, game_factory, clock, **_kwargs) -> int:
         game = _require_input_game(game_factory, cfg, clock)
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
-        icon = slot_rect("other", slot).crop(game.capture()).copy()
+        frame = game.capture()
+        if not trade_window_present(frame):
+            raise EnrollError("没有在画面里找到交易窗口，请先打开交易窗口再录入")
+        icon = slot_rect("other", slot).crop(frame).copy()
     enroll_item(icon, store, book, args.name)
     print(f"已录入物品图标：{args.name}")
     return 0
@@ -487,7 +787,10 @@ def _cmd_enroll_summon(args, *, game_factory, clock, **_kwargs) -> int:
         game = _require_input_game(game_factory, cfg, clock)
         game.move_to(*park_point())
         _pause(clock, cfg.settle_s)
-        row = summon_row_rect("other", index).crop(game.capture()).copy()
+        frame = game.capture()
+        if not trade_window_present(frame):
+            raise EnrollError("没有在画面里找到交易窗口，请先打开交易窗口再录入")
+        row = summon_row_rect("other", index).crop(frame).copy()
     enroll_summon(row, store, book, args.name)
     print(f"已录入召唤兽名称：{args.name}")
     return 0
@@ -501,10 +804,15 @@ def _cmd_enroll_variant(args, *, game_factory, clock, **_kwargs) -> int:
     clock = clock or _SystemClock()
     game = _require_input_game(game_factory, cfg, clock)
     out_dir = Path(args.out_dir) if args.out_dir is not None else cfg.data_dir
-    lines = cfg.tooltip_lines.get(args.item, (0, -1))
+    lines = cfg.tooltip_lines.get(args.item, DEFAULT_LINES)
+    try:
+        aimer, _offset = build_aimer(game, cfg, clock)   # the hover is aimed like a click
+    except AimSetupError as exc:
+        raise _CliError(str(exc)) from exc
     image_path = enroll_variant(game, store, book, args.item, args.variant, slot, out_dir,
-                                clock=clock, settle_s=cfg.settle_s,
-                                step_timeout_s=cfg.step_timeout_s, lines=lines)
+                                aimer=aimer, clock=clock, settle_s=cfg.settle_s,
+                                step_timeout_s=cfg.step_timeout_s, lines=lines,
+                                replace=args.replace)
     print(f"已录入悬停变体：{args.item} / {args.variant}")
     print(f"提示框截图已保存到：{image_path}")
     print(f"请打开这张图片，确认画面里显示的技能/数值确实是“{args.variant}”，"
@@ -532,7 +840,6 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
     validate_digits_text(args.text)
     clock = clock or _SystemClock()
     game = _require_input_game(game_factory, cfg, clock)
-    rect = qty_rect("other", index) if kind == "qty" else silver_rect("own")
     if kind == "silver":
         # The silver box is a real edit box: an old value or a leftover caret would merge into
         # the glyphs.  Press on the right half so any caret jumps behind the old text, clear
@@ -546,11 +853,16 @@ def _cmd_enroll_digits(args, *, game_factory, clock, input_fn=None, **_kwargs) -
 
     def capture_box():
         # The poll can run for step_timeout_s; the window may lose the foreground or vanish in
-        # the meantime, and an occluded frame must never become a template.
+        # the meantime, and an occluded frame must never become a template.  The window is located
+        # in each frame first (it can be dragged), so the rect is resolved after that, never before.
         if not game.window_ok():
             raise GameWindowNotReady(
                 "录入过程中游戏窗口离开了最前或已关闭；已停止，没有录入任何字模")
-        return rect.crop(game.capture()).copy()
+        frame = game.capture()
+        if not trade_window_present(frame):
+            raise GameWindowNotReady(
+                "录入过程中交易窗口关闭或离开了画面；已停止，没有录入任何字模")
+        return (qty_rect("other", index) if kind == "qty" else silver_rect("own")).crop(frame).copy()
 
     enroll_digits(capture_box, store, args.font, args.text, input_fn=input_fn,
                   clock=clock, settle_s=cfg.settle_s, step_timeout_s=cfg.step_timeout_s,
@@ -572,7 +884,20 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="配置文件路径（默认 config.toml）")
     run.add_argument("--mode", choices=MODES, default=None,
                      help="覆盖配置里的运行模式：observe / fill / auto")
+    run.add_argument("--background", action="store_true",
+                     help="后台模式：窗口被完全挡住也能工作，不抢鼠标和键盘")
+    run.add_argument("--hwnd", type=_window_handle, default=None, metavar="句柄",
+                     help="指定游戏窗口句柄（十进制或 0x 十六进制）；多开时必须指定")
     run.set_defaults(handler=_cmd_run)
+
+    store = sub.add_parser("store", help="立即存仓（背包满时去仓库）")
+    store.add_argument("--config", type=Path, default=Path("config.toml"),
+                       help="配置文件路径（默认 config.toml）")
+    store.add_argument("--background", action="store_true",
+                       help="后台模式：窗口被完全挡住也能工作，不抢鼠标和键盘")
+    store.add_argument("--hwnd", type=_window_handle, default=None, metavar="句柄",
+                       help="指定游戏窗口句柄（十进制或 0x 十六进制）；多开时必须指定")
+    store.set_defaults(handler=_cmd_store)
 
     check = sub.add_parser("check-table", help="检查模板库是否齐全")
     check.add_argument("--config", type=Path, default=Path("config.toml"),
@@ -608,6 +933,8 @@ def _build_parser() -> argparse.ArgumentParser:
     variant.add_argument("--slot", type=int, help="对方物品格编号 0、1 或 2")
     variant.add_argument("--out-dir", dest="out_dir",
                          help="提示框截图的保存目录（默认数据目录）")
+    variant.add_argument("--replace", action="store_true",
+                         help="覆盖已录入的同名变体（旧模板作废时使用；不会覆盖别的变体）")
     variant.set_defaults(handler=_cmd_enroll_variant)
 
     digits = kinds.add_parser("digits", help="录入数字字模")

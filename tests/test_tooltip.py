@@ -83,7 +83,7 @@ def test_signature_lines_selection():
     mask[4, 0:2] = True
     mask[8, 2:5] = True
     assert variant_signature(mask, lines=(-1,)) == variant_signature(mask, lines=(2,))
-    assert variant_signature(mask) == variant_signature(mask, lines=(0, -1))
+    assert variant_signature(mask) == variant_signature(mask, lines=(-1,))
     assert variant_signature(mask, lines=(0, 2)) == variant_signature(mask, lines=(0, -1))
     with pytest.raises(ValueError):
         variant_signature(mask, lines=(3,))
@@ -128,3 +128,37 @@ def test_store_variant_readd_overwrites(tmp_path):
     assert store.match_variant("魔兽要诀", b"new") == "甲"
     assert store.match_variant("魔兽要诀", b"old") is None
     assert store.variants("魔兽要诀") == ["甲"]
+
+
+def test_default_signature_ignores_the_title_whose_edge_pixels_follow_the_background(fixture_frame):
+    # Live: the same 魔兽要诀 tooltip over another slot differed from the enrolled one only in 5 title
+    # pixels (the title is drawn over whatever the semi-transparent box covers), so nothing matched.
+    frame = fixture_frame(7)
+    rect = find_tooltip(frame, 0)
+    mask = text_mask(frame, rect)
+    changed = mask.copy()
+    ys, xs = np.nonzero(changed[:27])                     # the title band
+    changed[ys[0], xs[0]] = False
+    assert variant_signature(mask) == variant_signature(changed)
+    assert variant_signature(mask, (0, -1)) != variant_signature(changed, (0, -1))
+
+
+def _grey_bordered_frame(shade: int):
+    frame = np.zeros((831, 1036, 3), np.uint8)
+    r = Rect(20, 100, 220, 120)
+    frame[r.y, r.x:r.x + r.w] = shade
+    frame[r.y + r.h - 1, r.x:r.x + r.w] = shade
+    frame[r.y:r.y + r.h, r.x] = shade
+    frame[r.y:r.y + r.h, r.x + r.w - 1] = shade
+    return frame, r
+
+
+def test_find_tooltip_accepts_the_changwan_grey_frame():
+    """The Changwan tooltip border is RGB(187,187,187), not the time server's near-white 248/252."""
+    frame, rect = _grey_bordered_frame(187)
+    assert find_tooltip(frame, 0) == rect
+
+
+def test_find_tooltip_rejects_a_border_below_the_threshold():
+    frame, _ = _grey_bordered_frame(179)
+    assert find_tooltip(frame, 0) is None

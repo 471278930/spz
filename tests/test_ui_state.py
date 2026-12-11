@@ -105,3 +105,19 @@ def test_trade_button_unknown_when_covered_or_blanked(fixture_frame):
     r = trade_button_rect()
     f[r.y + r.h // 2, r.x + r.w // 2] ^= 1
     assert trade_button_state(f) == "unknown"
+
+
+def test_the_game_cursor_drawn_over_the_title_band_does_not_make_the_window_look_closed(fixture_frame):
+    from tests.helpers import paint_cursor
+    frame = fixture_frame(1)
+    assert trade_window_present(frame)
+    paint_cursor(frame, (428, 84))
+    assert trade_window_present(frame)
+
+
+def test_a_title_band_covered_by_something_else_is_still_absent(fixture_frame):
+    from mhxy_trade.layout import title_band_rect
+    frame = fixture_frame(1)
+    r = title_band_rect()
+    frame[r.y:r.y + 10, r.x + 100:r.x + 140] = 0           # a 40x10 block: not the 27x27 cursor
+    assert not trade_window_present(frame)

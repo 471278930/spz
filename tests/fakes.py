@@ -12,18 +12,22 @@ pair such a game with a ``DirectAimer`` to test the flow of a run without testin
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, Literal, Sequence
 
 import numpy as np
 
-from mhxy_trade.aiming import OUTCOME_PRESSED, OUTCOME_REFUSED, AimResult
+from mhxy_trade import storage_layout as SL
+from mhxy_trade.aiming import OUTCOME_AIMED, OUTCOME_PRESSED, OUTCOME_REFUSED, AimResult
 from mhxy_trade.assets import load_assets
 from mhxy_trade.config import Config
-from mhxy_trade.imaging import paste
+from mhxy_trade.imaging import load_png, paste
 from mhxy_trade.layout import (cancel_button_rect, checkbox_rect, dialog_rect, neutral_rect, park_point,
                                qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect,
                                trade_button_rect)
 from mhxy_trade.model import Image, Rect, View
+from mhxy_trade.storage_assets import load_storage_assets
+from mhxy_trade.tooltip import find_tooltip
 from tests.helpers import paint_cursor, paint_ibeam
 
 # The simulated UI settles instantly, so tests can use a short (but non-zero) settle time and a
@@ -138,10 +142,14 @@ class DirectAimer:
     def __init__(self) -> None:
         self.last: AimResult | None = None
         self.aimed: list[Rect] = []            # every rect an aim was asked for, in order
+        self.hovered: list[Rect] = []          # every slot a hover aim was asked for, in order
+        self._armed_button = "left"
 
-    def aim_press(self, game, rect: Rect, *, capture, move, press, text_field: bool = False) -> AimResult:
+    def aim_press(self, game, rect: Rect, *, capture, move, press,
+                  text_field: bool = False, button: str = "left") -> AimResult:
         target = rect.center()
         self.aimed.append(rect)
+        self._armed_button = button
         pressed = (capture() is not None
                    and (game.pointer_client() == target or move(*target))
                    and press())
@@ -150,9 +158,27 @@ class DirectAimer:
                               target if pressed else None, ((0, 0),) if pressed else ())
         return self.last
 
-    def press_in_place(self, game) -> bool:
-        game.press()
+    def press_in_place(self, game, button: str | None = None) -> bool:
+        button = self._armed_button if button is None else button
+        if button == "right":
+            game.right_press()
+        else:
+            game.press()
         return True
+
+    def aim_hover(self, game, rect: Rect, *, capture, move) -> AimResult:
+        """The hover twin of ``aim_press``: one guarded capture, a move only if needed, no press."""
+        target = rect.center()
+        self.hovered.append(rect)
+        aimed = capture() is not None and (game.pointer_client() == target or move(*target))
+        outcome = OUTCOME_AIMED if aimed else OUTCOME_REFUSED
+        self.last = AimResult(outcome, target, target if aimed else None,
+                              target if aimed else None, ((0, 0),) if aimed else ())
+        return self.last
+
+    def tip_inside_now(self, game, rect: Rect, *, capture) -> bool:
+        """The pointer is the tip: inside the rect, after one guarded capture."""
+        return capture() is not None and _in_rect(rect, *game.pointer_client())
 
     def log(self, control: str, hit: bool | None = None) -> None:
         pass
@@ -635,7 +661,7 @@ class ScriptedGame:
                 self._lag_tip, self._lag_left = world.tip((self._x, self._y)), world.park_lag_captures
             world.moved((self._x, self._y), (x, y))
         self._x, self._y = x, y
-        hit = self._slot_at(x, y)
+        hit = self._slot_at(*self._hit_point())      # the game hovers by its tip, like it clicks
         if hit is not None:
             self._hovered = hit
         elif not self.ignore_move_away:
@@ -702,6 +728,19 @@ def three_item_base(frame) -> Image:
     return base
 
 
+def tooltip_over(base: Image, frame: Image, slot: int) -> Image:
+    """``base`` with the hover tooltip that ``frame`` (fixture 07/08/09 for slot 0/1/2) shows over ``slot``.
+
+    Only the tooltip box is taken from ``frame``: no orange highlight, and none of the cursor the
+    screenshot was taken with, so a cursor world can paint its own sprite without a second one.
+    """
+    rect = find_tooltip(frame, slot)
+    assert rect is not None, f"fixture has no tooltip over slot {slot}"
+    out = base.copy()
+    paste(out, rect, rect.crop(frame))
+    return out
+
+
 def trade_frames(fixture_frame) -> tuple[Image, Image]:
     """The item/summons frames of the standard one-item trade.
 
@@ -755,3 +794,302 @@ class StubLogbook:
         self.frames.append(frame)
         if self._stop is not None and self._stop_after is not None and len(self.records) >= self._stop_after:
             self._stop.set()
+
+
+# ---- storage fake -----------------------------------------------------------------------------------------
+
+_STORAGE_SHOTS = Path(__file__).resolve().parent.parent / "docs" / "reference" / "screenshots"
+
+
+def _storage_shot(name: str) -> Image:
+    return load_png(_STORAGE_SHOTS / name)
+
+
+class ScriptedStorageWorld:
+    """A fake game for the storage flow, built from the storage reference screenshots.
+
+    It owns the visible state (which screen is showing, the bag's 20 slots, the warehouse pages) and
+    reacts to the same inputs a live game would: Alt+E toggles the bag, a right click on slot 0/1
+    opens the flag dialog, the flag's 送我去那里 starts a teleport, a click on the manager opens the
+    NPC dialog, 我要进行仓库操作 opens the warehouse, page buttons switch pages, and a right click
+    on an item stores it (or shows the "cannot store" popup).
+
+    Paired with ``DirectAimer`` the pointer *is* the click point (no cursor sprite is drawn), so the
+    flow tests exercise the runner's state machine and guards without the sprite.
+    """
+
+    def __init__(self, tmp_path, *, occupied: int = 18, cannot_store: set[int] | None = None,
+                 full_pages: set[int] | None = None, teleport_captures: int | None = 3,
+                 swallow_right_clicks: int = 0, pages_present: int = 3,
+                 slot_zero_item: bool = False, slot_one_item: bool = False,
+                 bag_stays_open_after_teleport: bool = False,
+                 hover_highlights_npc: bool = False,
+                 swallow_bag_keys: int = 0,
+                 bag_toast_captures: int = 0,
+                 bag_toast_y: int = 440,
+                 trade_window_on_bag_capture: int | None = None) -> None:
+        self.tmp_path = Path(tmp_path)
+        self.clock = FakeClock()
+        self.actions: list[tuple] = []
+        self.keys: list[tuple[str, ...]] = []
+        self.right_clicked_slots: list[int] = []
+        self.left_clicked_rects: list[tuple[int, int]] = []
+        self.page_clicks: list[int] = []
+        self.used_pages: list[int] = []
+        self.popup_closed = 0
+        self.warehouse_closed = 0
+        self.warehouse_right_clicked_slots: list[int] = []
+        self.phase = "trade_spot"
+        self.bag_open = False
+        self._x, self._y = -1, -1
+        self._swallow_right_clicks = swallow_right_clicks
+        self._teleport_captures = teleport_captures
+        self._teleport_left = 0
+        self._dialog_source: int | None = None
+        self._pages_present = pages_present
+        self._current_page = 1
+        self._cannot_store = set(cannot_store or ())
+        self._slot_zero_item = slot_zero_item
+        self._slot_one_item = slot_one_item
+        self._bag_stays_open = bag_stays_open_after_teleport
+        self._hover_highlights_npc = hover_highlights_npc
+        self._swallow_bag_keys = swallow_bag_keys
+        self._bag_toast_left = bag_toast_captures
+        self._bag_toast_y = bag_toast_y
+        self._trade_window_on_bag_capture = trade_window_on_bag_capture
+        self._bag_capture_count = 0
+        self._bag = [True] * 20
+        for i in range(occupied, 20):
+            self._bag[i] = False
+        self._assets = load_storage_assets()
+        self._bag_full = _storage_shot("storage-01-bag-open.png")
+        self._wh_base = _storage_shot("storage-08-warehouse-page2.png")
+        self._frames = {
+            "trade_spot": _storage_shot("storage-07-trade-spot-returned.png"),
+            "flag_dialog": _storage_shot("storage-02-flag-dialog.png"),
+            "warehouse_scene": _storage_shot("storage-04-warehouse-npc.png"),
+            "npc_dialog": _storage_shot("storage-05-npc-dialog.png"),
+            "popup": _storage_shot("storage-06-popup.png"),
+        }
+        self._page_occupied: dict[int, set[int]] = {
+            1: {3, 4, 5, 10, 11, 15, 16}, 2: set(), 3: set()}
+        for page in (full_pages or set()):
+            self._page_occupied[page] = set(range(20))
+
+    # ---- frames ------------------------------------------------------------------------------------------
+    def _item(self, i: int) -> Image:
+        return SL.bag_slot_rect(i).crop(self._bag_full).copy()
+
+    def _bag_frame(self) -> Image:
+        frame = self._bag_full.copy()
+        for i in range(20):
+            if not self._bag[i]:
+                paste(frame, SL.bag_slot_rect(i), self._assets.empty_bag[i])
+        if self._slot_zero_item:
+            paste(frame, SL.bag_slot_rect(0), self._item(2))
+        if self._slot_one_item:
+            paste(frame, SL.bag_slot_rect(1), self._item(3))
+        return frame
+
+    def _paint_bag_toast(self, frame: Image) -> Image:
+        y0 = self._bag_toast_y
+        frame[y0, 362:674] = (255, 255, 255)
+        frame[y0 + 1:y0 + 23, 362:674] = (40, 60, 75)
+        frame[y0 + 23, 362:674] = (255, 255, 255)
+        return frame
+
+    def _page_frame(self, page: int) -> Image:
+        frame = self._wh_base.copy()
+        occupied = self._page_occupied.get(page, set())
+        for i in range(20):
+            rect = SL.warehouse_slot_rect(i)
+            paste(frame, rect, self._item(i) if i in occupied else self._assets.empty_warehouse[i])
+        for i in range(20):
+            if not self._bag[i]:
+                paste(frame, SL.warehouse_bag_slot_rect(i), self._assets.empty_bag_in_warehouse[i])
+        for p in range(1, self._pages_present + 1):
+            rect = SL.page_button_rect(p)
+            strip = Rect(rect.x + 12, rect.y + 6, 4, 10)
+            patch = self._assets.page_selected if p == page else self._assets.page_unselected
+            paste(frame, strip, patch)
+        return frame
+
+    def _warehouse_with_bag(self) -> Image:
+        """The warehouse scene with the still-open bag over it (live 2026-12-06 behaviour)."""
+        frame = self._frames["warehouse_scene"].copy()
+        bag = self._bag_frame()
+        paste(frame, Rect(245, 277, 521, 334), bag[277:611, 245:766])
+        return frame
+
+    def _warehouse_scene_frame(self) -> Image:
+        frame = self._frames["warehouse_scene"].copy()
+        if self._hover_highlights_npc and _in_rect(SL.NPC_SPRITE_RECT, self._x, self._y):
+            x, y = SL.NPC_SPRITE_RECT.x, SL.NPC_SPRITE_RECT.y
+            body = frame[y + 13:y + 88, x + 18:x + 68]
+            frame[y + 13:y + 88, x + 18:x + 68] = np.clip(body.astype(int) + 32, 0, 255).astype(np.uint8)
+            frame[y + 90:y + 107, x + 10:x + 76] = (220, 25, 25)
+            paint_cursor(frame, (self._x, self._y))
+        return frame
+
+    # ---- Game protocol -----------------------------------------------------------------------------------
+    def capture(self) -> Image:
+        if self.phase == "teleporting":
+            if self._teleport_left > 0:
+                self._teleport_left -= 1
+            if self._teleport_left <= 0:
+                self.phase = "warehouse_scene"
+                if not self._bag_stays_open:
+                    self.bag_open = False
+                return (self._warehouse_with_bag() if self.bag_open
+                        else self._warehouse_scene_frame())
+            return self._frames["trade_spot"].copy()
+        if self.phase == "teleporting_back":
+            if self._teleport_left > 0:
+                self._teleport_left -= 1
+            if self._teleport_left <= 0:
+                self.phase = "trade_spot"
+                if not self._bag_stays_open:
+                    self.bag_open = False
+                return (self._bag_frame() if self.bag_open
+                        else self._frames["trade_spot"].copy())
+            return (self._warehouse_with_bag() if self.bag_open
+                    else self._warehouse_scene_frame())
+        if self.phase == "trade_spot":
+            if not self.bag_open:
+                return self._frames["trade_spot"].copy()
+            return self._next_bag_capture()
+        if self.phase == "bag_open":
+            return self._next_bag_capture()
+        if self.phase == "warehouse":
+            return self._page_frame(self._current_page)
+        if self.phase == "warehouse_scene":
+            return (self._warehouse_with_bag() if self.bag_open
+                    else self._warehouse_scene_frame())
+        return self._frames[self.phase].copy()
+
+    def window_ok(self) -> bool:
+        return True
+
+    def move_to(self, x: int, y: int) -> None:
+        self._record(("move", x, y))
+        self._x, self._y = x, y
+
+    def move_path_to(self, x: int, y: int) -> None:
+        self.move_to(x, y)
+
+    def pointer_client(self) -> tuple[int, int]:
+        return (self._x, self._y)
+
+    def press(self) -> None:
+        self._record(("press",))
+        self.left_clicked_rects.append((self._x, self._y))
+        if self.phase == "flag_dialog" and _in_rect(SL.FLAG_OPTION_RECT, self._x, self._y):
+            self._start_teleport()
+        elif self.phase == "warehouse_scene" and _in_rect(SL.NPC_SPRITE_RECT, self._x, self._y):
+            self.phase = "npc_dialog"
+        elif self.phase == "npc_dialog" and _in_rect(SL.NPC_OPTION_RECT, self._x, self._y):
+            self.phase = "warehouse"
+            self.bag_open = False
+            self._current_page = 1
+        elif self.phase == "warehouse":
+            if _in_rect(SL.warehouse_close_rect(), self._x, self._y):
+                self.phase = "warehouse_scene"
+                self.bag_open = False
+                self.warehouse_closed += 1
+                return
+            page = self._page_at(self._x, self._y)
+            if page is not None:
+                self.page_clicks.append(page)
+                self._current_page = page
+        elif self.phase == "popup" and (_in_rect(SL.POPUP_BODY_RECT, self._x, self._y)
+                                        or _in_rect(SL.POPUP_CLOSE_RECT, self._x, self._y)):
+            self.phase = "warehouse"
+            self.popup_closed += 1
+
+    def right_press(self) -> None:
+        self._record(("right_press",))
+        if self.phase == "bag_open" or (self.phase == "warehouse_scene" and self.bag_open):
+            slot = self._slot_at(SL.bag_slot_rect, self._x, self._y)
+            if slot is not None:
+                self.right_clicked_slots.append(slot)
+                if slot < 2 and not (self._slot_zero_item and slot == 0) \
+                        and not (self._slot_one_item and slot == 1):
+                    self._dialog_source = slot
+                    self.phase = "flag_dialog"
+        elif self.phase == "warehouse":
+            slot = self._slot_at(SL.warehouse_bag_slot_rect, self._x, self._y)
+            if slot is None:
+                return
+            self.right_clicked_slots.append(slot)
+            self.warehouse_right_clicked_slots.append(slot)
+            # Live 2026-12-06: right-clicking ANY slot inside the warehouse window (including a
+            # flag in slots 0/1) deposits it into the warehouse instead of using it.
+            if self._swallow_right_clicks > 0:
+                self._swallow_right_clicks -= 1
+                return
+            if not self._bag[slot]:
+                return
+            if slot in self._cannot_store:
+                self.phase = "popup"
+                return
+            occupied = self._page_occupied.setdefault(self._current_page, set())
+            empty = [i for i in range(20) if i not in occupied]
+            if not empty:
+                return
+            occupied.add(empty[0])
+            self._bag[slot] = False
+            if self._current_page not in self.used_pages:
+                self.used_pages.append(self._current_page)
+
+    def tap_keys(self, keys: Sequence[str]) -> None:
+        self._record(("tap_keys", tuple(keys)))
+        self.keys.append(tuple(keys))
+        if tuple(keys) == ("alt", "e"):
+            if self._swallow_bag_keys > 0:
+                self._swallow_bag_keys -= 1
+                return
+            if self.phase in ("trade_spot", "bag_open"):
+                self.bag_open = not self.bag_open
+                self.phase = "bag_open" if self.bag_open else "trade_spot"
+            elif self.phase == "warehouse_scene":
+                self.bag_open = not self.bag_open
+
+    def type_digits(self, text: str) -> None:
+        self._record(("type", text))
+
+    def press_backspaces(self, times: int) -> None:
+        self._record(("backspaces", times))
+
+    # ---- internals ---------------------------------------------------------------------------------------
+    def _record(self, call: tuple) -> None:
+        if call[0] in ("move", "press", "right_press", "tap_keys", "type", "backspaces"):
+            self.actions.append(call)
+
+    def _next_bag_capture(self) -> Image:
+        self._bag_capture_count += 1
+        if (self._trade_window_on_bag_capture is not None
+                and self._bag_capture_count >= self._trade_window_on_bag_capture):
+            return _storage_shot("01-window-just-opened-empty.png")
+        frame = self._bag_frame()
+        if self._bag_toast_left > 0:
+            self._bag_toast_left -= 1
+            self._paint_bag_toast(frame)
+        return frame
+
+    def _start_teleport(self) -> None:
+        going_back = self._dialog_source == 1
+        self.phase = "teleporting_back" if going_back else "teleporting"
+        self._teleport_left = 10 ** 9 if self._teleport_captures is None else self._teleport_captures
+
+    @staticmethod
+    def _slot_at(rect_fn, x: int, y: int) -> int | None:
+        for i in range(20):
+            if _in_rect(rect_fn(i), x, y):
+                return i
+        return None
+
+    def _page_at(self, x: int, y: int) -> int | None:
+        for page in range(1, self._pages_present + 1):
+            if _in_rect(SL.page_button_rect(page), x, y):
+                return page
+        return None

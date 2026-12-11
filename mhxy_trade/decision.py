@@ -25,13 +25,16 @@ class Reason(str, Enum):
     ZERO_TOTAL = "ZERO_TOTAL"
     OVER_CAP = "OVER_CAP"
     DIGITS_OVERFLOW = "DIGITS_OVERFLOW"
+    QUOTA_FULL = "QUOTA_FULL"
+    DISABLED = "DISABLED"
 
     def __str__(self) -> str:
         # Plain "UNKNOWN_ITEM" for logs/JSON, not "Reason.UNKNOWN_ITEM".
         return self.value
 
 
-def decide(reading: TradeReading, book: PriceBook, cfg: Config) -> Decision:
+def decide(reading: TradeReading, book: PriceBook, cfg: Config, goods=None) -> Decision:
+    """``goods`` (a ``GoodsStore``) adds the cumulative quota: a line already at its target refuses the trade."""
     reasons: list[Reason] = []
     total = 0
 
@@ -39,6 +42,11 @@ def decide(reading: TradeReading, book: PriceBook, cfg: Config) -> Decision:
         if slot.state == "empty":
             continue
         price = _item_price(book, slot, reasons)
+        if goods is not None and price is not None:
+            if not goods.is_enabled("物品", slot.name, slot.variant or ""):
+                reasons.append(Reason.DISABLED)
+            elif goods.is_full("物品", slot.name, slot.variant or ""):
+                reasons.append(Reason.QUOTA_FULL)
         qty_ok = type(slot.qty) is int and slot.qty > 0
         if not qty_ok:
             reasons.append(Reason.QTY_UNREADABLE)
@@ -56,6 +64,11 @@ def decide(reading: TradeReading, book: PriceBook, cfg: Config) -> Decision:
             reasons.append(Reason.NOT_IN_TABLE)
         else:
             total += price
+            if goods is not None:
+                if not goods.is_enabled("召唤兽", slot.name):
+                    reasons.append(Reason.DISABLED)
+                elif goods.is_full("召唤兽", slot.name):
+                    reasons.append(Reason.QUOTA_FULL)
 
     if reading.other_silver is None:
         reasons.append(Reason.OTHER_SILVER_UNREADABLE)

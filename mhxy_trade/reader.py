@@ -7,8 +7,9 @@ The step order is fixed (design 6.1) because the game's visible state depends on
 3. capture once and read *everything* that a tooltip could cover: the three item icons, each known
    slot's quantity, and the other side's silver.  Icons must be read before hovering: a hovered slot
    is highlighted and carries the mouse pointer, so its pixels no longer match the enrolled icon;
-4. for every known item whose price-table mode is 悬停, hover its slot, poll for the tooltip, match a
-   variant, then park and prove the tooltip is gone before touching the next slot;
+4. for every known item whose price-table mode is 悬停, aim the game's cursor tip into its slot (the tip,
+   not the OS pointer, decides the hover), poll for the tooltip, match a variant, prove the tip never
+   left the slot, then park and prove the tooltip is gone before touching the next slot;
 5. click "召唤兽", capture, read the three summon rows;
 6. click back to "物品" and require the items view.
 
@@ -29,15 +30,20 @@ from .aiming import AIM_CLICK_ATTEMPTS, Aimer, all_cursor_lost, describe_aim_att
 from .clicking import RETRY_SETTLE_S, click_verified
 from .config import Config
 from .digits import read_number
+from .glyphtext import GlyphTextReader
+from .hovering import read_hover
 from .imaging import save_png
 from .layout import (park_point, qty_rect, silver_rect, slot_rect, summon_row_rect, tab_rect,
                      title_band_rect)
-from .model import Clock, Game, Image, ItemSlot, TradeReading, View
+from .model import Clock, Game, Image, ItemSlot, SummonSlot, TradeReading, View
 from .pricebook import PriceBook
 from .recognize import read_item_icons, read_summon_rows
+from .server import set_server
 from .templates import TemplateStore
-from .tooltip import TooltipRead, find_tooltip, read_tooltip, tooltip_visible
-from .ui_state import detect_view, title_band_diff_count, trade_window_present
+from .textread import explain_readings
+from .tooltip import DEFAULT_LINES, TooltipRead, tooltip_visible
+from .ui_state import (detect_view, other_offer_snapshot, own_summons_empty,
+                       title_band_diff_count, trade_window_present)
 
 
 class ReadError(Exception):
@@ -75,7 +81,9 @@ def is_plausible_frame(frame: Image) -> bool:
 
 class TradeReader:
     def __init__(self, game: Game, store: TemplateStore, book: PriceBook, cfg: Config,
-                 clock: Clock, stop: threading.Event | None = None, *, aimer: Aimer) -> None:
+                 clock: Clock, stop: threading.Event | None = None, *, aimer: Aimer,
+                 text_reader=None, goods=None) -> None:
+        set_server(cfg.server)
         self.game = game
         self.store = store
         self.book = book
@@ -86,28 +94,79 @@ class TradeReader:
         self.stop = stop
         # The view tabs are clicked by steering the game's cursor tip onto them (mhxy_trade.aiming).
         self.aimer = aimer
+        # Names a hover variant from its tooltip text when no enrolled signature matched (textread).
+        self.text_reader = text_reader
+        # A GoodsStore: which recognition each hover item uses ("ocr" / "glyph" / "signature").
+        self.goods = goods
 
     def read(self) -> TradeReading:
-        frame = self._capture()
+        frame = self._capture_confirmed()
+        if self.cfg.trade_kind == "items":
+            if self._view_of(frame) == "summons":
+                self._switch_view("items")
+            return self._read_items_only()
+        if self.cfg.trade_kind == "summons":
+            if self._view_of(frame) == "items":
+                self._switch_view("summons")
+            return self._read_summons_only()
+
         if self._view_of(frame) == "summons":
             self._switch_view("items")
 
         self._move(park_point())
         items_frame = self._capture()
+        offer_snapshot = other_offer_snapshot(items_frame)
         unknown: dict[str, Image] = {}
         items = self._read_items(items_frame, unknown)
         items = self._read_tooltips(items, items_frame, unknown)
         other_silver = self._read_other_silver(items_frame)
 
         summons_frame = self._switch_view("summons")
-        summons = read_summon_rows(summons_frame, self.store)
-        for row in summons:
-            if row.state == "unknown":
-                unknown[f"summon{row.index}"] = summon_row_rect("other", row.index).crop(summons_frame).copy()
+        summons = self._read_summons(summons_frame, unknown)
+        own_summons_non_empty = not own_summons_empty(summons_frame)
 
         self._switch_view("items")
 
-        return TradeReading(tuple(items), summons, other_silver, unknown)
+        return TradeReading(tuple(items), summons, other_silver, unknown,
+                            own_summons_non_empty=own_summons_non_empty,
+                            offer_snapshot=offer_snapshot)
+
+    # ---- trade-kind branches --------------------------------------------------------------------------------
+    def _read_items_only(self) -> TradeReading:
+        """Items only: the summons tab is never touched (the other side's summons are not read or paid for)."""
+        self._move(park_point())
+        frame = self._capture()
+        offer_snapshot = other_offer_snapshot(frame)
+        unknown: dict[str, Image] = {}
+        items = self._read_items(frame, unknown)
+        items = self._read_tooltips(items, frame, unknown)
+        other_silver = self._read_other_silver(frame)
+        return TradeReading(tuple(items), (), other_silver, unknown,
+                            offer_snapshot=offer_snapshot)
+
+    def _read_summons_only(self) -> TradeReading:
+        """Summons only: read the summons view, then go back to items.
+
+        The runner's verified confirm-box clicks use the items view's coordinates, so the read must
+        leave the window on the items view even when no items are read.
+        """
+        self._move(park_point())
+        frame = self._capture()
+        unknown: dict[str, Image] = {}
+        summons = self._read_summons(frame, unknown)
+        own_summons_non_empty = not own_summons_empty(frame)
+        other_silver = self._read_other_silver(frame)
+        items_frame = self._switch_view("items")
+        return TradeReading((), summons, other_silver, unknown,
+                            own_summons_non_empty=own_summons_non_empty,
+                            offer_snapshot=other_offer_snapshot(items_frame))
+
+    def _read_summons(self, frame: Image, unknown: dict[str, Image]) -> tuple[SummonSlot, ...]:
+        summons = read_summon_rows(frame, self.store)
+        for row in summons:
+            if row.state == "unknown":
+                unknown[f"summon{row.index}"] = summon_row_rect("other", row.index).crop(frame).copy()
+        return summons
 
     # ---- steps ----------------------------------------------------------------------------------------------
     def _read_items(self, frame: Image, unknown: dict[str, Image]) -> list[ItemSlot]:
@@ -127,17 +186,25 @@ class TradeReader:
                 unknown[f"item{slot.index}"] = slot_rect("other", slot.index).crop(frame).copy()
         return out
 
+    def _current_book(self) -> PriceBook:
+        """Always read the latest enabled price book when backed by a live GoodsStore."""
+        if self.goods is not None and hasattr(self.goods, "active_price_book"):
+            return self.goods.active_price_book()
+        return self.book
+
     def _read_tooltips(self, items: list[ItemSlot], frame: Image, unknown: dict[str, Image]) -> list[ItemSlot]:
         """Hover only the price table's 悬停 items and resolve their variants."""
+        book = self._current_book()
         out: list[ItemSlot] = []
         for slot in items:
-            if slot.state == "known" and slot.name and self.book.item_mode(slot.name) == "悬停":
+            if slot.state == "known" and slot.name and book.item_mode(slot.name) == "悬停":
                 read, tooltip_crop = self._hover_tooltip(slot.index, slot.name)
+                read, detail = self._name_by_text(slot.name, read, tooltip_crop, book=book)
                 if read.state == "matched":
                     out.append(replace(slot, variant=read.variant))
                 else:
-                    out.append(ItemSlot(slot.index, "unknown", note=f"{slot.name}: tooltip {read.state}",
-                                        qty=None))
+                    note = f"{slot.name}: {detail}" if detail else f"{slot.name}: tooltip {read.state}"
+                    out.append(ItemSlot(slot.index, "unknown", note=note, qty=None))
                     unknown[f"item{slot.index}"] = slot_rect("other", slot.index).crop(frame).copy()
                     if tooltip_crop is not None:
                         # Design 6.2: a new variant must be enrolled from BOTH the icon and the
@@ -147,6 +214,44 @@ class TradeReader:
                 out.append(slot)
         return out
 
+    def _name_by_text(self, name: str, read: TooltipRead, tooltip: Image | None,
+                      *, book: PriceBook | None = None) -> tuple[TooltipRead, str]:
+        """Resolve a hover tooltip's variant by OCR / glyph template (or legacy pixel signature).
+
+        When ``goods`` configures an explicit text method (``ocr`` / ``glyph``), that method is
+        authoritative so a stale or mis-enrolled legacy signature in ``index.json["variants"]`` can
+        never silently override what the operator set in the GUI.  Without ``goods`` (legacy
+        price.csv flow), an enrolled signature still takes priority and OCR is the fallback.
+        """
+        if read.state == "absent" or tooltip is None:
+            return read, "未弹出提示框"
+        active_book = book if book is not None else self._current_book()
+        if self.goods is not None:
+            match = self.goods.match_of(name)
+            if match == "glyph":
+                variant, why = explain_readings(
+                    active_book.variants(name), GlyphTextReader(self.store).read(tooltip), min_votes=1
+                )
+                if variant is not None:
+                    return TooltipRead("matched", variant), ""
+                return TooltipRead("unknown", None), f"逐字未匹配：{why}"
+            if match == "ocr":
+                if self.text_reader is None:
+                    return TooltipRead("unknown", None), "OCR未启用"
+                variant, why = explain_readings(active_book.variants(name), self.text_reader.read(tooltip))
+                if variant is not None:
+                    return TooltipRead("matched", variant), ""
+                return TooltipRead("unknown", None), f"OCR未匹配：{why}"
+            return read, ("" if read.state == "matched" else "像素签名未匹配")
+        if read.state != "unknown":
+            return read, ""
+        if self.text_reader is None:
+            return read, "像素签名未匹配"
+        variant, why = explain_readings(active_book.variants(name), self.text_reader.read(tooltip))
+        if variant is not None:
+            return TooltipRead("matched", variant), ""
+        return read, f"OCR未匹配：{why}"
+
     def _read_other_silver(self, frame: Image) -> int | None:
         read = read_number(silver_rect("other").crop(frame), "silver", self.store)
         if read.kind == "blank":
@@ -154,28 +259,25 @@ class TradeReader:
         return read.value  # None when unreadable
 
     def _hover_tooltip(self, index: int, name: str) -> tuple[TooltipRead, Image | None]:
-        """Hover one slot, poll for its tooltip, then park and wait until every tooltip is gone.
+        """Aim the tip into one slot, read its tooltip, then park and wait until every tooltip is gone.
 
-        Returns the read plus a copy of the tooltip box exactly as it was when read, so an unmatched
-        variant can be logged as evidence; ``None`` when no tooltip ever appeared.
+        The hover is aimed like a click (``hovering.read_hover``): the game decides a hover by the
+        cursor's tip, which can sit in the neighbouring slot.  Returns the read plus a copy of the
+        tooltip box exactly as it was when read, so an unmatched variant can be logged as evidence;
+        ``None`` when no tooltip could be read.  A sprite that is never found stops the whole run.
         """
-        lines = self.cfg.tooltip_lines.get(name, (0, -1))
-        self._move(slot_rect("other", index).center())
-
-        tooltip_crop: Image | None = None
-        deadline = self.clock.now() + self.cfg.step_timeout_s
-        while True:
-            self._check_stop()
-            self.clock.sleep(self._poll_delay())
-            frame = self._capture()
-            read = read_tooltip(frame, index, name, self.store, lines)
-            if read.state != "absent":
-                rect = find_tooltip(frame, index)
-                if rect is not None:
-                    tooltip_crop = rect.crop(frame).copy()
-                break
-            if self.clock.now() >= deadline:
-                break
+        lines = self.cfg.tooltip_lines.get(name, DEFAULT_LINES)
+        result = read_hover(self.game, self.aimer, self.store, index, name, lines,
+                            capture=self._capture_confirmed, park=self._park_move,
+                            move=self._move_path_guarded, clock=self.clock,
+                            settle_s=self.cfg.settle_s, poll_s=self._poll_delay(),
+                            timeout_s=self.cfg.step_timeout_s, check_stop=self._check_stop)
+        if all_cursor_lost(result.attempts):
+            self._save_aim_failure(result.frame)
+            if self.stop is not None:
+                self.stop.set()
+            raise AimCursorLost(f"找不到游戏光标，瞄准悬停无法工作，已停止；悬停“{name}”时"
+                                f"{describe_aim_attempts(result.attempts)}")
 
         self._move(park_point())
         deadline = self.clock.now() + self.cfg.step_timeout_s
@@ -183,7 +285,7 @@ class TradeReader:
             self._check_stop()
             self.clock.sleep(self._poll_delay())
             if not tooltip_visible(self._capture()):
-                return read, tooltip_crop
+                return result.read, result.tooltip
             if self.clock.now() >= deadline:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 

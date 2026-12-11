@@ -16,18 +16,21 @@ from pathlib import Path
 
 import numpy as np
 
+from .aiming import all_cursor_lost, describe_aim_attempts
 from .assets import load_assets
 from .digits import (Font, MAX_GLYPH_HEIGHT, MAX_GLYPH_WIDTH, MIN_GLYPH_HEIGHT,
                      MIN_GLYPH_WIDTH, confirmed_valley_segments, glyph_matches,
                      implausible_glyph_index, oversized_glyph_index, segment_count,
                      segment_glyphs, segments_for_enrollment, trim_carets,
                      valley_split_count)
+from .hovering import read_hover
 from .imaging import save_png
 from .layout import park_point, slot_rect
-from .model import Clock, Game, Image
+from .model import Clock, Game, Image, Rect
 from .pricebook import PriceBook
 from .templates import DuplicateIcon, TemplateStore
-from .tooltip import find_tooltip, text_mask, variant_signature
+from .tooltip import DEFAULT_LINES, text_mask, variant_signature
+from .ui_state import trade_window_present
 
 _HOVER_POLL_S = 0.05
 _BAD_FILENAME = re.compile(r'[\\/:*?"<>|]')
@@ -280,17 +283,65 @@ def enroll_digits(box: Image | Callable[[], Image], store: TemplateStore, font: 
         raise
 
 
+def capture_tooltip(game: Game, aimer, store: TemplateStore, slot: int, item: str,
+                    lines: tuple[int, ...], clock: Clock, settle_s: float, step_timeout_s: float) -> Image:
+    """Aim the cursor tip into other-side slot ``slot`` and return its tooltip box (a copy).
+
+    The hover is aimed (``hovering.read_hover``) and guarded like a click: the game window must be in
+    front and the trade window on screen before every capture and move.  Raises ``EnrollError`` when no
+    tooltip could be read safely; nothing is stored here.
+    """
+    def capture() -> Image | None:
+        if not game.window_ok():
+            return None
+        frame = game.capture()
+        return frame if trade_window_present(frame) else None
+
+    def park() -> bool:
+        if capture() is None:
+            return False
+        game.move_to(*park_point())
+        return True
+
+    def move(x: int, y: int) -> bool:
+        if capture() is None:
+            return False
+        game.move_path_to(x, y)
+        return True
+
+    result = read_hover(game, aimer, store, slot, item, lines, capture=capture, park=park, move=move,
+                        clock=clock, settle_s=settle_s,
+                        poll_s=_HOVER_POLL_S, timeout_s=step_timeout_s)
+    if result.refused:
+        raise EnrollError("录入过程中交易窗口不在最前或已关闭；没有录入任何内容")
+    if all_cursor_lost(result.attempts):
+        raise EnrollError("找不到游戏光标，没能把光标对准物品格；没有录入任何内容。"
+                          + describe_aim_attempts(result.attempts))
+    box = result.tooltip
+    if box is None:
+        raise EnrollError(
+            "鼠标停在物品格上后没有出现悬停提示（提示可能被遮挡，或游戏窗口不在前台）；"
+            + describe_aim_attempts(result.attempts)
+        )
+    return box
+
+
 def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str, variant: str,
-                   slot: int, out_dir: Path, *, clock: Clock | None = None,
+                   slot: int, out_dir: Path, *, aimer, clock: Clock | None = None,
                    settle_s: float = 0.0, step_timeout_s: float = 5.0,
-                   lines: tuple[int, ...] = (0, -1)) -> Path:
+                   lines: tuple[int, ...] = DEFAULT_LINES, replace: bool = False) -> Path:
     """Hover an item slot, capture its tooltip and store the variant signature.
 
     The slot's icon is checked against the enrolled icon for ``item`` *before* hovering, so a
-    wrong slot can never store a signature under the wrong name.  The tooltip crop is saved as
-    ``<out_dir>/<item>-<variant>.png`` and its path is returned so the CLI can ask the operator
-    to check it.  Re-enrolling an existing variant with different text means the tooltip pixels
-    are unstable; a signature already used by another variant of the item is a mislabelling.
+    wrong slot can never store a signature under the wrong name.  The hover itself is aimed
+    (``hovering.read_hover``): the game's cursor tip, not the OS pointer, decides what is hovered, and
+    a tip in the neighbouring slot would store that slot's tooltip under this name.  Nothing is
+    stored unless the tip was measured inside the slot after the tooltip was read.  The tooltip crop
+    is saved as ``<out_dir>/<item>-<variant>.png`` and its path is returned so the CLI can ask the
+    operator to check it.  Re-enrolling an existing variant with different text means the tooltip
+    pixels are unstable; a signature already used by another variant of the item is a mislabelling.
+    ``replace=True`` is the operator saying the old signature is stale (the comparison rules changed):
+    it overwrites the same variant, but never takes another variant's signature.
     """
     if book.item_mode(item) != "悬停":
         raise EnrollError(f"价格表里“{item}”的识别方式不是悬停，不能录入悬停变体")
@@ -308,6 +359,8 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
     game.move_to(*park_point())
     clock.sleep(settle_s if settle_s > 0 else 0.001)
     parked_frame = game.capture()
+    if not game.window_ok() or not trade_window_present(parked_frame):
+        raise EnrollError("录入过程中交易窗口不在最前或已关闭；没有录入任何内容")
     slot_crop = slot_rect("other", slot).crop(parked_frame)
     if store.match_icon(slot_crop) != [item]:
         raise EnrollError(
@@ -315,23 +368,10 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
             "没有录入任何内容"
         )
 
-    game.move_to(*slot_rect("other", slot).center())
-    deadline = clock.now() + step_timeout_s
-    frame: Image | None = None
-    rect = None
-    while True:
-        clock.sleep(_HOVER_POLL_S)
-        frame = game.capture()
-        rect = find_tooltip(frame, slot)
-        if rect is not None:
-            break
-        if clock.now() >= deadline:
-            raise EnrollError(
-                "鼠标停在物品格上后没有出现悬停提示（提示可能被遮挡，或游戏窗口不在前台）"
-            )
+    box = capture_tooltip(game, aimer, store, slot, item, lines, clock, settle_s, step_timeout_s)
 
     try:
-        signature = variant_signature(text_mask(frame, rect), lines)
+        signature = variant_signature(text_mask(box, Rect(0, 0, box.shape[1], box.shape[0])), lines)
     except ValueError as exc:
         raise EnrollError(f"悬停提示里没有可用来比对的文字（{exc}）") from exc
 
@@ -341,10 +381,10 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
             f"这段提示文字已经录入为“{item}”的变体“{matched}”，不能再录成“{variant}”；"
             "没有录入任何内容"
         )
-    if variant in store.variants(item) and matched != variant:
+    if variant in store.variants(item) and matched != variant and not replace:
         raise EnrollError(
             f"“{item}”的变体“{variant}”已经录入过，但这次提示文字不同（提示文字不稳定），"
-            "没有覆盖旧模板"
+            "没有覆盖旧模板（确定旧模板作废时，加 --replace 重新录入）"
         )
     try:
         store.add_variant(item, variant, signature)
@@ -354,7 +394,7 @@ def enroll_variant(game: Game, store: TemplateStore, book: PriceBook, item: str,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     image_path = out_dir / f"{_safe(item)}-{_safe(variant)}.png"
-    save_png(rect.crop(frame).copy(), image_path)
+    save_png(box.copy(), image_path)
     return image_path
 
 
