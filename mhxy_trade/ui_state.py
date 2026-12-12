@@ -2,6 +2,8 @@
 does not match exactly is reported as "not there" / "unknown" - never guessed."""
 from __future__ import annotations
 
+from functools import lru_cache
+import threading
 from typing import Literal
 
 import cv2
@@ -10,7 +12,7 @@ import numpy as np
 from .assets import load_assets
 from .layout import (checkbox_rect, qty_rect, reference_title_band_rect, set_trade_origin,
                      silver_rect, slot_rect, summon_row_rect, title_band_rect, trade_button_rect,
-                     view_probe_rect)
+                     trade_origin, view_probe_rect)
 from .model import Image, Rect, Side, View
 from .server import resolve_server
 from .templates import mask_icon
@@ -61,7 +63,21 @@ _CURSOR_MARGIN = 6
 # 0.0798 / 0.1294 on the changwan bag / warehouse screenshots; a cursor drawn on the band stays
 # low.  A candidate is only accepted after the pixel-exact (cursor-tolerant) check below.
 _TITLE_MATCH_MAX = 0.12
+_COARSE_SCALE = 2
+_COARSE_TITLE_MATCH_MAX = 0.18
+_COARSE_MAX_CANDIDATES = 4
+_FINDER_LOCK = threading.Lock()
 _finder = None
+
+
+@lru_cache(maxsize=2)
+def _coarse_title_band(server: str) -> Image:
+    ref = load_assets().title_band
+    gray = cv2.cvtColor(np.ascontiguousarray(ref), cv2.COLOR_RGB2GRAY)
+    th, tw = gray.shape[:2]
+    return np.ascontiguousarray(
+        cv2.resize(gray, (tw // _COARSE_SCALE, th // _COARSE_SCALE), interpolation=cv2.INTER_AREA)
+    )
 
 
 def _band_ok(frame: Image, rect: Rect) -> bool:
@@ -89,8 +105,10 @@ def _band_ok(frame: Image, rect: Rect) -> bool:
         return False
     global _finder
     if _finder is None:
-        from .aiming import SpriteFinder
-        _finder = SpriteFinder.from_assets()
+        with _FINDER_LOCK:
+            if _finder is None:
+                from .aiming import SpriteFinder
+                _finder = SpriteFinder.from_assets()
     hit = _finder.find(frame, Rect(x0 - _CURSOR_SIZE, y0 - _CURSOR_SIZE, 3 * _CURSOR_SIZE, 3 * _CURSOR_SIZE))
     if hit is None:
         return False
@@ -100,32 +118,72 @@ def _band_ok(frame: Image, rect: Rect) -> bool:
 
 
 def _locate_title_band(frame: Image) -> tuple[int, int] | None:
-    """Top-left corner of the title band anywhere in the frame, or None (frame too small / not found)."""
+    """Top-left corner of the title band anywhere in the frame, or None (frame too small / not found).
+
+    Uses a 2x downscaled grayscale coarse pass followed by full-resolution refinement in a tiny
+    ROI around each passing candidate, then exact pixel verification via ``_band_ok``.
+    """
     reference = load_assets().title_band
     fh, fw = frame.shape[:2]
     th, tw = reference.shape[:2]
     if fh < th or fw < tw:
         return None
-    scores = cv2.matchTemplate(np.ascontiguousarray(frame), np.ascontiguousarray(reference),
-                               cv2.TM_SQDIFF_NORMED)
-    score, _, (x, y), _ = cv2.minMaxLoc(scores)
-    if score > _TITLE_MATCH_MAX:
+    ref_c = np.ascontiguousarray(reference)
+    # Fall back to full-resolution match on tiny synthetic frames.
+    if tw < 16 or th < 8 or fw < _COARSE_SCALE * 8 or fh < _COARSE_SCALE * 8:
+        scores = cv2.matchTemplate(np.ascontiguousarray(frame), ref_c, cv2.TM_SQDIFF_NORMED)
+        score, _, (x, y), _ = cv2.minMaxLoc(scores)
+        if score > _TITLE_MATCH_MAX:
+            return None
+        return (x, y) if _band_ok(frame, Rect(x, y, tw, th)) else None
+
+    coarse_ref = _coarse_title_band(resolve_server())
+    cw, ch = fw // _COARSE_SCALE, fh // _COARSE_SCALE
+    if cw < coarse_ref.shape[1] or ch < coarse_ref.shape[0]:
         return None
-    if not _band_ok(frame, Rect(x, y, tw, th)):
-        return None
-    return (x, y)
+    frame_gray = cv2.cvtColor(np.ascontiguousarray(frame), cv2.COLOR_RGB2GRAY)
+    coarse_frame = cv2.resize(frame_gray, (cw, ch), interpolation=cv2.INTER_AREA)
+    scores = cv2.matchTemplate(coarse_frame, coarse_ref, cv2.TM_SQDIFF_NORMED)
+
+    pad = _COARSE_SCALE + 2
+    for _ in range(_COARSE_MAX_CANDIDATES):
+        val, _, (cx, cy), _ = cv2.minMaxLoc(scores)
+        if val > _COARSE_TITLE_MATCH_MAX:
+            break
+        x0 = max(0, cx * _COARSE_SCALE - pad)
+        y0 = max(0, cy * _COARSE_SCALE - pad)
+        x1 = min(fw, cx * _COARSE_SCALE + tw + pad)
+        y1 = min(fh, cy * _COARSE_SCALE + th + pad)
+        if x1 - x0 >= tw and y1 - y0 >= th:
+            sub = np.ascontiguousarray(frame[y0:y1, x0:x1])
+            fine = cv2.matchTemplate(sub, ref_c, cv2.TM_SQDIFF_NORMED)
+            fval, _, (fx, fy), _ = cv2.minMaxLoc(fine)
+            if fval <= _TITLE_MATCH_MAX and _band_ok(frame, Rect(x0 + fx, y0 + fy, tw, th)):
+                return (x0 + fx, y0 + fy)
+        # Suppress the rejected coarse peak (e.g. warehouse blue title bar) before checking next.
+        sy0, sy1 = max(0, cy - 4), min(scores.shape[0], cy + 5)
+        sx0, sx1 = max(0, cx - 20), min(scores.shape[1], cx + 21)
+        scores[sy0:sy1, sx0:sx1] = 1.0
+    return None
 
 
-def trade_window_present(frame: Image) -> bool:
+def trade_window_present(frame: Image, *, allow_search: bool = True) -> bool:
     """Is the trade window in ``frame`` -- and if it moved, remember where for every layout rect?
 
     The player can drag the dialog (real machine 2026-12-09).  When the band is not at the last known
-    position, it is searched for in the whole frame; a found band updates the per-thread trade origin
-    so ``layout`` rects (slots, boxes, buttons, probes) land on the window where it really is.  A
-    frame without the window leaves the origin alone and reports absent, so callers fail closed.
+    position (or the reference position), it is searched for in the whole frame unless
+    ``allow_search=False`` (used on intermediate idle-wait ticks to keep multi-window CPU low).
+    A found band updates the per-thread trade origin so ``layout`` rects land on the window where it
+    really is.  A frame without the window leaves the origin alone and reports absent, so callers
+    fail closed.
     """
     if _band_ok(frame, title_band_rect()):
         return True
+    if trade_origin() != (0, 0) and _band_ok(frame, reference_title_band_rect()):
+        set_trade_origin((0, 0))
+        return True
+    if not allow_search:
+        return False
     found = _locate_title_band(frame)
     if found is None:
         return False

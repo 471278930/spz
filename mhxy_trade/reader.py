@@ -121,11 +121,11 @@ class TradeReader:
         items = self._read_tooltips(items, items_frame, unknown)
         other_silver = self._read_other_silver(items_frame)
 
-        summons_frame = self._switch_view("summons")
+        summons_frame = self._switch_view("summons", already_parked=True)
         summons = self._read_summons(summons_frame, unknown)
         own_summons_non_empty = not own_summons_empty(summons_frame)
 
-        self._switch_view("items")
+        self._switch_view("items", already_parked=True)
 
         return TradeReading(tuple(items), summons, other_silver, unknown,
                             own_summons_non_empty=own_summons_non_empty,
@@ -156,7 +156,7 @@ class TradeReader:
         summons = self._read_summons(frame, unknown)
         own_summons_non_empty = not own_summons_empty(frame)
         other_silver = self._read_other_silver(frame)
-        items_frame = self._switch_view("items")
+        items_frame = self._switch_view("items", already_parked=True)
         return TradeReading((), summons, other_silver, unknown,
                             own_summons_non_empty=own_summons_non_empty,
                             offer_snapshot=other_offer_snapshot(items_frame))
@@ -198,7 +198,7 @@ class TradeReader:
         out: list[ItemSlot] = []
         for slot in items:
             if slot.state == "known" and slot.name and book.item_mode(slot.name) == "悬停":
-                read, tooltip_crop = self._hover_tooltip(slot.index, slot.name)
+                read, tooltip_crop = self._hover_tooltip(slot.index, slot.name, already_parked=True)
                 read, detail = self._name_by_text(slot.name, read, tooltip_crop, book=book)
                 if read.state == "matched":
                     out.append(replace(slot, variant=read.variant))
@@ -258,7 +258,8 @@ class TradeReader:
             return 0
         return read.value  # None when unreadable
 
-    def _hover_tooltip(self, index: int, name: str) -> tuple[TooltipRead, Image | None]:
+    def _hover_tooltip(self, index: int, name: str, *,
+                       already_parked: bool = False) -> tuple[TooltipRead, Image | None]:
         """Aim the tip into one slot, read its tooltip, then park and wait until every tooltip is gone.
 
         The hover is aimed like a click (``hovering.read_hover``): the game decides a hover by the
@@ -270,8 +271,9 @@ class TradeReader:
         result = read_hover(self.game, self.aimer, self.store, index, name, lines,
                             capture=self._capture_confirmed, park=self._park_move,
                             move=self._move_path_guarded, clock=self.clock,
-                            settle_s=self.cfg.settle_s, poll_s=self._poll_delay(),
-                            timeout_s=self.cfg.step_timeout_s, check_stop=self._check_stop)
+                            settle_s=self.cfg.settle_s, poll_s=self._fast_poll_delay(),
+                            timeout_s=self.cfg.step_timeout_s, check_stop=self._check_stop,
+                            step_move=self._move_step_guarded, already_parked=already_parked)
         if all_cursor_lost(result.attempts):
             self._save_aim_failure(result.frame)
             if self.stop is not None:
@@ -279,17 +281,17 @@ class TradeReader:
             raise AimCursorLost(f"找不到游戏光标，瞄准悬停无法工作，已停止；悬停“{name}”时"
                                 f"{describe_aim_attempts(result.attempts)}")
 
-        self._move(park_point())
+        self._park_move()
         deadline = self.clock.now() + self.cfg.step_timeout_s
         while True:
             self._check_stop()
-            self.clock.sleep(self._poll_delay())
+            self.clock.sleep(self._fast_poll_delay())
             if not tooltip_visible(self._capture()):
                 return result.read, result.tooltip
             if self.clock.now() >= deadline:
                 raise ReadError(f"物品 {name!r} 的悬停提示没有消失（可能被遮挡）")
 
-    def _switch_view(self, target: View) -> Image:
+    def _switch_view(self, target: View, *, already_parked: bool = False) -> Image:
         """Switch to ``target`` by aiming the game's cursor tip at its tab (``AIM_CLICK_ATTEMPTS`` tries).
 
         Every attempt (``click_verified`` in aimed mode) parks, walks onto the tab, aims and presses
@@ -321,8 +323,9 @@ class TradeReader:
             return False
 
         def aim() -> str:
+            kw = {"step_move": self._move_step_guarded} if isinstance(aimer, Aimer) else {}
             return aimer.aim_press(self.game, rect, capture=capture, move=self._move_path_guarded,
-                                   press=self._press_guarded).outcome
+                                   press=self._press_after_aim, **kw).outcome
 
         def record(outcome: str, hit: bool | None) -> None:
             attempts.append((outcome, hit))
@@ -331,7 +334,7 @@ class TradeReader:
         if click_verified(*rect.center(), verify=matches, settle=RETRY_SETTLE_S,
                           clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture,
                           park=self._park_move, move=self._move_path_guarded, aim=aim,
-                          record_aim=record):
+                          record_aim=record, already_parked=already_parked):
             return verified[-1]
         self._save_aim_failure(last["frame"])
         detail = describe_aim_attempts(attempts)
@@ -386,9 +389,26 @@ class TradeReader:
         self._require_window()
         return True
 
+    def _move_step_guarded(self, x: int, y: int) -> bool:
+        """Short in-aim correction immediately after ``locate()`` confirmed the trade window."""
+        self._check_stop()
+        self._require_window()
+        self.game.move_to(x, y)
+        self._require_window()
+        return True
+
     def _press_guarded(self) -> bool:
         """Press the left button where the pointer is, through the input guard (aimed mode)."""
         self._guard_input()
+        assert self.aimer is not None
+        pressed = self.aimer.press_in_place(self.game)
+        self._require_window()
+        return pressed
+
+    def _press_after_aim(self) -> bool:
+        """Press immediately after ``locate()`` confirmed the trade window and cursor tip."""
+        self._check_stop()
+        self._require_window()
         assert self.aimer is not None
         pressed = self.aimer.press_in_place(self.game)
         self._require_window()
@@ -497,3 +517,6 @@ class TradeReader:
     def _poll_delay(self) -> float:
         # Config allows settle_s = 0; never busy-spin the timeout loops with a frozen clock.
         return self.cfg.settle_s if self.cfg.settle_s > 0 else 0.001
+
+    def _fast_poll_delay(self) -> float:
+        return min(self._poll_delay(), 0.08)

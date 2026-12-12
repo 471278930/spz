@@ -57,9 +57,9 @@ AIM_ITERS = 8
 AIM_CLICK_ATTEMPTS = 4
 # A fresh frame is only trustworthy a moment after the pointer moved; two identical consecutive
 # measurements are required.
-LOCATE_WAIT_S = 0.2
-LOCATE_GAP_S = 0.15
-LOCATE_TRIES = 4
+LOCATE_WAIT_S = 0.08
+LOCATE_GAP_S = 0.07
+LOCATE_TRIES = 6
 
 OUTCOME_AIMED = "aimed"
 OUTCOME_PRESSED = "pressed"
@@ -200,19 +200,23 @@ def locate(finder, roi: Rect, capture: Callable[[], Image | None],
 def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
         pointer: Callable[[], tuple[int, int]], move: Callable[[int, int], bool],
         sleep: Callable[[float], None], tol: tuple[int, int] = (AIM_TOL, AIM_TOL),
-        text_field: bool = False) -> AimResult:
+        text_field: bool = False,
+        step_move: Callable[[int, int], bool] | None = None) -> AimResult:
     """Steer the sprite's tip onto the centre of ``rect``.
 
     Each round measures the tip, and if it is not within ``tol`` (x, y) of the centre moves the OS
     pointer by the error.  The last thing a successful aim does is a measurement: the caller presses
     without moving the pointer again.  ``text_field`` is for a rect the game shows an I-beam over: the
-    I-beam counts as the cursor and the caller normally passes ``TEXT_FIELD_TOL``.
+    I-beam counts as the cursor and the caller normally passes ``TEXT_FIELD_TOL``.  ``step_move``
+    (optional) is used for short in-loop error corrections while keeping ``move`` for callers that
+    supply only one move callback.
     """
     target = rect.center()
     roi = aim_roi(rect)
     errors: list[tuple[int, int]] = []
     tip: tuple[int, int] | None = None
     where: tuple[int, int] | None = None
+    adjust = step_move if step_move is not None else move
 
     def result(outcome: str) -> AimResult:
         return AimResult(outcome, target, tip, where, tuple(errors))
@@ -229,7 +233,7 @@ def aim(rect: Rect, *, finder, capture: Callable[[], Image | None],
                 return result(OUTCOME_AIMED)
             if i + 1 == AIM_ITERS:
                 break
-            if not move(where[0] + error[0], where[1] + error[1]):
+            if not adjust(where[0] + error[0], where[1] + error[1]):
                 return result(OUTCOME_REFUSED)
     except _Refused:
         return result(OUTCOME_REFUSED)
@@ -279,7 +283,9 @@ class Aimer:
     def aim_press(self, game, rect: Rect, *, capture: Callable[[], Image | None],
                   move: Callable[[int, int], bool], press: Callable[[], bool],
                   text_field: bool = False,
-                  button: Literal["left", "right"] = "left") -> AimResult:
+                  button: Literal["left", "right"] = "left",
+                  step_move: Callable[[int, int], bool] | None = None,
+                  tol: tuple[int, int] | None = None) -> AimResult:
         """Aim the tip at ``rect`` and, only if that worked, press once without moving again.
 
         ``capture``, ``move`` and ``press`` are the caller's guarded callbacks; ``press`` returns
@@ -294,11 +300,14 @@ class Aimer:
         ``text_field`` is for a text field (the own silver box): the game shows an I-beam there, which
         is found as the cursor, and the aim accepts a loose x (``TEXT_FIELD_TOL``).
         """
+        effective_tol = (TEXT_FIELD_TOL if text_field else (AIM_TOL, AIM_TOL)) if tol is None else tol
         result = aim(rect, finder=self.finder, capture=capture, pointer=game.pointer_client,
                      move=move, sleep=self.clock.sleep,
-                     tol=TEXT_FIELD_TOL if text_field else (AIM_TOL, AIM_TOL), text_field=text_field)
+                     tol=effective_tol,
+                     text_field=text_field, step_move=step_move)
         if text_field and result.outcome == OUTCOME_CURSOR_NOT_FOUND:
-            staged = self._aim_text_field_staged(game, rect, capture=capture, move=move)
+            staged = self._aim_text_field_staged(game, rect, capture=capture, move=move,
+                                                 step_move=step_move)
             if staged is not None:
                 result = staged
         if result.outcome == OUTCOME_AIMED:
@@ -318,7 +327,8 @@ class Aimer:
 
     def _aim_text_field_staged(self, game, rect: Rect, *,
                                capture: Callable[[], Image | None],
-                               move: Callable[[int, int], bool]) -> AimResult | None:
+                               move: Callable[[int, int], bool],
+                               step_move: Callable[[int, int], bool] | None = None) -> AimResult | None:
         """Fallback when an unfocused/background text field hides the arrow and draws no I-beam.
 
         Real-machine 2026-12-09 (22:54:00 on background 12007422): moving into ``silver_rect('own')``
@@ -332,7 +342,8 @@ class Aimer:
         if not move(*stage.center()):
             return AimResult(OUTCOME_REFUSED, rect.center(), None, None, ())
         staged = aim(stage, finder=self.finder, capture=capture, pointer=game.pointer_client,
-                     move=move, sleep=self.clock.sleep, tol=(AIM_TOL, AIM_TOL), text_field=False)
+                     move=move, sleep=self.clock.sleep, tol=(AIM_TOL, AIM_TOL), text_field=False,
+                     step_move=step_move)
         if staged.outcome == OUTCOME_REFUSED:
             return staged
         if staged.outcome != OUTCOME_AIMED or staged.tip is None or staged.pointer is None:
@@ -342,7 +353,8 @@ class Aimer:
         dest_y = rect.y + rect.h // 2
         step_x = dest_x - staged.tip[0]
         step_y = dest_y - staged.tip[1]
-        if not move(staged.pointer[0] + step_x, staged.pointer[1] + step_y):
+        adjust = step_move if step_move is not None else move
+        if not adjust(staged.pointer[0] + step_x, staged.pointer[1] + step_y):
             return AimResult(OUTCOME_REFUSED, (dest_x, dest_y), staged.tip, staged.pointer, staged.errors)
         self.clock.sleep(LOCATE_WAIT_S)
         return AimResult(OUTCOME_AIMED, (dest_x, dest_y), (dest_x, dest_y),
@@ -366,7 +378,8 @@ class Aimer:
         return True
 
     def aim_hover(self, game, rect: Rect, *, capture: Callable[[], Image | None],
-                  move: Callable[[int, int], bool]) -> AimResult:
+                  move: Callable[[int, int], bool],
+                  step_move: Callable[[int, int], bool] | None = None) -> AimResult:
         """Aim the tip at ``rect`` and stop there: a hover never presses.
 
         The caller's guarded ``capture`` and ``move`` apply to every step, exactly as in
@@ -374,16 +387,27 @@ class Aimer:
         where the tip was measured.  The result is kept in ``self.last`` (the caller logs it).
         """
         result = aim(rect, finder=self.finder, capture=capture, pointer=game.pointer_client,
-                     move=move, sleep=self.clock.sleep)
+                     move=move, sleep=self.clock.sleep, step_move=step_move)
         self.last = result
         return result
 
-    def tip_inside_now(self, game, rect: Rect, *, capture: Callable[[], Image | None]) -> bool:
-        """Measure the tip once more: True only if it is found and still inside ``rect``.
+    def tip_inside_now(self, game, rect: Rect, *, capture: Callable[[], Image | None],
+                       frame: Image | None = None) -> bool:
+        """Prove the tip is still inside ``rect`` after a hover was read.
 
-        For proving, after a hover was read, that the tip never left the slot.  A tip that cannot
-        be measured, or a refused capture, is False (fail closed).
+        When ``frame`` (the exact capture that displayed the tooltip) is provided, verify first that
+        the OS/virtual pointer has not drifted since ``aim_hover`` and inspect the cursor sprite in
+        ``frame`` directly -- avoiding an extra ``locate()`` round-trip when the cursor is already
+        visibly inside ``rect``.  If ``frame`` does not show the sprite (e.g. transient redraw), fall
+        back to a fresh ``locate()`` check.  A lost tip, drifted pointer, or refused capture is False.
         """
+        if frame is not None:
+            if (self.last is not None and self.last.pointer is not None
+                    and game.pointer_client() != self.last.pointer):
+                return False
+            hit = self.finder.find(frame, aim_roi(rect))
+            if hit is not None:
+                return tip_inside((hit[0], hit[1]), rect)
         try:
             tip = locate(self.finder, aim_roi(rect), capture, self.clock.sleep)
         except _Refused:

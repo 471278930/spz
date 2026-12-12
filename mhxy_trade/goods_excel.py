@@ -9,7 +9,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from .goods import Good, GoodsError
+from .goods import Good, GoodsError, parse_wan_to_silver, silver_to_wan_number
 
 EXCEL_HEADERS = [
     "货物分类",
@@ -19,13 +19,14 @@ EXCEL_HEADERS = [
     "识别方式",
     "变体",
     "悬停识别方式",
-    "单价",
+    "单价(万)",
     "累计收购数量",
     "已收数量",
     "是否按分类名输出文本",
     "是否收购",
 ]
-REQUIRED_HEADERS = {"类别", "名称", "识别方式", "单价"}
+PRICE_HEADERS = ("单价(万)", "单价")
+REQUIRED_HEADERS = {"类别", "名称", "识别方式"}
 
 _MATCH_LABELS = {"ocr": "OCR", "glyph": "逐字像素", "signature": "signature"}
 _MATCH_VALUES = {
@@ -137,7 +138,7 @@ def export_goods_excel(goods: Sequence[Good], path: Path | str) -> Path:
             g.mode,
             g.variant,
             match_label,
-            g.price,
+            silver_to_wan_number(g.price),
             g.target,
             g.collected,
             "是" if g.use_group_text else "否",
@@ -176,6 +177,9 @@ def import_goods_excel(path: Path | str, *, existing: dict[tuple[str, str, str],
                 col_index[name] = idx
 
         missing = sorted(REQUIRED_HEADERS - set(col_index))
+        price_header = next((h for h in PRICE_HEADERS if h in col_index), None)
+        if price_header is None:
+            missing.append("单价(万)")
         if missing:
             raise GoodsError("Excel 表头缺少必填列：" + "、".join(missing))
 
@@ -197,7 +201,7 @@ def import_goods_excel(path: Path | str, *, existing: dict[tuple[str, str, str],
                 mode = _text(cell(row, "识别方式"))
                 variant = _text(cell(row, "变体"))
                 match = _parse_match(cell(row, "悬停识别方式"), mode)
-                price = _parse_int(cell(row, "单价"), "单价", positive=True)
+                price = parse_wan_to_silver(cell(row, price_header), "单价(万)")
                 target = _parse_int(cell(row, "累计收购数量"), "累计收购数量", positive=False, default=0)
 
                 raw_collected = cell(row, "已收数量")

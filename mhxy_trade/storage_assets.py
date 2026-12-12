@@ -4,8 +4,7 @@ Kept separate from :mod:`mhxy_trade.assets` because the trade asset set is a fla
 dataclass; the storage set needs 20 per-position empty-slot templates for each of three grids.
 
 The time server's images live in ``assets/storage/``; the Changwan server's in
-``assets/changwan/storage/``.  The flag / NPC / popup dialogs and the warehouse manager look the same
-on both clients, so those four images are shared and read from the time-server directory.
+``assets/changwan/storage/``.  Each client now carries its own complete storage asset set.
 """
 from __future__ import annotations
 
@@ -21,7 +20,9 @@ STORAGE_ASSET_DIR = ASSET_DIR / "storage"
 CHANGWAN_STORAGE_ASSET_DIR = ASSET_DIR / "changwan" / "storage"
 SLOT_TEMPLATE_COUNT = 20
 
-SHARED_STORAGE_ASSET_NAMES = frozenset({"flag_option_text", "npc_option_text", "popup_text", "npc_sprite"})
+SHARED_STORAGE_ASSET_NAMES: frozenset[str] = frozenset()
+CHANGWAN_EXTRA_FLAG_NAMES = ("flag_icon_yellow", "flag_icon_cyan")
+CHANGWAN_ONLY_STORAGE_ASSET_NAMES = frozenset({"bag_toggle", *CHANGWAN_EXTRA_FLAG_NAMES})
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,18 @@ class StorageAssets:
     empty_bag: tuple[Image, ...]
     page_selected: Image              # a 4x10 strip of the selected page button
     page_unselected: Image            # a 4x10 strip of an unselected page button
+    bag_toggle: Image | None = None   # Changwan wide/compact layout toggle button on bag title bar
+    extra_flag_icons: tuple[Image, ...] = ()  # Additional single-point flag colours (Changwan)
+
+    @property
+    def flag_icons(self) -> tuple[Image, ...]:
+        """Every single-point guidance flag template accepted in standalone bag slots 0/1."""
+        return (self.flag_icon_0, self.flag_icon_1, *self.extra_flag_icons)
+
+    @property
+    def flag_icons_warehouse(self) -> tuple[Image, ...]:
+        """Every single-point guidance flag template accepted in warehouse right-bag slots 0/1."""
+        return (self.flag_icon_0_warehouse, self.flag_icon_1_warehouse, *self.extra_flag_icons)
 
 
 def storage_asset_dir(server: Server | None = None):
@@ -80,6 +93,9 @@ def _load_storage_assets(server: Server) -> StorageAssets:
         empty_bag=slots("bag_empty"),
         page_selected=one("page_selected"),
         page_unselected=one("page_unselected"),
+        bag_toggle=one("bag_toggle") if server == "changwan" else None,
+        extra_flag_icons=(tuple(one(name) for name in CHANGWAN_EXTRA_FLAG_NAMES)
+                          if server == "changwan" else ()),
     )
 
 

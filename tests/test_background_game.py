@@ -187,7 +187,7 @@ def test_background_move_translates_coords_and_updates_virtual_pointer(monkeypat
     game.move_path_to(600, 500)
     assert state["posts"][0] == (0x4a09ca, winapi.WM_ACTIVATEAPP, 1, 0)
     moves = state["posts"][1:]
-    assert 6 <= len(moves) <= 10
+    assert winapi._PATH_MOVES_MIN <= len(moves) <= winapi._PATH_MOVES_MAX
     assert all(msg == winapi.WM_MOUSEMOVE for _, msg, _, _ in moves)
     assert moves[-1] == (0x4a09ca, winapi.WM_MOUSEMOVE, 0, winapi._make_lparam(594, 443))
     assert game.pointer_client() == (600, 500)
@@ -319,3 +319,70 @@ def test_background_chat_primitives_are_silent_and_never_activate_or_click(monke
         (winapi.WM_KEYDOWN, winapi._VK_RETURN),
         (winapi.WM_KEYUP, winapi._VK_RETURN),
     ]
+
+
+def test_printwindow_buffer_reuses_same_size_and_rebuilds_on_resize_or_error(monkeypatch):
+    stats = {"create_dc": 0, "create_bmp": 0, "del_dc": 0, "del_bmp": 0, "pw_ok": True}
+
+    class FakeUser32:
+        def GetDC(self, hwnd):
+            return 100
+
+        def ReleaseDC(self, hwnd, dc):
+            return 1
+
+        def PrintWindow(self, hwnd, dc, flags):
+            return 1 if stats["pw_ok"] else 0
+
+    class FakeGdi32:
+        def CreateCompatibleDC(self, dc):
+            stats["create_dc"] += 1
+            return 200 + stats["create_dc"]
+
+        def CreateCompatibleBitmap(self, dc, w, h):
+            stats["create_bmp"] += 1
+            return 300 + stats["create_bmp"]
+
+        def SelectObject(self, dc, obj):
+            return 400
+
+        def DeleteObject(self, obj):
+            stats["del_bmp"] += 1
+            return 1
+
+        def DeleteDC(self, dc):
+            stats["del_dc"] += 1
+            return 1
+
+        def GetDIBits(self, dc, bmp, start, lines, buf, bi, usage):
+            return lines
+
+    monkeypatch.setattr(winapi, "_user32", FakeUser32())
+    monkeypatch.setattr(winapi, "_gdi32", FakeGdi32())
+    old_cache = getattr(winapi._PW_LOCAL, "buf", None)
+    winapi._PW_LOCAL.buf = None
+    try:
+        win_a = GameWindow(0x1, "t", "c", 1, Rect(0, 0, 8, 6))
+        f1 = winapi._capture_printwindow(win_a)
+        f2 = winapi._capture_printwindow(win_a)
+        assert f1.shape == (6, 8, 3) and f2.shape == (6, 8, 3)
+        assert f1 is not f2
+        assert stats["create_dc"] == 1 and stats["create_bmp"] == 1
+
+        # Resizing tears down the old GDI objects and allocates once for the new size.
+        win_b = GameWindow(0x1, "t", "c", 1, Rect(0, 0, 10, 4))
+        f3 = winapi._capture_printwindow(win_b)
+        assert f3.shape == (4, 10, 3)
+        assert stats["create_dc"] == 2 and stats["del_dc"] == 1 and stats["del_bmp"] == 1
+
+        # A PrintWindow failure invalidates and cleans up the cached buffer.
+        stats["pw_ok"] = False
+        with pytest.raises(OSError, match="PrintWindow"):
+            winapi._capture_printwindow(win_b)
+        assert winapi._PW_LOCAL.buf is None
+        assert stats["del_dc"] == 2 and stats["del_bmp"] == 2
+    finally:
+        cur = getattr(winapi._PW_LOCAL, "buf", None)
+        if cur is not None:
+            cur.close()
+        winapi._PW_LOCAL.buf = old_cache

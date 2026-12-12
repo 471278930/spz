@@ -30,7 +30,8 @@ from mhxy_trade.imaging import load_png, save_png  # noqa: E402
 from mhxy_trade.model import Image  # noqa: E402
 from mhxy_trade.server import use_server  # noqa: E402
 from mhxy_trade.storage_assets import (  # noqa: E402
-    CHANGWAN_STORAGE_ASSET_DIR, SHARED_STORAGE_ASSET_NAMES, STORAGE_ASSET_DIR, StorageAssets)
+    CHANGWAN_ONLY_STORAGE_ASSET_NAMES, CHANGWAN_STORAGE_ASSET_DIR, SHARED_STORAGE_ASSET_NAMES,
+    STORAGE_ASSET_DIR, StorageAssets)
 
 SHOTS = ROOT / "docs" / "reference" / "screenshots"
 CHANGWAN_SHOTS = SHOTS / "changwan"
@@ -106,12 +107,27 @@ def build_changwan_assets() -> dict[str, Image]:
     with use_server("changwan"):
         f06 = _changwan_shot("06-bag-open.png")
         f07 = _changwan_shot("07-warehouse-open.png")
+        f09 = _changwan_shot("09-bag-compact.png")
+        f10 = _changwan_shot("10-flag-dialog.png")
+        f11 = _changwan_shot("11-warehouse-npc.png")
+        f12 = _changwan_shot("12-npc-dialog.png")
+        f13 = _changwan_shot("13-popup.png")
         empty_page = _changwan_shot(CHANGWAN_EMPTY_SOURCE)
+        toggle_rect = L.reference_bag_toggle_rect()
+        assert toggle_rect is not None
+        compact_title = (151, 196)
         images: dict[str, Image] = {
             "bag_title": _crop(f06, L.reference_title_rect("bag")),
+            "bag_toggle": _crop(f06, toggle_rect),
             "warehouse_title": _crop(f07, L.reference_title_rect("warehouse")),
+            "flag_option_text": _crop(f10, L.flag_option_text_rect()),
+            "npc_option_text": _crop(f12, L.npc_option_text_rect()),
+            "popup_text": _crop(f13, L.popup_text_rect()),
+            "npc_sprite": _crop(f11, L.reference_npc_sprite_rect()),
             "flag_icon_0": _crop(f06, L.bag_slot_rect(0)),
             "flag_icon_1": _crop(f06, L.bag_slot_rect(1)),
+            "flag_icon_yellow": _crop(f09, L.bag_slot_rect(1, compact_title, compact=True)),
+            "flag_icon_cyan": _crop(f09, L.bag_slot_rect(3, compact_title, compact=True)),
             "flag_icon_0_warehouse": _crop(f07, L.warehouse_bag_slot_rect(0)),
             "flag_icon_1_warehouse": _crop(f07, L.warehouse_bag_slot_rect(1)),
         }
@@ -152,7 +168,9 @@ def _all_asset_names() -> set[str]:
     """Every PNG name the Changwan storage directory must contain."""
     from dataclasses import fields
 
-    names = {f.name for f in fields(StorageAssets) if not f.name.startswith("empty_")}
+    names = {f.name for f in fields(StorageAssets)
+             if not f.name.startswith("empty_") and f.name != "extra_flag_icons"}
+    names.update(CHANGWAN_ONLY_STORAGE_ASSET_NAMES)
     for prefix in ("warehouse_empty", "warehouse_bag_empty", "bag_empty"):
         names.update(f"{prefix}_{i:02d}" for i in range(L.SLOT_COUNT))
     return names - set(SHARED_STORAGE_ASSET_NAMES)

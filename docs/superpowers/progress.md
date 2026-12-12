@@ -1,6 +1,6 @@
 # 开发与实测进度
 
-最后更新：2026-12-11
+最后更新：2026-12-12
 
 自动交易工具的现状：架构、已真机验证的事实、怎么运行、有哪些诊断工具。
 **下一个会话先读这份，再读 [next-session.md](next-session.md)（待办、已知缺陷、工作约定）。**
@@ -8,9 +8,32 @@
 
 ---
 
-## 1. 当前状态（2026-12-11）
+## 1. 当前状态（2026-12-12）
 
-- 分支 `feat/auto-trade-v1`，已提交并推送至远程仓库 `origin`（`https://github.com/471278930/spz.git`），尚未合并到 `main`。单元测试累计约 **1055** 项（2026-12-09 全量 995 + 安全审查加固 35 + 定时自动喊话 25+；相关全套套件、`test_runner.py` 108 项与 `python -m mhxy_trade.gui --selftest` 全通过）。
+- 分支 `feat/auto-trade-v1`，已提交并推送至远程仓库 `origin`（`https://github.com/471278930/spz.git`），尚未合并到 `main`。单元测试总计 **1074** 项（`pytest --collect-only` 实测；存仓、畅玩服与瞄准 124 项套件及核心/执行器/界面套件全通过）。
+- **2026-12-12 畅玩服真后台自动存仓完整闭环真机通过 + 存仓安全提速**：
+  - **真机实测通过**（`败家仔2[28699263]`，畅玩服[再续前缘]，后台模式，竖版背包，14:55:13–14:55:58，**全程 45 秒**）：后台 `Alt+E` 开背包计数 `17` 格 → 双导标旗校验（紫 + 黄）→ 右键去程旗并动态定位无半身像「送我去那里」传送至长安城天台 `(352,245)`（3s）→ 识别畅玩服仓库管理员 + F9 + 点击「我要进行仓库操作」打开仓库（3s）→ 选第 1 页 → **28 秒内连续存入 14 件、自动跳过第 5 格不可存物品并关闭「不能帮你保存这样东西。」弹框、3 次满页自动翻页（1→2→3→4 页）** → 关仓库 → 开背包用回程导标旗飞回收货点并关背包按 F9 完成。
+  - **修复 5 处畅玩服实机差异**：
+    1. 独立背包支持「横版 / 竖版（经典）」自动识别（[storage_layout.py](../../mhxy_trade/storage_layout.py)、[storage_ui.py](../../mhxy_trade/storage_ui.py) 通过标题栏 `⇄` 按钮 `bag_toggle.png` 区分，竖版格子偏移 `(-105, 219)`）；
+    2. 单点导标旗校验去掉第 1 格角落花纹掩码后，支持紫 / 红 / 黄 / 青 4 色任意顺序或同色两面，仍严格拒绝合成旗与其他物品；
+    3. 畅玩服存仓 75 张素材全部独立校准（新增参考截图 `docs/reference/screenshots/changwan/09-bag-compact.png` ～ `14-flag-dialog-no-portrait.png`，不再共用时间服模板）：独立裁切 `flag_option_text`、`npc_sprite`（畅玩服场景 NPC 为时间服 ~1.25× 缩放）、`npc_option_text` + `npc_option_rect`（开场白少 1 行高出 22 px，避免误点「跨服仓库」）、`popup_text`；
+    4. 导标旗 / 管理员对话框与不可存弹框改为对话框纵列动态定位（同时校验黄字召回率 `≥ 60%` 与精确率 `≥ 65%`）并按实时位置点击，彻底解决有无 NPC 半身像时选项上下偏移 20 px 的问题；
+    5. 畅玩服仓库页签使用「显示名称」大按钮模式（5×5）；「显示编号」小按钮模式暂未量坐标。
+  - **存仓安全提速**（保留全部守卫、真实光标尖端定位、`tip_inside` 边距与点击后结果验真）：消除 `_park()` 重复 `settle_s`、连续点击传 `already_parked`、新增 `_click_tol`（56×56 背包格 `±14 px` 仍距四边 `≥ 14 px`；NPC / 关闭 `X` 维持 `±1 px`）、补齐 `_aim_step_move` 与 `_aim_press_after_aim`、点击后改用 `RETRY_SETTLE_S (0.06s)` + 轮询验证、达到阈值直接带已开背包进流程并复用验证后画面。
+- **2026-12-11 交易执行链提速与 `PrintWindow` 缓冲复用**：
+  - `aiming.py` / `clicking.py` / `hovering.py` / `reader.py` / `runner.py` / `winapi.py`：缩短瞄准与点击等待节奏（`LOCATE_WAIT_S` `0.2→0.08`、`LOCATE_GAP_S` `0.15→0.07`、`LOCATE_TRIES` `4→6`、`RETRY_SETTLE_S` `0.12→0.06`、`TRAVEL_S` `0.15→0.07`、`CLICK_SPACING_S` `0.15→0.12`、`PARK_WAIT_S` `0.25→0.10`、`VERIFY_POLL_GAP_S` `0.25→0.08`，路径插值步数 `6..10→4..6`、步间 `10..25ms→8..16ms`，数字键间隔 `30ms→20ms`）。
+  - 新增短步校准 `step_move` 与 `_press_after_aim`（闭环微调直接 `move_to`，避免重复插值路径与冗余全量守卫；**最高危的“交易按钮”仍保留按压前最后一道独立整窗截屏守卫 `_aim_press`**）、`already_parked` 跳过首轮冗余停车；`tip_inside_now` 支持直接复用刚读出提示框的同一帧校验指针未漂移与光标尖端（命中即省一次 `locate()` 往返，未命中仍回退实时测量）；`_confirm_own` 移除独立中性点失焦瞄准，改为由 `click_verified` 验证重试直接省去约 2.5s；`_verify_silver` / `_wait_trade_button_enabled` / `_wait_for_window_gone` 改用 `_fast_poll()`（≤0.08s），且 `_finalize` 已确认连续 2 帧消失时标记 `_window_confirmed_gone` 跳过 `run_forever` 的重复等待。
+  - `winapi.py` 新增线程局部复用的 `_PrintWindowBuffer`（`threading.local()` 复用 GDI DC、兼容位图与 DIB 缓冲），避免每帧反复申请/释放 GDI 对象与 3.3 MB 缓冲；变尺寸或截图失败时自动销毁重建。
+  - **预期单笔耗时（机器自身动作，不含等待对方确认/点交易，默认 `settle_s = 0.3`，正常零重试）**：
+    - 纯图标物品（1–3 件，`items`）：常规 ~3.3s（范围 **2.8–4.5s**，原 ~10–11s）；
+    - 1 件悬停物品（`items`）：逐字 `glyph` 常规 ~4.0s（**3.5–5.0s**），`OCR` 常规 ~4.3s（**3.8–5.5s**，原 ~13.5–15s；实机配置仿真纯 `sleep` 已压至 `2.53s`）；
+    - 3 件全悬停（`items`）：`glyph` **5.0–7.0s** / `OCR` **6.0–8.5s**（原 ~20–22s）；
+    - 含召唤兽（`trade_kind="both"`）：以上再 **+1.5–2.2s**（原 +4.5s）。
+    - （若确认框首击被银两框吞掉触发补点约 +1.0s；后台银两框触发右侧中转瞄准约 +1.2–1.5s。）
+- **2026-12-11–12 多开资源优化、关键日志落盘与 5 窗口并发核查**：
+  - **空闲等待 CPU 降载**：`ui_state._locate_title_band()` 改为 **2× 降采样灰度粗定位（`@lru_cache` 缓存模板、最多检查前 4 个候选自动排除仓库蓝色标题栏）+ 极小 ROI 全分辨率精定位 + `_band_ok()` 像素级验真**，并给全局 `_finder` 初始化加线程锁；`trade_window_present(frame, *, allow_search=True)` 优先检查上次记忆位置和默认位置；`runner._wait_for_window()` 每 0.3s 仅查已知位置，全图搜索拖动位置降频为每 `1.0s`（`_IDLE_FULL_SEARCH_INTERVAL_S`）一次（首次进入空闲立即全图搜索）。本机 12 逻辑核 5 窗口空闲并发 3 秒实测：CPU 时间由 `3.41s`（约 **1.13 核 / 9.5%**）降至 `0.64s`（约 **0.21 核 / 1.78%**），降幅 **81%**。
+  - **GUI 日志行数上限 + 关键日志按天落盘**：`gui/app.py` 限制 `log_box` 最近 **1000 行**、`results` 最近 **500 行**，防止多开长挂机导致 UI 无限膨胀；`gui/controller.py` 新增 `is_key_log()` 与线程安全的 `_persist_key_log()`，交易结果/存仓/启停/失败/出错/警告/超限/中止/取消等关键日志按天自动追加写入 `logs/events/YYYYMMDD.log`（全局汇总）与 `logs/windows/<角色_hash>/events/YYYYMMDD.log`（单窗口独立），高频“等待交易窗口”与正常“已喊话”不刷盘。
+  - **5 窗口并发资源与串号安全核查**：单进程多线程共享 `TemplateStore`、`Assets` 与加锁懒加载 `RapidOCR`（`_LockedTextReader`），5 窗物理内存常态约 **90–140 MB**（首次触发 OCR 后约 **130–200 MB**）；默认后台模式（`BackgroundGame`）下各窗口独立绑定 `hwnd`/`WSGAME`、线程局部 `layout._ORIGIN` / `_PW_LOCAL`、定向 `PostMessageW`、填后本窗银两读回校验与 `GoodsStore.reserve()` 原子限额，不会串号录错金额（前提是勿将多窗切到前台 `LiveGame` 模式）。
 - **2026-12-10–11 定时自动喊话功能（真机验证通过，详见 [2026-12-10-auto-shout-design.md](specs/2026-12-10-auto-shout-design.md)）**：
   - 真机后台探针 `tools/bg_chat_probe.py` 实锤三项机制：① 聊天输入框固定客户区坐标（时间服 `Rect(100,802,502,21)`、畅玩服 `Rect(89,801,371,23)`，不随交易窗拖动）；② 后台 `WM_PASTE`/`Ctrl+V`/`Ctrl+A` 无效，且对聊天框发鼠标左键会把被遮挡窗口弹到最上层；③ 不发 `WM_ACTIVATEAPP`、不点击，直接对 `WSGAME` 子窗口按需 `VK_END`+`VK_BACK` 清空 + 逐字 `WM_CHAR` + `VK_RETURN` 可静默发中文且不抢焦点、不弹窗、不碰剪贴板。
   - 实现 `mhxy_trade/shout.py`（`ShoutScheduler`、`normalize_shout_text`、`has_chat_text`）、`layout.chat_input_rect()`、`config` 喊话字段、`winapi` 前后台双通道原语（后台静默 `WM_CHAR`/`VK_RETURN`，前台瞄准点击+加锁剪贴板粘贴恢复）、`TradeRunner.run_forever(on_idle=...)` 非交易空闲间隙调度（启动立刻首喊，后续 `设定间隔 + 3～5 秒随机抖动`，发前与回车前复查无交易窗口）。
@@ -36,7 +59,7 @@
 - **累计收购数量**（`goods.py`）：已收 ≥ 目标就整笔拒绝（`QUOTA_FULL`）；未满但会超出就整笔收下，之后不再收；只有真正成交才累计，观察 / 填价档不计；存在 `goods.json`，重启接着算。
 - **数据目录跟着启动位置走**：exe 用 exe 旁边的 `data/`，源码运行用当前目录的 `data/`。**两边的模板库是分开的**，见 next-session 3.6c。
 - **存仓功能**（2026-12-05 设计，2026-12-06 实现）：背包占用 ≥17 格时，用两面导标旗去仓库、把除旗以外的物品全部右键存仓、再飞回收货点。设计：[2026-12-05-storage-design.md](specs/2026-12-05-storage-design.md)；计划：[plans/2026-12-05-storage.md](plans/2026-12-05-storage.md)。**代码任务 1–10 已完成，手动 `store` 真机完整闭环已两次跑通（2026-12-06 14:32 存入 16 件并跳过 2 件不可存；14:35 存入 18 件并满页翻到第 2 页后关闭仓库、飞回收货点）**；打包 exe 尚未重新构建（`dist/收货助手/收货助手.exe` 仍是 2026-12-05 旧版）。截图和已量坐标见第 1b 节。
-- **畅玩服兼容（2026-12-07 阶段一、阶段二均已完成，待真机验收）**：阶段一新增零输入无损采集工具 `tools/capture_changwan.py`（含 7 项测试 `tests/test_capture_changwan.py`），完成全部 8 张 1036×831 无损原图采集（`docs/reference/screenshots/changwan/`）及全量逐像素坐标测量与关键差异验证（见第 1c 节）。阶段二已实现 `mhxy_trade/server.py` 客户端上下文、`Config.server`、两服交易布局与素材、两服存仓布局与素材、数字条纹去底、提示框灰色边框、执行器/命令行同步、界面“时间服 / 畅玩服”切换与 `--selftest` 双服校验；两服数据目录分别用 `data/` 与 `data_changwan/`，模板库与货物清单完全独立。新增测试 `test_server.py`、`test_changwan_trade.py`、`test_changwan_storage.py`、`test_changwan_reading.py`，全量 967 passed。2026-12-08 又补了**界面“采集数字字模”入口**（货物页按钮 + `DigitsDialog`，复用 `enroll digits`；银两框自动瞄准/清空/输入，数量框只读；`Controller.collect_digits`），解决畅玩服等新数据目录缺 0-9 字模时无法开始的问题，全量 **977 passed（302.55 秒）**。**剩余：真机验收**（见 next-session 3.0a）。
+- **畅玩服兼容（交易与后台存仓双闭环均已真机通过）**：阶段一新增零输入无损采集工具 `tools/capture_changwan.py`（含 7 项测试 `tests/test_capture_changwan.py`），完成交易与存仓 1036×831 无损参考图采集（`docs/reference/screenshots/changwan/01..14`）及全量逐像素坐标测量。阶段二实现 `mhxy_trade/server.py` 客户端上下文、`Config.server`、两服交易与存仓独立素材（存仓 75 张全独立，支持横/竖版背包、4 色单点导标旗、1.25× NPC、动态对话定位）、数字条纹去底、提示框灰色边框、界面“时间服 / 畅玩服”切换与“采集数字字模”入口。2026-12-09–10 畅玩服真后台交易闭环通过，**2026-12-12 畅玩服真后台自动存仓完整闭环（含 3 次翻页、不可存弹框跳过与回程，全程 45 秒）真机通过**。
 - **真后台 + 单助手多窗口 + 按区服分清单（2026-12-07 晚进行中，Step 1–5 已完成，停在 Step 6 真机复核）**：两轮真机后台探测（`tools/bg_probe.py`）已证实 `MHXYMainFrame` 后台 `PrintWindow` 实时截图与 `WSGAME` 子窗口 `PostMessage` 后台点击、自绘光标、银两输入、`Alt+E` 全部可用；后台引擎（`BackgroundGame`）、按区服分清单（`ServerGoodsManager` + 线程安全 `TemplateStore`）、多窗口并发 `Controller`、界面改造（区服栏、左侧窗口列表 + 右侧独立控制区、`bg_mode`、日志过滤、`GoodDialog` 后台采集）与命令行 `--background/--hwnd` 均已实现并通过单测；全量 977 个测试通过、`--selftest` 全部通过，详见第 1d 节与 [next-session.md](next-session.md)。
 
 ## 1a. 两个数据目录（2026-12-04 实测状态）
@@ -229,23 +252,25 @@
 
 | 模块 | 职责 |
 |---|---|
-| `winapi.py` | Windows 层：找窗口、`grab` 截图（1036×831 客户区）、SendInput、管理员权限检查、等游戏到最前。`LiveGame` 的输入原语：`move_to`、`move_path_to`、`pointer_client`、`press`、`type_digits`、`press_backspaces` |
+| `winapi.py` | Windows 层：找窗口（过滤 `XYWZ_CHAT` 与 0×0 窗）、`grab` / 线程复用 `_PrintWindowBuffer` 截图（1036×831 客户区）、管理员权限检查、等游戏到最前。前台 `LiveGame`（`SendInput` + 剪贴板恢复）与后台 `BackgroundGame`（定向 `PostMessageW` 至 `WSGAME`、`WM_ACTIVATEAPP(1,0)` 保持 I 形光标、静默 `WM_CHAR`/`VK_RETURN` 喊话） |
 | `server.py` | 当前游戏客户端上下文（`time` / `changwan`）：`get_server` / `set_server` / `use_server` / `resolve_server`、两服数据目录映射 `data_dir_for` |
-| `aiming.py` | 瞄准核心：`SpriteFinder`（箭头 / I 形光标）、`aim`（闭环）、`Aimer`（`aim_press`、`aim_hover`、`tip_inside_now`）、`build_aimer`（启动自检，失败时存 `logs/diag/aim-setup-fail-*.png`）、`AimLog` |
-| `hovering.py` | `read_hover`：瞄准悬停 + 轮询提示框 + 读完复量尖端；`TradeReader` 和 `enroll_variant` / 界面采集共用 |
-| `clicking.py` | `click_verified`：一次带验证的点击的固定节奏，失败按预算重试 |
-| `reader.py` | `TradeReader`：固定顺序读取（物品、悬停、数量、召唤兽、对方银两）；悬停变体先看像素签名，没匹配就按 `goods.match_of()` 选 OCR 或逐字模板 |
-| `runner.py` | `TradeRunner`：一次交易的状态机；成交（`completed`）时给 `goods.record()` 计数 |
+| `aiming.py` | 瞄准核心：`SpriteFinder`（箭头 / I 形光标）、`aim`（闭环 + 短步 `step_move`）、`Aimer`（`aim_press`、`aim_hover`、`tip_inside_now` 复用提示框帧）、`build_aimer`（启动自检，失败时存 `logs/diag/aim-setup-fail-*.png`）、`AimLog` |
+| `hovering.py` | `read_hover`：瞄准悬停 + 轮询提示框 + 读完复量尖端（支持 `step_move` / `already_parked`）；`TradeReader` 和 `enroll_variant` / 界面采集共用 |
+| `clicking.py` | `click_verified`：一次带验证的点击的固定节奏（支持 `already_parked`），失败按预算重试 |
+| `reader.py` | `TradeReader`：固定顺序读取（物品、悬停、数量、召唤兽、对方银两）；悬停变体在 `goods` 指定 `ocr`/`glyph` 时严格按指定方式读取 |
+| `runner.py` | `TradeRunner`：一次交易的状态机（含空闲降频全图搜索 `_IDLE_FULL_SEARCH_INTERVAL_S = 1.0`、`_fast_poll()`、`_confirm_own` 验证重试、`on_idle` 喊话与 `on_completed` 存仓钩子）；成交（`completed`）时给 `goods.record()` 计数 |
+| `shout.py` | `ShoutScheduler`：空闲间隙定时自动喊话（首喊立发、后续 `间隔 + 3～5s 随机抖动`、发前与回车前复查无交易窗） |
+| `storage.py`、`storage_ui.py`、`storage_layout.py`、`storage_assets.py`、`storage_log.py` | 自动存仓流程、两服背包/仓库/NPC/弹框识别与布局素材、按天 JSONL 存仓步骤日志 |
 | `decision.py` | 全部拒付规则（含 `QUOTA_FULL`、`DISABLED`）；任一条触发就拒绝 |
-| `textread.py` | OCR 读提示框最后一行：`tooltip_row_image`、`RapidTextReader`、`variant_from_readings`（`·` 分段、词边界、投票） |
+| `textread.py` | OCR 读提示框最后一行：`tooltip_row_image`、`RapidTextReader`（`use_text_det=False, use_angle_cls=False`）、`variant_from_readings`（`·` 分段、词边界、投票、逗号归一化） |
 | `glyphtext.py` | 逐字模板：`cells_of`（14 像素切格）、`enroll_line`、`read_line`、`GlyphTextReader` |
-| `goods.py` | `Good` / `GoodsStore`：`goods.json` 读写、分类/别名/勾选管理、导出 `price.csv`、累计数量、`match_of`、`build_shout_text` |
+| `goods.py`、`server_goods.py` | `Good` / `GoodsStore`（含线程安全 `reserve`/`release` 限额预占、分类/别名/勾选、喊话生成）与按区服分清单管理 `ServerGoodsManager` |
 | `goods_excel.py` | Excel（`.xlsx`）12 列导出与全量校验导入（`openpyxl`，导入失败回滚） |
-| `ui_state.py`、`recognize.py`、`digits.py`、`tooltip.py` | 精确像素匹配；认不出就报“未知”。`trade_window_present` 容忍光标盖在标题栏上的小差异 |
-| `layout.py` | 按当前客户端返回两服交易窗口控件位置（时间服 / 畅玩服）；`park_point`（画面空地 900,540）、`neutral_rect`（失焦区） |
-| `templates.py`、`enroll.py`、`pricebook.py`、`config.py`、`logbook.py`、`hotkey.py`、`cli.py` | 模板库、录入、价格表、配置、日志、热键、命令行 |
-| `gui/controller.py` | 界面逻辑层（无 tkinter，可测试）：货物清单、Excel 导入导出、喊话文本、采集（图标/召唤兽/字模/**数字字模**）、后台线程跑 `run`/`store`、停止、事件队列 |
-| `gui/app.py`、`gui/launcher.py` | 窗口（customtkinter 深色主题、二级分类勾选树、左下角喊话区、货物/召唤兽/字模/**数字字模**采集弹窗 `GoodDialog` / `DigitsDialog`）与入口（`--selftest` 自检，打包版崩溃写 `crash.log`） |
+| `ui_state.py`、`recognize.py`、`digits.py`、`tooltip.py` | 精确像素匹配（畅玩服允许抗锯齿微漂）；`trade_window_present` 先查上次/默认位置，按需走 2× 灰度粗到精全图定位并容忍光标遮挡 |
+| `layout.py` | 按当前客户端返回两服交易窗口控件位置（时间服 / 畅玩服）及聊天框 `chat_input_rect`；线程级拖动偏移 `_ORIGIN`、`park_point`（画面空地 900,540） |
+| `templates.py`、`enroll.py`、`pricebook.py`、`config.py`、`logbook.py`、`hotkey.py`、`cli.py` | 线程安全模板库、录入、价格表、配置、交易日志、热键、命令行（支持 `--background`/`--hwnd`） |
+| `gui/controller.py` | 界面逻辑层（无 tkinter，可测试）：多窗口并发控制、按区服货物清单、按账号喊话文本、引用计数热键、加锁共享 OCR、关键日志按天落盘（全局 + 单窗口 `events/YYYYMMDD.log`） |
+| `gui/app.py`、`gui/launcher.py` | 窗口（customtkinter 深色主题、二级分类勾选树、左侧窗口列表 + 右侧独立控制、日志框 1000 行 / 结果框 500 行上限、`GoodDialog` / `DigitsDialog`）与入口（`--selftest` 自检，打包版崩溃写 `crash.log`） |
 | `tools/build_exe.py` | PyInstaller 打包（含 `openpyxl`、`--no-admin` 生成测试副本、`--out=名字` 换输出目录） |
 
 测试替身在 `tests/fakes.py`：`ScriptedGame`（挂了 `CursorWorld` 时**按尖端**判断点击和悬停）、`CursorWorld`、`DirectAimer`（`aim_press` 和 `aim_hover`）、`tooltip_over`（把参考截图的提示框贴到别的帧上）。
@@ -254,10 +279,10 @@
 
 游戏画一个 27×27 的鼠标图标（尖端在左上角），相对系统指针偏移 10–20 像素左右，实测到过 48；**长距离移动一次就重新随机；游戏按尖端判定点击和悬停。**
 
-- **瞄准点击**（`click_verified` + `Aimer.aim_press`）：守卫停车 → 等 `TRAVEL_S` → 走近 → 截图在 ±90 像素窗口找尖端（`MATCH_MAX=0.10`，歧义算没找到）→ 平移指针重新量，最多 8 步到 ±1 像素 → 原地按下（指针在量完之后被动过就拒绝）→ 停车 0.25 秒 → 最多 3 次截图验证。最多 4 次尝试；全是找不到光标 → `AIM_CURSOR_LOST` 停机。
-- **瞄准悬停**（`read_hover`）：同样的走近和瞄准，但不按下；提示框出现后**再量一次尖端，仍在这一格里才采信**，否则作废重来。尝试次数同点击。
+- **瞄准点击**（`click_verified` + `Aimer.aim_press`）：守卫停车（若已在停车点则首轮跳过）→ 等 `TRAVEL_S`（0.07s）→ 走近（`move_path_to`，4–6 步）→ `locate()` 等 `LOCATE_WAIT_S`（0.08s）并在 ±90 像素窗口找尖端（`MATCH_MAX=0.10`，歧义算没找到，连续 2 帧坐标一致才采信，间隔 `LOCATE_GAP_S=0.07s`、最多 `LOCATE_TRIES=6` 次）→ 用 `step_move` 短步平移指针重新量，最多 8 步到 ±1 像素 → 原地按下（指针在量完之后被动过就拒绝；交易按钮按压前仍再走一遍独立整窗截屏守卫 `_aim_press`）→ 停车 `PARK_WAIT_S`（0.10s）→ 最多 3 次截图验证（间隔 `0.08s`）。输入银两后不再单独瞄准中性失焦条，直接对己方确认框做 `click_verified`（若首击被银两框吞掉，验证到 `unchecked` 后自动重试）。最多 4 次尝试；全是找不到光标 → `AIM_CURSOR_LOST` 停机。
+- **瞄准悬停**（`read_hover`）：同样的走近和瞄准，但不按下；提示框出现后**复用刚读出提示框的那一帧验证尖端仍在这一格内且指针未漂移**（该帧未检出光标时回退完整 `locate()` 复量），否则作废重来。尝试次数同点击。
 - **启动自检**（`build_aimer`）：停车后找光标，搜索窗口 ±130（`SETUP_ROI_PAD`，比点击用的 ±90 大，因为刚到停车点时偏移可能很大）。找不到就拒绝启动并存下当时的截图。
-- **每次截图、移动、按下之前都过守卫**：停止热键、游戏窗口在最前、交易窗口还在（认为窗口消失时会再采样 4 次）。任何一步拒绝都不输入。
+- **安全守卫（fail-closed）**：大跨度移动、读图、填银两及交易按钮按下前均执行完整守卫（停止热键、游戏窗口可用、最新截屏确认交易窗口与视图仍在；认为窗口消失时会再采样 4 次）；`aim()` 闭环内紧跟 `locate()` 双帧确认后的短步微调与非交易按钮按压复用刚通过的窗口确认并仍实时校验停止热键与 `window_ok()`。任何一步拒绝都不输入。
 - 游戏以管理员权限运行 → **工具必须从管理员终端（或管理员 exe）启动**，否则 UIPI 会静默吞掉合成输入；程序启动时会检查并提示。
 
 ## 4. 真机已验证的事实
@@ -291,6 +316,7 @@
 | **畅玩服交易窗口可拖动且存在 1–4 像素抗锯齿微漂**：拖到奇数坐标时确认框/视图探针/交易按钮/图标/标题栏边缘偶发 1–4 px（≤1%）色差；拖到左边缘时原提示框搜索区会缩窄 | 2026-12-09 实机诊断图（`silver-guard-*`、`224332-a-item0.png`、`222815`–`223124`） |
 | **畅玩服数量框与银两框 0–9 字模 100% 一致**：蓝字（≥1 万）与黑字掩码逐像素全等，`2` 与 `3` 紧贴无空白列（需逐个录入防粘连） | 2026-12-09 16:57–17:14 `data_changwan/glyphs/qty` 与 `silver` 逐像素比对 |
 | **后台非激活 `WSGAME` 银两框不画 I 形光标，必须发 `WM_ACTIVATEAPP(1, 0)`（绝不能发 `WM_ACTIVATE`）**：非激活态下普通控件画蓝箭头，但文本框既不画箭头也不画 I 形；`WM_ACTIVATE (0x0006)` 在同进程兄弟窗口在前时会抢焦点弹到最前，而 `WM_ACTIVATEAPP (0x001C, 1, 0)` 立刻恢复 I 形光标且不抢焦点、不改遮挡 | `logs/diag/bg-watch-20261209-233313.txt`、`logs/diag/bg-msg-20261210-090934.txt` 及 2026-12-10 09:50 真机成交 |
+| **大跨度移动后光标偏移完全重随机（符号都会变）**：同一笔交易内各控件间 `offset` 可从 `[-29, 3]` 跳到 `[+21, -4]`、`[-24, 0]`，**不能**靠缓存上次偏移预测下一控件首次落点 | `logs/windows/.../20261209/aim.jsonl`、`20261210/aim.jsonl` |
 
 ## 5. 真机结果
 
@@ -305,13 +331,14 @@
 
 详见 [next-session.md](next-session.md)。摘要：
 
+- **本轮提速后的短等待节奏与去掉中性点失焦待实机复测**：已通过全量 1067 项单元测试，需在实机 `fill` / 小额 `auto` 下观察 `aim.jsonl` 的收敛步数、命中率，以及确认框是否被银两框吞首击并顺畅补点；
 - 全自动按过一次“交易”后还会冗余重复点击（3.1）；
 - 畅玩服数字字模采集与真后台全自动收货均已实机通过，**仍待复核**：后台 `Alt+E` 开背包与畅玩服存仓（2026-12-09 22:43 曾报 `BAG_NOT_OPENED`，加上 `WM_ACTIVATEAPP(1, 0)` 后尚未复测）、多窗口同时收货同区服共享累计数量、以及畅玩服仓库第 8 页以后的页签按钮；
 - **存仓异常分支与第 4 页以后待补测**（第 1b 节）：时间服手动 `store` 与全自动收货+自动存仓闭环已于 2026-12-06 真机通过；仍缺换错旗子异常分支验收，以及时间服页号行第 2、3 行行距（只影响第 4 页以后）；
 - **部分界面与新功能待真机 / 新版 exe 验收**：如意丹逐字模板重启界面复测（3.0b）、Excel 导入/导出、二级分类勾选收购、左下角喊话文本及重打包新版 `dist/收货助手/收货助手.exe`；
 - **同一助手进程不能同时操作时间服与畅玩服窗口**：客户端上下文是进程级的；多开时只开同一种客户端，或开两个助手进程。界面“全部开始”不按客户端过滤窗口；
 - 对方账号标签页在最前时曾连续“找不到游戏光标”（3.2）；
-- 低优先级评审项（3.4）与若干未解谜题（第 8 节）。
+- 低优先级评审项（next-session 3.4）与若干未解谜题（next-session 第 4 节）。
 
 ## 7. 使用方式速查
 
@@ -354,7 +381,10 @@ python tools/make_storage_assets.py --server time|changwan|all  # 生成存仓�
 
 **时间服 / 畅玩服**：命令行在 `config.toml` 里写 `server = "changwan"`，并把 `data_dir` 设为 `data_changwan`；图形界面在“运行”页顶部的“游戏服务器”分段开关直接切换，自动使用 `data_changwan/`。两服的模板库、货物清单、累计数量互不相通。
 
-停止热键 `Ctrl+Alt+F12`；界面里也有“停止”按钮。运行日志在 `logs/<日期>/`（每笔一个 JSON + 截图、`aim.jsonl`），诊断截图在 `logs/diag/`（`aim-fail-*`、`aim-setup-fail-*`、`absent-*`、`silver-mismatch-*`、`checkbox-mismatch-*`）。打包版崩溃时会在 exe 旁边写 `crash.log`；`--selftest` 会写 `selftest.txt`。
+停止热键 `Ctrl+Alt+F12`；界面里也有“停止”按钮。本地日志位置：
+- **关键运行日志（按天自动追加）**：全局汇总 `logs/events/YYYYMMDD.log`，各窗口独立 `logs/windows/<角色_hash>/events/YYYYMMDD.log`（记录成交/拒收汇总、存仓、启停、失败、出错、超限等关键事件；界面日志框仅保留最近 1000 行、结果框保留最近 500 行）；
+- **逐笔交易与存仓明细**：`logs/<日期>/` 或 `logs/windows/<角色_hash>/<日期>/`（每笔一个 JSON + 截图、`aim.jsonl`、`storage.jsonl`）；
+- **诊断截图**：`logs/diag/` 或各窗口 `diag/`（`aim-fail-*`、`aim-setup-fail-*`、`absent-*`、`silver-mismatch-*`、`checkbox-mismatch-*`）。打包版崩溃时会在 exe 旁边写 `crash.log`；`--selftest` 会写 `selftest.txt`。
 
 ## 8. 不在版本库里的东西
 

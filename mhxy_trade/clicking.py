@@ -33,25 +33,26 @@ ParkFn = Callable[[], bool]
 #   "blocked" -> unreadable/unsafe; stop without clicking (fail closed)
 Precheck = Callable[[Image], Literal["done", "proceed", "blocked"]]
 
-# The settle the callers pass after a move and after a press.
-RETRY_SETTLE_S = 0.12
+# The settle the callers pass after a press.
+RETRY_SETTLE_S = 0.06
 # A real pointer travel from the park point before each click, with a hover dwell...
-TRAVEL_S = 0.15
+TRAVEL_S = 0.07
 # ...and at least this long between two presses (the per-attempt settles are on top).
-CLICK_SPACING_S = 0.15
+CLICK_SPACING_S = 0.12
 # After the press the pointer is parked and the control is read.  The game's drawn cursor needs a
 # moment to leave (live: a confirm box ticked by the press still read "unknown" in the frame taken
 # right after the park), so wait before the first capture and look again before calling a press a
 # miss.  A miss costs the polls once; a hit usually takes the first.
-PARK_WAIT_S = 0.25
+PARK_WAIT_S = 0.10
 VERIFY_POLLS = 3
-VERIFY_POLL_GAP_S = 0.25
+VERIFY_POLL_GAP_S = 0.08
 
 
 def click_verified(x: int, y: int, verify: Callable[[Image], bool], settle: float, clock: Clock,
                    tries: int, *, aim: Callable[[], str], capture: CaptureFn, park: ParkFn,
                    move: MoveFn, precheck: Precheck | None = None,
-                   record_aim: Callable[[str, bool | None], None] | None = None) -> bool:
+                   record_aim: Callable[[str, bool | None], None] | None = None,
+                   already_parked: bool = False) -> bool:
     """Aim at ``(x, y)`` and press until ``verify`` accepts a captured frame; False means fail closed.
 
     ``aim`` steers the game's cursor tip onto the control and presses once, returning one of the
@@ -64,12 +65,15 @@ def click_verified(x: int, y: int, verify: Callable[[Image], bool], settle: floa
     ``precheck`` (used for the confirm tick box) runs after parking and the travel dwell, before the
     move and the press: "done" succeeds without a press, so a ticked box is never pressed (the live
     game never unticks it, so a press there could only be wasted); "blocked" stops without one.
+    When ``already_parked`` is True, the first attempt skips the redundant opening park/travel dwell
+    because the caller just parked and settled on open ground.
     """
     last_press_at: float | None = None
-    for _ in range(tries):
-        if not park():
-            return False
-        clock.sleep(TRAVEL_S)
+    for attempt in range(tries):
+        if not (already_parked and attempt == 0):
+            if not park():
+                return False
+            clock.sleep(TRAVEL_S)
         if precheck is not None:
             frame = capture()
             if frame is None:
@@ -81,7 +85,6 @@ def click_verified(x: int, y: int, verify: Callable[[Image], bool], settle: floa
                 return False
         if not move(x, y):
             return False
-        clock.sleep(settle)
         if last_press_at is not None:
             deficit = CLICK_SPACING_S - (clock.now() - last_press_at)
             if deficit > 0:

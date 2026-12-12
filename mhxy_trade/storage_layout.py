@@ -88,6 +88,9 @@ _TIME = {
     "empty_bg": (185, 177, 218),
     "empty_nonbg_max": 200,
     "bag_grid_origin": (503, 348),
+    "bag_compact_grid_offset": None,
+    "bag_toggle_rect": None,
+    "bag_compact_toggle_offset": None,
     "warehouse_grid_origin": (238, 346),
     "warehouse_bag_grid_origin": (544, 346),
     "bag_title": Rect(489, 295, 56, 13),
@@ -108,6 +111,11 @@ _TIME = {
     "icon_interior": Rect(6, 6, 40, 40),
     "page_selected_strip": Rect(272, 561, 4, 10),
     "page_unselected_strip": Rect(251, 561, 4, 10),
+    "flag_option_text_rect": FLAG_OPTION_TEXT_RECT,
+    "npc_option_rect": NPC_OPTION_RECT,
+    "npc_option_text_rect": NPC_OPTION_TEXT_RECT,
+    "popup_text_rect": POPUP_TEXT_RECT,
+    "npc_sprite_rect": NPC_SPRITE_RECT,
 }
 
 _CHANGWAN = {
@@ -118,6 +126,11 @@ _CHANGWAN = {
     "empty_bg": (177, 185, 224),
     "empty_nonbg_max": 200,
     "bag_grid_origin": (500, 326),
+    # Compact (vertical) standalone bag toggled by the top-left red button (measured on 09-bag-compact.png:
+    # title at (151, 196), slot 0 at (46, 415), toggle button at (15, 196); wide toggle at (220, 254)).
+    "bag_compact_grid_offset": (-105, 219),
+    "bag_toggle_rect": Rect(220, 254, 22, 20),
+    "bag_compact_toggle_offset": (-136, 0),
     "warehouse_grid_origin": (210, 284),
     "warehouse_bag_grid_origin": (549, 284),
     "bag_title": Rect(485, 254, 66, 20),
@@ -135,6 +148,11 @@ _CHANGWAN = {
     "icon_interior": Rect(6, 6, 44, 44),
     "page_selected_strip": Rect(229, 574, 4, 10),     # page 1 button (selected) in 07
     "page_unselected_strip": Rect(344, 574, 4, 10),   # page 2 button (unselected) in 07
+    "flag_option_text_rect": Rect(208, 465, 78, 14),  # "送我去那里" in 10-flag-dialog.png
+    "npc_option_rect": Rect(205, 483, 140, 22),       # "我要进行仓库操作" click rect in 12-npc-dialog.png
+    "npc_option_text_rect": Rect(208, 487, 126, 14),  # "我要进行仓库操作" text in 12-npc-dialog.png
+    "popup_text_rect": Rect(199, 435, 165, 14),       # "不能帮你保存这样东西。" in 13-popup.png
+    "npc_sprite_rect": Rect(366, 368, 84, 109),       # warehouse manager in 11-warehouse-npc.png
 }
 
 _SPECS = {"time": _TIME, "changwan": _CHANGWAN}
@@ -227,11 +245,45 @@ def _grid_from_title(kind: str, grid_key: str) -> tuple[int, int]:
     return origin[0] - title.x, origin[1] - title.y
 
 
-def bag_slot_rect(i: int, title_pos: tuple[int, int] | None = None) -> Rect:
+def has_compact_bag() -> bool:
+    """Whether this client has a measured compact (vertical) standalone bag layout."""
+    return _spec()["bag_compact_grid_offset"] is not None
+
+
+def reference_bag_toggle_rect() -> Rect | None:
+    """Reference rect of the standalone bag's wide/compact layout toggle button, or None."""
+    return _spec()["bag_toggle_rect"]
+
+
+def bag_toggle_rect(title_pos: tuple[int, int] | None = None, *, compact: bool = False) -> Rect:
+    """Rect of the standalone bag's wide/compact toggle button at the live title position."""
+    spec = _spec()
+    ref = spec["bag_toggle_rect"]
+    if ref is None:
+        raise ValueError("当前区服没有定义背包切换按钮位置")
+    pos = _title_pos("bag", title_pos)
+    if compact:
+        offset = spec["bag_compact_toggle_offset"]
+        if offset is None:
+            raise ValueError("当前区服没有定义竖版背包切换按钮偏移")
+        dx, dy = offset
+    else:
+        title = spec["bag_title"]
+        dx, dy = ref.x - title.x, ref.y - title.y
+    return Rect(pos[0] + dx, pos[1] + dy, ref.w, ref.h)
+
+
+def bag_slot_rect(i: int, title_pos: tuple[int, int] | None = None, *, compact: bool = False) -> Rect:
     """Slot ``i`` (row-major, 0..19) of the standalone bag at the live title position."""
     _check_slot(i)
     pos = _title_pos("bag", title_pos)
-    dx, dy = _grid_from_title("bag", "bag_grid_origin")
+    if compact:
+        offset = _spec()["bag_compact_grid_offset"]
+        if offset is None:
+            raise ValueError("当前区服没有定义竖版背包格子偏移")
+        dx, dy = offset
+    else:
+        dx, dy = _grid_from_title("bag", "bag_grid_origin")
     return _grid_slot((pos[0] + dx, pos[1] + dy), i)
 
 
@@ -285,6 +337,31 @@ def page_strip_rect(button_rect: Rect) -> Rect:
 def page_button_verified(page: int) -> bool:
     """Whether this client's page-button geometry for ``page`` has been measured."""
     return 1 <= page <= page_button_verified_max()
+
+
+def reference_npc_sprite_rect() -> Rect:
+    """Reference crop rect of the warehouse manager sprite for the current client."""
+    return _spec()["npc_sprite_rect"]
+
+
+def flag_option_text_rect() -> Rect:
+    """Rect of the "送我去那里" option text in the flag dialog for the current client."""
+    return _spec()["flag_option_text_rect"]
+
+
+def npc_option_rect() -> Rect:
+    """Click rect of the "我要进行仓库操作" option row for the current client."""
+    return _spec()["npc_option_rect"]
+
+
+def npc_option_text_rect() -> Rect:
+    """Rect of the "我要进行仓库操作" option text in the NPC dialog for the current client."""
+    return _spec()["npc_option_text_rect"]
+
+
+def popup_text_rect() -> Rect:
+    """Rect of the "不能帮你保存这样东西。" popup text for the current client."""
+    return _spec()["popup_text_rect"]
 
 
 def flag_interior(slot_rect: Rect) -> Rect:

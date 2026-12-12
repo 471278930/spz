@@ -43,6 +43,9 @@ CHECKBOX_CLICK_SETTLE_S = RETRY_SETTLE_S
 # Pressing a neutral spot after typing leaves the silver edit box, whose keyboard focus otherwise
 # consumes the first click on the confirm box; a short settle is enough before parking again.
 NEUTRAL_CLICK_SETTLE_S = 0.15
+# During idle waiting, known positions (last seen + default) are checked on every poll tick; a
+# full-frame search for a newly dragged trade window only needs to run at this cadence.
+_IDLE_FULL_SEARCH_INTERVAL_S = 1.0
 
 # Controls that are pressed once and not verified (``_click``); named in the aim log.  Resolved at
 # call time: the rectangles (and which one is which) move between game clients.
@@ -93,6 +96,7 @@ class TradeRunner:
         self._offer_snapshot: tuple[Image, ...] | None = None  # other-side crops pinned at read time
         self._guard_reason: str | None = None     # why the most recent input guard refused
         self._guard_frame: Image | None = None     # the capture that guard refused on
+        self._window_confirmed_gone: bool = False  # True once _finalize saw two absent captures
 
     # ---- entry points ---------------------------------------------------------------------------------------
     def run_once(self) -> TradeOutcome:
@@ -100,6 +104,7 @@ class TradeRunner:
         self._last_frame = None
         self._decision_frame = None
         self._offer_snapshot = None
+        self._window_confirmed_gone = False
         if self.stop.is_set():
             return self._finish("aborted", ("STOPPED",), None, None)
         if not self.game.window_ok():
@@ -156,7 +161,7 @@ class TradeRunner:
 
         try:
             # 3. Type the total into our silver box and prove it reads back.
-            if not self._click(silver_rect("own")):
+            if not self._click(silver_rect("own"), already_parked=self._is_at_park()):
                 return self._input_failure(reading)
             if not self._type(str(total)):
                 return self._input_failure(reading)
@@ -200,8 +205,9 @@ class TradeRunner:
                 # manually, so this is terminal -- never resume the abandoned window.
                 self.stop.set()
                 return
-            if not self._wait_for_window_gone():
-                return
+            if not (outcome.kind == "completed" and self._window_confirmed_gone):
+                if not self._wait_for_window_gone():
+                    return
             if outcome.kind == "completed" and on_completed is not None and not self.stop.is_set():
                 on_completed()
 
@@ -291,8 +297,9 @@ class TradeRunner:
         """
         # The click left the game's own pointer inside our silver box; park it on open ground
         # first so the pointer's pixels are not segmented and read as part of the amount.
-        if not self._park():
+        if not self._park(settle=False):
             return self._input_failure(reading)
+        self.clock.sleep(min(self.cfg.settle_s, 0.10))
         deadline = self.clock.now() + self.cfg.step_timeout_s
         observed: list[str] = []
         last_frame: Image | None = None
@@ -317,33 +324,24 @@ class TradeRunner:
                 path = self._save_diag_frame(last_frame, "silver-mismatch")
                 detail = self._diag_detail("读回", observed, (f"期望 {total}",), path)
                 return self._finish("rejected", ("SILVER_MISMATCH", detail), None, reading)
-            self.clock.sleep(self._poll())
+            self.clock.sleep(self._fast_poll())
 
     def _confirm_own(self, reading: TradeReading) -> TradeOutcome | None:
-        """Leave the edit box, then tick our own confirm box with a verified aimed click.
+        """Tick our own confirm box with a verified aimed click.
 
-        Typing the amount leaves the silver edit box focused; the game may consume the first click
-        elsewhere as "leave the edit box" instead of ticking the box.  One best-effort aimed press on
-        the neutral strip (``_defocus_after_typing``) plus a short settle and a park clears that focus
-        before the verified clicks start.
-
-        Every attempt (``click_verified``) parks on open ground, dwells, reads the box, walks onto it,
+        Every attempt (``click_verified``) reads the box on a clean parked frame, walks onto it,
         aims the game's cursor tip at it and presses once, then parks again and requires
-        ``checkbox_state == "checked"``.  Before every attempt the box is read: ``checked`` succeeds
-        without pressing (the live game never unticks the box, and ticking it locks the offer),
-        ``unchecked`` is safe to press, anything else fails closed.  A refused guard stops
-        immediately.  Exhaustion cancels through the existing reject path with the observed states
-        and the aim attempts saved as evidence -- unless every attempt failed to find the cursor,
-        which stops the whole run (``AIM_CURSOR_LOST``).
+        ``checkbox_state == "checked"``.  If the focused silver edit box consumes the first click
+        as "leave the edit box", ``click_verified`` observes ``unchecked`` and immediately retries
+        with a second verified aimed click -- avoiding a separate ~2.5 s neutral-strip aim while
+        keeping the tip far away from the trade/cancel buttons.  Before every attempt the box is
+        read: ``checked`` succeeds without pressing (the live game never unticks the box, and
+        ticking it locks the offer), ``unchecked`` is safe to press, anything else fails closed.
         """
         observed: list[str] = []
         aim_attempts: list[tuple[str, bool | None]] = []
         last: dict[str, object] = {"frame": None, "guard": None, "offer_changed": None}
         aimer = self.aimer
-
-        if not self._defocus_after_typing():
-            return self._input_failure(reading, reason=self._guard_reason,
-                                       frame=self._guard_frame)
 
         def capture() -> Image:
             # The helper parked first; the capture that follows is therefore free of the pointer.
@@ -390,15 +388,22 @@ class TradeRunner:
                 return False
             return True
 
+        def aim_step_move(px: int, py: int) -> bool:
+            if not self._aim_step_move(px, py):
+                last["guard"] = (self._guard_reason, self._guard_frame)
+                return False
+            return True
+
         def aim_press() -> bool:
-            if not self._aim_press():
+            if not self._aim_press_after_aim():
                 last["guard"] = (self._guard_reason, self._guard_frame)
                 return False
             return True
 
         def aim() -> str:
+            kw = {"step_move": aim_step_move} if isinstance(aimer, Aimer) else {}
             return aimer.aim_press(self.game, box, capture=aim_capture, move=aim_move,
-                                   press=aim_press).outcome
+                                   press=aim_press, **kw).outcome
 
         def record_aim(outcome: str, hit: bool | None) -> None:
             aim_attempts.append((outcome, hit))
@@ -406,7 +411,8 @@ class TradeRunner:
 
         if click_verified(*box.center(), verify=verify, settle=CHECKBOX_CLICK_SETTLE_S,
                           clock=self.clock, tries=AIM_CLICK_ATTEMPTS, capture=capture, park=park,
-                          move=aim_move, precheck=precheck, aim=aim, record_aim=record_aim):
+                          move=aim_move, precheck=precheck, aim=aim, record_aim=record_aim,
+                          already_parked=self._is_at_park()):
             return None
         guard = last["guard"]
         if guard is not None:
@@ -466,8 +472,8 @@ class TradeRunner:
 
         def confirm_closed_gap() -> float:
             # Short gap between two absent captures so a single transient black redraw frame never
-            # falsely marks an open trade as completed, while keeping immediate closes fast (<2*settle_s).
-            return self.cfg.settle_s / 2 if self.cfg.settle_s > 0 else 0.001
+            # falsely marks an open trade as completed, while keeping immediate closes fast.
+            return min(self.cfg.settle_s / 2, 0.08) if self.cfg.settle_s > 0 else 0.001
 
         def poll(deadline: float) -> tuple[str, TradeOutcome | None, Image | None]:
             """Poll until two consecutive captures lack the window, stop/window loss, or ``deadline``."""
@@ -482,18 +488,20 @@ class TradeRunner:
                 if not trade_window_present(frame):
                     absent_streak += 1
                     if absent_streak >= 2:
+                        self._window_confirmed_gone = True
                         return "closed", self._finish("completed", (), total, reading), frame
                     self.clock.sleep(confirm_closed_gap())
                     continue
                 absent_streak = 0
                 if self.clock.now() >= deadline:
                     return "timeout", None, frame
-                self.clock.sleep(self._poll())
+                self.clock.sleep(self._fast_poll())
 
         for index in range(AIM_CLICK_ATTEMPTS):
-            if not self._park(settle=False):
-                return self._input_failure(reading)
-            self.clock.sleep(TRAVEL_S)
+            if not (index == 0 and self._is_at_park()):
+                if not self._park(settle=False):
+                    return self._input_failure(reading)
+                self.clock.sleep(TRAVEL_S)
             reason, frame = self._input_problem()
             self._guard_reason, self._guard_frame = reason, frame
             if reason is not None:
@@ -505,9 +513,10 @@ class TradeRunner:
                 return self._after_finalize_timeout(frame, total, reading)
             if not self._aim_move(*button.center()):
                 return self._input_failure(reading)
-            self.clock.sleep(self.cfg.settle_s)
+            # Keep the full fresh-capture guard right before pressing 交易 (highest-stakes button).
+            kw = {"step_move": self._aim_step_move} if isinstance(aimer, Aimer) else {}
             result = aimer.aim_press(self.game, button, capture=self._aim_capture,
-                                     move=self._aim_move, press=self._aim_press)
+                                     move=self._aim_move, press=self._aim_press, **kw)
             aimer.log("交易按钮")
             if result.outcome == OUTCOME_REFUSED:
                 return self._input_failure(reading)
@@ -516,7 +525,7 @@ class TradeRunner:
                 continue
             attempts.append((OUTCOME_PRESSED, None))
             pressed_at = self.clock.now()
-            self.clock.sleep(self.cfg.settle_s)
+            self.clock.sleep(min(self.cfg.settle_s, 0.12))
             # If the window already closed right after pressing 交易, confirm with a second absent
             # capture (guards against a single transient black redraw frame) and report completion
             # without burning TRADE_WINDOW_SAMPLES extra polls inside _park_if_window_present.
@@ -531,6 +540,7 @@ class TradeRunner:
                 if not self.game.window_ok():
                     return self._finish("aborted", ("WINDOW_LOST",), None, reading)
                 if not trade_window_present(self._capture()):
+                    self._window_confirmed_gone = True
                     return self._finish("completed", (), total, reading)
             # Park before the captures that read the button's state: the game's drawn cursor resting
             # on it would turn "enabled" into "unknown".
@@ -582,7 +592,7 @@ class TradeRunner:
                 detail = (f"交易按钮在 {self.cfg.step_timeout_s:g} 秒内始终不可用"
                           f"（观察到：{seen}），未点击交易")
                 return self._finish("cancelled", ("TRADE_BUTTON_DISABLED", detail), None, reading)
-            self.clock.sleep(self._poll())
+            self.clock.sleep(self._fast_poll())
 
     def _after_finalize_timeout(self, frame: Image, total: int,
                                 reading: TradeReading,
@@ -606,12 +616,17 @@ class TradeRunner:
         immediately abort for a lost foreground.  The foreground is re-checked after the (possibly
         slow) capture so a window that left the front meanwhile keeps waiting.
         """
+        next_full_search = float("-inf")
         while not self.stop.is_set():
             if not self.game.window_ok():
                 self.clock.sleep(self._poll())
                 continue
-            if trade_window_present(self._capture()) and self.game.window_ok():
+            now = self.clock.now()
+            allow_search = now >= next_full_search
+            if trade_window_present(self._capture(), allow_search=allow_search) and self.game.window_ok():
                 return True
+            if allow_search:
+                next_full_search = now + _IDLE_FULL_SEARCH_INTERVAL_S
             if on_idle is not None and not self.stop.is_set():
                 on_idle()
             self.clock.sleep(self._poll())
@@ -637,13 +652,22 @@ class TradeRunner:
                 absent_streak += 1
                 if absent_streak >= 2:
                     return True
-            self.clock.sleep(self._poll())
+            self.clock.sleep(self._fast_poll())
         return False
 
     # ---- primitives -----------------------------------------------------------------------------------------
     def _poll(self) -> float:
         # Config allows settle_s = 0; never busy-spin the timeout loops with a frozen clock.
         return self.cfg.settle_s if self.cfg.settle_s > 0 else 0.001
+
+    def _fast_poll(self) -> float:
+        return min(self._poll(), 0.08)
+
+    def _is_at_park(self) -> bool:
+        try:
+            return self.game.pointer_client() == park_point()
+        except Exception:  # noqa: BLE001 - uninitialized pointer falls back to explicit park
+            return False
 
     def _capture(self) -> Image:
         frame = self.game.capture()
@@ -768,13 +792,34 @@ class TradeRunner:
         self.game.move_path_to(x, y)
         return True
 
+    def _aim_step_move(self, x: int, y: int) -> bool:
+        """Short in-aim correction immediately after ``locate()`` confirmed the trade window."""
+        if self.stop.is_set():
+            self._guard_reason, self._guard_frame = "STOPPED", self._last_frame
+            return False
+        if not self.game.window_ok():
+            self._guard_reason, self._guard_frame = "WINDOW_LOST", self._last_frame
+            return False
+        self.game.move_to(x, y)
+        return True
+
     def _aim_press(self) -> bool:
         if not self._aim_guard():
             return False
         return self.aimer.press_in_place(self.game)
 
+    def _aim_press_after_aim(self) -> bool:
+        """Press immediately after ``locate()`` confirmed the trade window and cursor tip."""
+        if self.stop.is_set():
+            self._guard_reason, self._guard_frame = "STOPPED", self._last_frame
+            return False
+        if not self.game.window_ok():
+            self._guard_reason, self._guard_frame = "WINDOW_LOST", self._last_frame
+            return False
+        return self.aimer.press_in_place(self.game)
+
     def _aimed_click(self, rect: Rect, control: str, *, attempts: int = AIM_CLICK_ATTEMPTS,
-                     text_field: bool = False) -> str:
+                     text_field: bool = False, already_parked: bool = False) -> str:
         """Aim the cursor tip at ``rect`` and press once, without verifying the result.
 
         Each attempt starts from open ground (park, dwell, walk onto the control) and is guarded at
@@ -785,19 +830,20 @@ class TradeRunner:
         live game draws an I-beam instead of its arrow (``Aimer.aim_press``).
         """
         failures: list[tuple[str, bool | None]] = []
-        for _ in range(attempts):
-            if not self._park(settle=False):
-                return OUTCOME_REFUSED
-            self.clock.sleep(TRAVEL_S)
+        for attempt in range(attempts):
+            if not (already_parked and attempt == 0):
+                if not self._park(settle=False):
+                    return OUTCOME_REFUSED
+                self.clock.sleep(TRAVEL_S)
             if not self._aim_move(*rect.center()):
                 return OUTCOME_REFUSED
-            self.clock.sleep(self.cfg.settle_s)
+            kw = {"step_move": self._aim_step_move} if isinstance(self.aimer, Aimer) else {}
             result = self.aimer.aim_press(self.game, rect, capture=self._aim_capture,
-                                          move=self._aim_move, press=self._aim_press,
-                                          text_field=text_field)
+                                          move=self._aim_move, press=self._aim_press_after_aim,
+                                          text_field=text_field, **kw)
             self.aimer.log(control)
             if result.outcome == OUTCOME_PRESSED:
-                self.clock.sleep(self.cfg.settle_s)
+                self.clock.sleep(min(self.cfg.settle_s, 0.08))
                 return OUTCOME_PRESSED
             if result.outcome == OUTCOME_REFUSED:
                 return OUTCOME_REFUSED
@@ -806,10 +852,11 @@ class TradeRunner:
             self._save_diag_frame(self._last_frame, "aim-fail")
         return "AIM_CURSOR_LOST" if all_cursor_lost(failures) else "AIM_FAILED"
 
-    def _click(self, rect: Rect) -> bool:
+    def _click(self, rect: Rect, *, already_parked: bool = False) -> bool:
         """Press ``rect`` once with the cursor tip, unverified (the silver box, the cancel button)."""
         outcome = self._aimed_click(rect, _aim_control_name(rect),
-                                    text_field=rect == silver_rect("own"))
+                                    text_field=rect == silver_rect("own"),
+                                    already_parked=already_parked)
         if outcome == OUTCOME_PRESSED:
             return True
         if outcome != OUTCOME_REFUSED:
@@ -822,7 +869,7 @@ class TradeRunner:
         if reason is not None:
             return False
         self.game.type_digits(text)
-        self.clock.sleep(self.cfg.settle_s)
+        self.clock.sleep(min(self.cfg.settle_s, 0.03))
         return True
 
     def _park_if_window_present(self) -> None:
@@ -878,9 +925,16 @@ class TradeRunner:
         The other side's offer is also re-checked against what was just read so a cancel-and-reopen
         swap during the read can never be paid with the previous trade's total.
         """
-        if not self._park():
-            return self._guard_reason, self._guard_frame
-        frame = self._capture()
+        if self._is_at_park():
+            reason, frame = self._input_problem()
+            self._guard_reason, self._guard_frame = reason, frame
+            if reason is not None:
+                return reason, frame
+            assert frame is not None
+        else:
+            if not self._park():
+                return self._guard_reason, self._guard_frame
+            frame = self._capture()
         if reading is not None and reading.own_summons_non_empty:
             return "OWN_SUMMONS_NOT_EMPTY", frame
         if not own_items_empty(frame):

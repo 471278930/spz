@@ -34,7 +34,7 @@ def test_the_table_lists_every_good_with_its_template_status(app):
     assert names == {"魔兽要诀", "大海龟"}
     hover_iid = next(i for i in children if app.tree.item(i, "text") == "魔兽要诀")
     hover = app.tree.item(hover_iid, "values")
-    assert hover[0] == "☑" and "0 / 3" in hover[7] and "还没采集图标" in hover[8]
+    assert hover[0] == "☑" and hover[6] == "0.01万" and "0 / 3" in hover[7] and "还没采集图标" in hover[8]
 
 
 def test_two_level_groups_checkboxes_and_shout_text_update(tmp_path):
@@ -78,11 +78,12 @@ def test_dialog_saves_group_alias_and_use_group_text(app):
     dialog.name_entry.insert(0, "超级金柳露")
     dialog.alias_entry.insert(0, "C66")
     dialog.use_group_text.select()
-    dialog.price.insert(0, "30000")
+    dialog.price.insert(0, "3")
     dialog._save()
     app.update()
     saved = app.c.goods.get("物品", "超级金柳露", "")
     assert saved is not None
+    assert saved.price == 30000
     assert saved.group == "消耗品" and saved.alias == "C66" and saved.use_group_text is True
     assert "消耗品=====3W" in app.shout_box.get("1.0", "end-1c")
 
@@ -92,11 +93,14 @@ def test_the_dialog_opens_for_a_row_and_saves_edits(app):
     good = app.c.goods.get("物品", "魔兽要诀", "火·魔力")
     dialog = GoodDialog(app, good)
     app.update()
+    assert dialog.price.get() == "0.01"
     dialog.price.delete(0, "end")
-    dialog.price.insert(0, "250")
+    dialog.price.insert(0, "2.5")
     dialog._save()
     app.update()
-    assert app.c.goods.get("物品", "魔兽要诀", "火·魔力").price == 250
+    assert app.c.goods.get("物品", "魔兽要诀", "火·魔力").price == 25000
+    hover = app.tree.item("物品|魔兽要诀|火·魔力", "values")
+    assert hover[6] == "2.5万"
 
 
 def test_a_bad_price_is_refused_in_the_dialog(app):
@@ -403,3 +407,18 @@ def test_switching_accounts_switches_sidebar_shout_text_independently(tmp_path):
         assert c.effective_shout_text(hwnd=0x101) == "#Y账号甲专属喊话"
     finally:
         window.destroy()
+
+
+def test_log_box_and_results_are_capped_to_max_lines(app):
+    app.update()
+    for i in range(15):
+        app._append(app.log_box, f"line-{i}", max_lines=5)
+    app.update()
+    lines = [ln for ln in app.log_box.get("1.0", "end-1c").splitlines() if ln]
+    assert lines == ["line-10", "line-11", "line-12", "line-13", "line-14"]
+
+    big = "\n".join(f"res-{i}" for i in range(20))
+    app._set_text(app.results, big, max_lines=4)
+    app.update()
+    rlines = [ln for ln in app.results.get("1.0", "end-1c").splitlines() if ln]
+    assert rlines == ["res-16", "res-17", "res-18", "res-19"]

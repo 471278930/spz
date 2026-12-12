@@ -146,12 +146,14 @@ class DirectAimer:
         self._armed_button = "left"
 
     def aim_press(self, game, rect: Rect, *, capture, move, press,
-                  text_field: bool = False, button: str = "left") -> AimResult:
+                  text_field: bool = False, button: str = "left",
+                  step_move=None) -> AimResult:
         target = rect.center()
         self.aimed.append(rect)
         self._armed_button = button
+        adjust = step_move if step_move is not None else move
         pressed = (capture() is not None
-                   and (game.pointer_client() == target or move(*target))
+                   and (game.pointer_client() == target or adjust(*target))
                    and press())
         outcome = OUTCOME_PRESSED if pressed else OUTCOME_REFUSED
         self.last = AimResult(outcome, target, target if pressed else None,
@@ -166,18 +168,21 @@ class DirectAimer:
             game.press()
         return True
 
-    def aim_hover(self, game, rect: Rect, *, capture, move) -> AimResult:
+    def aim_hover(self, game, rect: Rect, *, capture, move, step_move=None) -> AimResult:
         """The hover twin of ``aim_press``: one guarded capture, a move only if needed, no press."""
         target = rect.center()
         self.hovered.append(rect)
-        aimed = capture() is not None and (game.pointer_client() == target or move(*target))
+        adjust = step_move if step_move is not None else move
+        aimed = capture() is not None and (game.pointer_client() == target or adjust(*target))
         outcome = OUTCOME_AIMED if aimed else OUTCOME_REFUSED
         self.last = AimResult(outcome, target, target if aimed else None,
                               target if aimed else None, ((0, 0),) if aimed else ())
         return self.last
 
-    def tip_inside_now(self, game, rect: Rect, *, capture) -> bool:
-        """The pointer is the tip: inside the rect, after one guarded capture."""
+    def tip_inside_now(self, game, rect: Rect, *, capture, frame=None) -> bool:
+        """The pointer is the tip: inside the rect, after one guarded capture (or reusing ``frame``)."""
+        if frame is not None:
+            return _in_rect(rect, *game.pointer_client())
         return capture() is not None and _in_rect(rect, *game.pointer_client())
 
     def log(self, control: str, hit: bool | None = None) -> None:

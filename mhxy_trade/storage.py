@@ -13,20 +13,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Literal
 
-from .aiming import Aimer
-from .clicking import click_verified
+from .aiming import AIM_TOL, Aimer
+from .clicking import RETRY_SETTLE_S, click_verified
 from .config import Config
 from .imaging import save_png
 from .model import Clock, Game, Image, Rect
 from .server import set_server
 from .storage_layout import (
-    FLAG_OPTION_RECT, NPC_OPTION_RECT, POPUP_BODY_RECT,
-    POPUP_CLOSE_RECT, STORAGE_PARK_POINT, bag_slot_rect, page_button_rect,
-    warehouse_bag_slot_rect, warehouse_close_rect)
+    FLAG_OPTION_RECT, POPUP_BODY_RECT, POPUP_CLOSE_RECT, STORAGE_PARK_POINT, bag_slot_rect,
+    npc_option_rect, page_button_rect, warehouse_bag_slot_rect, warehouse_close_rect)
 from .storage_log import StorageLog
 from .storage_ui import (
-    SlotState, bag_overlay_present, bag_slots, bag_window_pos, bag_window_present, find_npc,
-    flag_dialog_present, flag_present, npc_dialog_present, page_buttons, popup_present,
+    SlotState, bag_overlay_present, bag_slots, bag_window_layout, bag_window_pos,
+    bag_window_present, find_npc, flag_dialog_option_rect, flag_dialog_present, flag_present,
+    locate_popup_text, npc_dialog_option_rect, npc_dialog_present, page_buttons, popup_present,
     warehouse_page_slots, warehouse_window_pos, warehouse_window_present)
 from .ui_state import trade_window_present
 
@@ -40,6 +40,24 @@ POLL_S = 0.2
 _NPC_F9_DELAY_S = 3.0
 _DARK_PIXEL_MAX = 10
 _DARK_FRAME_SHARE = 0.95
+
+
+def _option_click_rect(text_rect: Rect) -> Rect:
+    """Pad a located dialog text rect slightly so it meets TIP_MARGIN while staying on its row."""
+    return Rect(text_rect.x - 3, text_rect.y - 3, text_rect.w + 6, text_rect.h + 6)
+
+
+def _click_tol(rect: Rect) -> tuple[int, int]:
+    """Safe interior aim tolerance for storage controls.
+
+    Large targets (56x56 bag slots, 114x26 page buttons) accept a wider tolerance while keeping
+    >=10 px from every border and still requiring ``tip_inside``, avoiding a wasted second aim
+    iteration for 2-5 px errors.  Small targets (20x20 NPC, 18x17 close X) stay at +-1 px.
+    """
+    return (
+        max(AIM_TOL, min(14, rect.w // 2 - 10)),
+        max(AIM_TOL, min(14, rect.h // 2 - 10)),
+    )
 
 
 def _is_dark_loading_frame(frame: Image) -> bool:
@@ -114,17 +132,20 @@ class StorageRunner:
         assert states is not None
         self._occupied = sum(1 for state in states if state == "occupied")
         self._log.record("背包计数", "ok", occupied=self._occupied)
-        failed = self._ensure_bag(False)
-        if failed is not None:
-            return failed
 
         if self._occupied < self._threshold:
+            failed = self._ensure_bag(False)
+            if failed is not None:
+                return failed
             self._skip_until_occupied = None
             self._log.record("检查", "not_needed", occupied=self._occupied)
             return StorageOutcome("not_needed", 0, self._occupied, (),
                                   f"背包占用 {self._occupied} 格，少于 {self._threshold} 格")
         if (skip_if_trade_window and self._skip_until_occupied is not None
                 and self._occupied <= self._skip_until_occupied):
+            failed = self._ensure_bag(False)
+            if failed is not None:
+                return failed
             self._log.record("检查", "not_needed", occupied=self._occupied, detail="unchanged_after_zero_store")
             return StorageOutcome("not_needed", 0, self._occupied, (),
                                   f"背包占用 {self._occupied} 格（上次存仓无可存物品，占用未增加，跳过）")
@@ -133,20 +154,21 @@ class StorageRunner:
             if frame is not None and trade_window_present(frame):
                 return StorageOutcome("busy", 0, self._occupied, ("TRADE_WINDOW",),
                                       "交易窗口开着，先处理交易")
-        return self._run_flow()
+        return self._run_flow(bag_ready=True)
 
     # ---- the flow -----------------------------------------------------------------------------------------
-    def _run_flow(self) -> StorageOutcome:
-        failed = self._ensure_bag(True)
-        if failed is not None:
-            return failed
-        states, failed = self._read_bag_slots()
-        if failed is not None:
-            return failed
-        assert states is not None
+    def _run_flow(self, *, bag_ready: bool = False) -> StorageOutcome:
+        if not bag_ready:
+            failed = self._ensure_bag(True)
+            if failed is not None:
+                return failed
+            states, failed = self._read_bag_slots()
+            if failed is not None:
+                return failed
+            assert states is not None
+            self._occupied = sum(1 for state in states if state == "occupied")
         frame = self._last_frame
         assert frame is not None
-        self._occupied = sum(1 for state in states if state == "occupied")
         if not flag_present(frame, 0) or not flag_present(frame, 1):
             return self._fail("FLAG_MISSING", "第 1、2 格不是两面导标旗，拒绝存仓（没有发送任何物品右键）")
 
@@ -208,17 +230,26 @@ class StorageRunner:
 
     def _use_flag(self, slot: int, expected: str, control: str, *,
                   in_warehouse: bool = False) -> StorageOutcome | None:
-        pos = self._window_pos(in_warehouse=in_warehouse)
-        if pos is None:
-            return self._fail("WAREHOUSE_NOT_OPENED" if in_warehouse else "BAG_NOT_OPENED",
-                              "窗口标题不在画面上，读不到旗子所在格")
-        rect = (warehouse_bag_slot_rect(slot, pos) if in_warehouse
-                else bag_slot_rect(slot, pos))
+        if in_warehouse:
+            pos = self._window_pos(in_warehouse=True)
+            if pos is None:
+                return self._fail("WAREHOUSE_NOT_OPENED", "窗口标题不在画面上，读不到旗子所在格")
+            rect = warehouse_bag_slot_rect(slot, pos)
+        else:
+            frame = self._last_frame
+            layout = bag_window_layout(frame) if frame is not None else None
+            if layout is None:
+                return self._fail("BAG_NOT_OPENED", "窗口标题不在画面上，读不到旗子所在格")
+            pos, compact = layout
+            rect = bag_slot_rect(slot, pos, compact=compact)
         if not self._click(rect, expected, button="right", verify=flag_dialog_present,
                            tries=3, control=control):
             return self._fail("FLAG_DIALOG_TIMEOUT",
                               f"右键{control}后没有出现对话框（{self._guard_reason or '未命中'}）")
-        if not self._click(FLAG_OPTION_RECT, "flag_dialog",
+        live_opt = (flag_dialog_option_rect(self._last_frame)
+                    if self._last_frame is not None else None)
+        opt_rect = _option_click_rect(live_opt) if live_opt is not None else FLAG_OPTION_RECT
+        if not self._click(opt_rect, "flag_dialog",
                            verify=lambda f: not flag_dialog_present(f), tries=3,
                            control="送我去那里"):
             return self._fail("FLAG_OPTION_FAILED",
@@ -271,7 +302,10 @@ class StorageRunner:
                            tries=2, control="仓库管理员"):
             return self._fail("NPC_NOT_FOUND",
                               f"点仓库管理员后没有出现对话框（{self._guard_reason or '未命中'}）")
-        if not self._click(NPC_OPTION_RECT, "npc_dialog", verify=warehouse_window_present,
+        live_opt = (npc_dialog_option_rect(self._last_frame)
+                    if self._last_frame is not None else None)
+        opt_rect = _option_click_rect(live_opt) if live_opt is not None else npc_option_rect()
+        if not self._click(opt_rect, "npc_dialog", verify=warehouse_window_present,
                            tries=3, control="我要进行仓库操作"):
             return self._fail("WAREHOUSE_NOT_OPENED",
                               f"点“我要进行仓库操作”后仓库窗口没有出现（{self._guard_reason or '未命中'}）")
@@ -338,15 +372,17 @@ class StorageRunner:
     def _store_items(self) -> StorageOutcome | None:
         # Verify slots 0/1 in the warehouse's right bag panel really hold the two flags before right-clicking
         # items (guards against an unexpected knapsack/secondary tab being active).
-        first_frame = self._capture_raw()
+        first_frame = self._last_frame if self._last_frame is not None else self._capture_raw()
         if first_frame is None:
             return self._fail(self._guard_reason or "WINDOW_LOST")
         if not flag_present(first_frame, 0, in_warehouse=True) or not flag_present(first_frame, 1, in_warehouse=True):
             return self._fail("FLAG_MISSING", "仓库右侧背包第 1、2 格不是两面导标旗，拒绝存物")
+        frame: Image | None = first_frame
         for slot in range(2, 20):
-            frame = self._capture_raw()
             if frame is None:
-                return self._fail(self._guard_reason or "WINDOW_LOST")
+                frame = self._capture_raw()
+                if frame is None:
+                    return self._fail(self._guard_reason or "WINDOW_LOST")
             states = bag_slots(frame, in_warehouse=True)
             if "unknown" in states:
                 return self._fail("UNKNOWN_SLOT", "仓库右侧背包有格子判不准")
@@ -355,11 +391,13 @@ class StorageRunner:
             failed = self._store_one(slot)
             if failed is not None:
                 return failed
+            frame = self._last_frame
             if not any(s == "occupied" for s in states[slot + 1:]):
                 continue
-            frame = self._capture_raw()
             if frame is None:
-                return self._fail(self._guard_reason or "WINDOW_LOST")
+                frame = self._capture_raw()
+                if frame is None:
+                    return self._fail(self._guard_reason or "WINDOW_LOST")
             page_slots = warehouse_page_slots(frame)
             if "unknown" in page_slots:
                 return self._fail("UNKNOWN_SLOT", "仓库页有格子判不准")
@@ -367,6 +405,7 @@ class StorageRunner:
                 failed = self._next_page()
                 if failed is not None:
                     return failed
+                frame = self._last_frame
         if self._stored == 0:
             self._log.record("存物", "warning", detail="整趟没有存入任何物品")
         return None
@@ -393,7 +432,10 @@ class StorageRunner:
         return None
 
     def _close_popup(self) -> StorageOutcome | None:
-        if self._click(POPUP_BODY_RECT, "popup", verify=lambda f: not popup_present(f),
+        live_popup = (locate_popup_text(self._last_frame)
+                      if self._last_frame is not None else None)
+        body_rect = _option_click_rect(live_popup) if live_popup is not None else POPUP_BODY_RECT
+        if self._click(body_rect, "popup", verify=lambda f: not popup_present(f),
                        tries=1, control="弹框正文"):
             return None
         if self._click(POPUP_CLOSE_RECT, "popup", verify=lambda f: not popup_present(f),
@@ -506,39 +548,73 @@ class StorageRunner:
         self.game.move_path_to(x, y)
         return True
 
+    def _aim_step_move(self, x: int, y: int) -> bool:
+        """Short in-aim correction right after ``locate()`` confirmed the expected screen."""
+        if self.stop.is_set():
+            self._guard_reason = "STOPPED"
+            return False
+        if not self.game.window_ok():
+            self._guard_reason = "WINDOW_LOST"
+            return False
+        self.game.move_to(x, y)
+        return True
+
     def _aim_press(self, expected: str) -> bool:
         if self._capture_guarded(expected) is None:
             return False
         return self.aimer.press_in_place(self.game)
 
-    def _park(self) -> bool:
+    def _aim_press_after_aim(self) -> bool:
+        """Press right after ``locate()`` confirmed both the expected screen and cursor tip."""
+        if self.stop.is_set():
+            self._guard_reason = "STOPPED"
+            return False
+        if not self.game.window_ok():
+            self._guard_reason = "WINDOW_LOST"
+            return False
+        return self.aimer.press_in_place(self.game)
+
+    def _is_at_park(self) -> bool:
+        try:
+            return self.game.pointer_client() == STORAGE_PARK_POINT
+        except Exception:  # noqa: BLE001 - uninitialized virtual pointer simply isn't parked
+            return False
+
+    def _park(self, *, settle: bool = True) -> bool:
         if self.stop.is_set() or not self.game.window_ok():
             return False
         self.game.move_to(*STORAGE_PARK_POINT)
-        self.clock.sleep(self.cfg.settle_s)
+        if settle:
+            self.clock.sleep(self.cfg.settle_s)
         return True
 
     def _click(self, rect: Rect, expected: str, *, button: str = "left",
                verify: Callable[[Image], bool] | None = None, tries: int = 3,
                control: str = "") -> bool:
         def aim() -> str:
+            kw = ({"step_move": self._aim_step_move, "tol": _click_tol(rect)}
+                  if isinstance(self.aimer, Aimer) else {})
+            press_cb = (self._aim_press_after_aim if isinstance(self.aimer, Aimer)
+                        else lambda: self._aim_press(expected))
             result = self.aimer.aim_press(
                 self.game, rect,
                 capture=lambda: self._capture_guarded(expected),
                 move=lambda x, y: self._aim_move(expected, x, y),
-                press=lambda: self._aim_press(expected),
-                button=button)
+                press=press_cb,
+                button=button,
+                **kw)
             self.aimer.log(control)
             return result.outcome
 
         return click_verified(
             rect.center()[0], rect.center()[1],
             (lambda f: True) if verify is None else verify,
-            self.cfg.settle_s, self.clock, tries,
+            min(self.cfg.settle_s, RETRY_SETTLE_S), self.clock, tries,
             aim=aim,
             capture=self._capture_raw,
-            park=self._park,
-            move=lambda x, y: self._aim_move(expected, x, y))
+            park=lambda: self._park(settle=False),
+            move=lambda x, y: self._aim_move(expected, x, y),
+            already_parked=self._is_at_park())
 
     def _tap(self, keys: tuple[str, ...]) -> bool:
         if self.stop.is_set():

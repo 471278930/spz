@@ -516,3 +516,38 @@ def test_different_accounts_on_same_server_shout_independent_texts(tmp_path, mon
     assert c2.has_custom_shout_text(hwnd=0x101) is False
     assert "3W" in c2.effective_shout_text(hwnd=0x101)
     assert c2.effective_shout_text(hwnd=0x202) == "#Y账号乙收环装"
+
+
+def test_key_logs_persist_to_global_and_per_window_daily_files(tmp_path):
+    from datetime import datetime
+    from mhxy_trade.gui.controller import _WindowWorker, _safe_window_log_dir
+
+    srv = "山东5区[威海卫]"
+    w1 = GameWindow(0x101, f"梦幻西游 ONLINE - ({srv} - 甲[1])", "MHXYMainFrame", 10, Rect(0, 0, *CLIENT_SIZE))
+    c = _make_controller(tmp_path, [w1])
+    infos = c.scan_windows()
+    worker = c._workers[infos[0].hwnd]
+
+    c.log("等待交易窗口出现……")
+    c.log("开始运行（模式：auto）")
+    c._win_log(worker, "已自动喊话：#Y收货")
+    c._win_log(worker, "本笔结果：已成交，合计 30000 两")
+    c._win_log(worker, "出错了：RuntimeError: boom")
+
+    day = datetime.now().strftime("%Y%m%d")
+    global_log = (tmp_path / "logs" / "events" / f"{day}.log").read_text(encoding="utf-8")
+    win_log = (
+        tmp_path / "logs" / "windows" / _safe_window_log_dir(worker.info) / "events" / f"{day}.log"
+    ).read_text(encoding="utf-8")
+
+    # Key events persisted to both global and per-window daily files
+    assert "开始运行（模式：auto）" in global_log
+    assert "本笔结果：已成交，合计 30000 两" in global_log
+    assert "出错了：RuntimeError: boom" in global_log
+    assert "本笔结果：已成交，合计 30000 两" in win_log
+    assert "出错了：RuntimeError: boom" in win_log
+    assert worker.info.label in global_log
+    # High-frequency non-key noise is NOT written to key event files
+    assert "等待交易窗口出现" not in global_log
+    assert "已自动喊话" not in global_log
+    assert "已自动喊话" not in win_log

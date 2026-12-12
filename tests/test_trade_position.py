@@ -158,3 +158,37 @@ def test_changwan_title_band_tolerates_tiny_subpixel_drift_but_rejects_occlusion
     occluded = frame.copy()
     occluded[tb.y:tb.y + 10, tb.x + 100:tb.x + 160] = 0
     assert not trade_window_present(occluded)
+
+
+def test_allow_search_false_checks_known_and_default_without_full_scan(changwan):
+    ref = shot(CHANGWAN / "01-trade-empty.png")
+    moved = dragged(ref, -27, -8)
+
+    reset_trade_origin()
+    # Unknown dragged spot is skipped when allow_search=False, found when allow_search=True.
+    assert not trade_window_present(moved, allow_search=False)
+    assert trade_window_present(moved, allow_search=True)
+    assert trade_origin() == (-27, -8)
+
+    # Once remembered, allow_search=False matches immediately at the remembered spot...
+    assert trade_window_present(moved, allow_search=False)
+    # ...and also recognizes a return to the default position without a full scan.
+    assert trade_window_present(ref, allow_search=False)
+    assert trade_origin() == (0, 0)
+
+
+def test_coarse_locate_finds_dragged_window_with_cursor_and_rejects_warehouse():
+    from tests.helpers import paint_cursor
+
+    reset_trade_origin()
+    ref = shot(SHOTS / "01-window-just-opened-empty.png")
+    moved = dragged(ref, 35, 20)
+    tb = reference_title_band_rect()
+    paint_cursor(moved, (tb.x + 35 + 120, tb.y + 20 + 5))
+
+    assert trade_window_present(moved)
+    assert trade_origin() == (35, 20)
+
+    reset_trade_origin()
+    wh = shot(SHOTS / "storage-03-warehouse-open.png")
+    assert not trade_window_present(wh)

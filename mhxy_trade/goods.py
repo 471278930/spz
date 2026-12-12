@@ -11,16 +11,21 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .model import TradeReading
 from .pricebook import PriceBook, PriceRow
 
 VERSION = 1
+WAN = 10_000
+_WAN_TEXT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 MATCHES = ("", "ocr", "glyph", "signature")     # how a 悬停 variant's tooltip text is recognised
 DEFAULT_GROUP = "未分类"
 DEFAULT_SHOUT_PREFIX = "#Y天台收"
@@ -89,6 +94,61 @@ class Good:
     @property
     def full(self) -> bool:
         return self.target > 0 and self.collected >= self.target
+
+
+def silver_to_wan_str(price: int) -> str:
+    """Format an integer silver price in 万 (10,000) without trailing zeros (e.g. 30000 -> '3', 35000 -> '3.5', 500 -> '0.05')."""
+    whole, rem = divmod(price, WAN)
+    if rem == 0:
+        return str(whole)
+    return f"{whole}.{f'{rem:04d}'.rstrip('0')}"
+
+
+def silver_to_wan_number(price: int) -> int | float:
+    """Convert an integer silver price into an exact int/float value in 万 for Excel export."""
+    if price % WAN == 0:
+        return price // WAN
+    return float(Decimal(price) / Decimal(WAN))
+
+
+def parse_wan_to_silver(value: object, label: str = "单价") -> int:
+    """Parse a price expressed in 万 (10,000 silver) into an exact positive integer silver amount."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise GoodsError(f"{label}不能为空")
+    if isinstance(value, bool):
+        raise GoodsError(f"{label}必须是数字（不能是布尔值）")
+    from_float = False
+    if isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            raise GoodsError(f"{label}必须是有效数字（收到 {value!r}）")
+        dec = Decimal(str(value))
+        from_float = True
+    elif isinstance(value, Decimal):
+        if not value.is_finite():
+            raise GoodsError(f"{label}必须是有效数字（收到 {value!r}）")
+        dec = value
+    else:
+        raw = str(value).strip()
+        if raw.endswith(("万", "w", "W")):
+            raw = raw[:-1].strip()
+        if not _WAN_TEXT_RE.match(raw):
+            raise GoodsError(f"{label}必须是数字（单位：万，收到 {value!r}）")
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation as exc:
+            raise GoodsError(f"{label}必须是数字（单位：万，收到 {value!r}）") from exc
+
+    scaled = dec * WAN
+    nearest = scaled.to_integral_value()
+    diff = abs(scaled - nearest)
+    if diff != 0 and not (from_float and diff <= Decimal("1e-9")):
+        raise GoodsError(f"{label}换算成银两后必须是整数（最多 4 位小数，收到 {value!r}）")
+    silver = int(nearest)
+    if silver <= 0:
+        raise GoodsError(f"{label}必须大于 0")
+    return silver
 
 
 def format_price_w(price: int) -> str:

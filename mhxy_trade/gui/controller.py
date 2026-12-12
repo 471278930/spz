@@ -14,6 +14,7 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +50,15 @@ from ..winapi import (DEFAULT_SERVER, BackgroundGame, GameWindow, GameWindowNotR
 SETTINGS_FILE = "settings.json"
 _INVALID_PATH_CHARS = re.compile(r'[\\/:*?"<>|\s]+')
 _MAX_MEMORY_LOGS = 2000
+_KEY_LOG_TAGS = (
+    "本笔结果", "存仓", "失败", "出错", "异常", "警告",
+    "开始运行", "运行已停止", "正在停止", "已停止", "超限", "中止", "取消", "无法",
+)
+
+
+def is_key_log(text: str) -> bool:
+    """Whether a runtime log line is a key event that should be persisted to local disk."""
+    return any(tag in text for tag in _KEY_LOG_TAGS)
 
 
 def _append_capped(buf: list[str], line: str, limit: int = _MAX_MEMORY_LOGS) -> None:
@@ -200,6 +210,7 @@ class Controller:
         self._workers: dict[int, _WindowWorker] = {}
         self._all_logs: list[str] = []
         self._logs_lock = threading.Lock()
+        self._file_log_lock = threading.Lock()
         self._settings_lock = threading.RLock()
         self._hotkey_lock = threading.Lock()
         self._hotkey_refcount = 0
@@ -595,19 +606,44 @@ class Controller:
         with self._logs_lock:
             return list(self._all_logs)
 
+    def _persist_key_log(self, text: str, *, worker: _WindowWorker | None = None) -> None:
+        """Append key runtime logs to daily local files (global + per-window when applicable)."""
+        if not is_key_log(text):
+            return
+        now = datetime.now()
+        day = now.strftime("%Y%m%d")
+        ts = now.strftime("%Y-%m-%d %H:%M:%S")
+        global_line = f"{ts} [{worker.info.label}] {text}\n" if worker is not None else f"{ts} {text}\n"
+        targets: list[tuple[Path, str]] = [
+            (self.log_dir / "events" / f"{day}.log", global_line),
+        ]
+        if worker is not None:
+            win_dir = self.log_dir / "windows" / _safe_window_log_dir(worker.info) / "events"
+            targets.append((win_dir / f"{day}.log", f"{ts} {text}\n"))
+        with self._file_log_lock:
+            for path, line in targets:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(path, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+                except OSError:
+                    pass  # disk logging failure must never disrupt live trading
+
     def log(self, text: str) -> None:
         with self._logs_lock:
             _append_capped(self._all_logs, text)
+        self._persist_key_log(text)
         self.events.put(("log", text))
 
     def _win_log(self, worker: _WindowWorker, text: str) -> None:
         line = f"[{worker.info.label}] {text}"
         with worker.lock:
             _append_capped(worker.logs, text)
-            if "本笔结果" in text or "存仓" in text or "喊话" in text or "失败" in text or "出错" in text or "开始" in text or "停止" in text:
+            if (is_key_log(text) or "喊话" in text or "开始" in text or "停止" in text):
                 _append_capped(worker.results, text)
         with self._logs_lock:
             _append_capped(self._all_logs, line)
+        self._persist_key_log(text, worker=worker)
         self.events.put(("win_log", (worker.info.hwnd, text)))
 
     # ---- shared hotkey & OCR reader ---------------------------------------------------------------------------

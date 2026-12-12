@@ -83,8 +83,8 @@ _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN
 # The pointer travels from its current position to a target in short interpolated absolute moves
 # with a small pause between them (``move_path_to``): it arrives the way a hand would, instead of
 # jumping.
-_PATH_MOVES_MIN, _PATH_MOVES_MAX = 6, 10
-_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S = 0.010, 0.025
+_PATH_MOVES_MIN, _PATH_MOVES_MAX = 4, 6
+_PATH_STEP_SLEEP_MIN_S, _PATH_STEP_SLEEP_MAX_S = 0.008, 0.016
 
 
 @dataclass(frozen=True)
@@ -385,46 +385,87 @@ def _capture_grab(win: GameWindow) -> Image:
     return np.array(im.convert("RGB"), dtype=np.uint8)
 
 
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+class _PrintWindowBuffer:
+    """Per-thread reusable GDI DC + DIB buffer for PrintWindow captures of a given ``(w, h)``."""
+
+    def __init__(self, w: int, h: int) -> None:
+        self.w = w
+        self.h = h
+        self.mem_dc = 0
+        self.bmp = 0
+        self.old = 0
+        screen_dc = _user32.GetDC(0)
+        if not screen_dc:
+            raise OSError("无法获取屏幕 DC")
+        try:
+            self.mem_dc = _gdi32.CreateCompatibleDC(screen_dc)
+            if not self.mem_dc:
+                raise OSError("创建兼容 DC 失败")
+            self.bmp = _gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+            if not self.bmp:
+                raise OSError("创建兼容位图失败")
+            self.old = _gdi32.SelectObject(self.mem_dc, self.bmp)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            _user32.ReleaseDC(0, screen_dc)
+        self.bi = _BITMAPINFOHEADER(ctypes.sizeof(_BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        self.buf = ctypes.create_string_buffer(w * h * 4)
+
+    def close(self) -> None:
+        if self.mem_dc and self.old:
+            try:
+                _gdi32.SelectObject(self.mem_dc, self.old)
+            except Exception:
+                pass
+            self.old = 0
+        if self.bmp:
+            try:
+                _gdi32.DeleteObject(self.bmp)
+            except Exception:
+                pass
+            self.bmp = 0
+        if self.mem_dc:
+            try:
+                _gdi32.DeleteDC(self.mem_dc)
+            except Exception:
+                pass
+            self.mem_dc = 0
+
+    def __del__(self) -> None:
+        self.close()
+
+
+_PW_LOCAL = threading.local()
+
+
 def _capture_printwindow(win: GameWindow) -> Image:
     w, h = win.client.w, win.client.h
-    screen_dc = _user32.GetDC(0)
-    if not screen_dc:
-        raise OSError("无法获取屏幕 DC")
-    mem_dc = 0
-    bmp = 0
-    old = 0
-    try:
-        mem_dc = _gdi32.CreateCompatibleDC(screen_dc)
-        if not mem_dc:
-            raise OSError("创建兼容 DC 失败")
-        bmp = _gdi32.CreateCompatibleBitmap(screen_dc, w, h)
-        if not bmp:
-            raise OSError("创建兼容位图失败")
-        old = _gdi32.SelectObject(mem_dc, bmp)
-        if not _user32.PrintWindow(win.hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
-            raise OSError("PrintWindow 截图失败")
-
-        class BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
-                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
-                        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
-                        ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
-                        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
-
-        bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-        buf = ctypes.create_string_buffer(w * h * 4)
-        if not _gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bi), 0):
-            raise OSError("GetDIBits 读取截图数据失败")
-        bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
-        return np.ascontiguousarray(bgra[:, :, 2::-1])
-    finally:
-        if mem_dc and old:
-            _gdi32.SelectObject(mem_dc, old)
-        if bmp:
-            _gdi32.DeleteObject(bmp)
-        if mem_dc:
-            _gdi32.DeleteDC(mem_dc)
-        _user32.ReleaseDC(0, screen_dc)
+    cache: _PrintWindowBuffer | None = getattr(_PW_LOCAL, "buf", None)
+    if cache is None or cache.w != w or cache.h != h or not cache.mem_dc or not cache.bmp:
+        if cache is not None:
+            cache.close()
+        cache = _PrintWindowBuffer(w, h)
+        _PW_LOCAL.buf = cache
+    if not _user32.PrintWindow(win.hwnd, cache.mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
+        cache.close()
+        _PW_LOCAL.buf = None
+        raise OSError("PrintWindow 截图失败")
+    if not _gdi32.GetDIBits(cache.mem_dc, cache.bmp, 0, h, cache.buf, ctypes.byref(cache.bi), 0):
+        cache.close()
+        _PW_LOCAL.buf = None
+        raise OSError("GetDIBits 读取截图数据失败")
+    bgra = np.frombuffer(cache.buf, dtype=np.uint8).reshape(h, w, 4)
+    return np.ascontiguousarray(bgra[:, :, 2::-1])
 
 
 def capture_client(win: GameWindow, method: Literal["grab", "printwindow"]) -> Image:
@@ -738,10 +779,10 @@ class LiveGame:
             vk = 0x30 + int(ch)
             _send(_key(vk, False))
             try:
-                self._sleep(0.03)
+                self._sleep(0.02)
             finally:
                 _send(_key(vk, True))
-            self._sleep(0.03)
+            self._sleep(0.02)
 
     def press_backspaces(self, times: int) -> None:
         """Send ``times`` Backspace presses to clear the focused edit box."""
@@ -1008,9 +1049,9 @@ class BackgroundGame:
             vk = 0x30 + int(ch)
             sc = _scan_code(vk)
             _post_message(child, WM_KEYDOWN, vk, _key_lparam(sc))
-            self._sleep(0.03)
+            self._sleep(0.02)
             _post_message(child, WM_KEYUP, vk, _key_lparam(sc, up=True))
-            self._sleep(0.03)
+            self._sleep(0.02)
 
     def press_backspaces(self, times: int) -> None:
         if times < 0:

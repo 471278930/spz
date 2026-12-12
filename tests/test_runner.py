@@ -354,26 +354,27 @@ def test_every_trade_press_is_preceded_by_fresh_pointer_travel(one_item_trade):
     assert actions[press_at - 1] == ("move", *trade_point)      # ...then onto the button
 
 
-def test_neutral_defocus_press_is_sent_once_between_typing_and_the_checkbox(one_item_trade):
+def test_confirm_does_not_waste_a_separate_neutral_defocus_press(one_item_trade):
     s = one_item_trade()
     assert s.runner(mode="fill").run_once().kind == "filled"
     actions = acts(s.game)
     neutral = ("press", *neutral_rect().center())
-    assert actions.count(neutral) == 1
+    assert actions.count(neutral) == 0
     type_at = max(i for i, action in enumerate(actions) if action[0] == "type")
-    neutral_at = actions.index(neutral)
     box = checkbox_rect("own", "items")
     first_checkbox = next(i for i, action in enumerate(actions)
                           if action[0] == "press" and in_rect(box, action[1:]))
-    assert type_at < neutral_at < first_checkbox
+    assert type_at < first_checkbox
 
 
 def test_a_checkbox_that_only_reacts_after_a_defocus_click_still_fills(one_item_trade):
     # Live model: while the silver edit box keeps keyboard focus, the first click elsewhere is
-    # consumed as "leave the box".  The neutral click clears it, so the verified click still ticks.
+    # consumed as "leave the box".  The verified confirm click retries and still ticks without
+    # spending a separate neutral-strip aim.
     s = one_item_trade(require_defocus_for_checkbox=True)
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
+    assert hits(s.game, neutral_rect()) == []
 
 
 def test_no_neutral_press_in_observe_mode(one_item_trade):
@@ -387,10 +388,8 @@ def test_neutral_press_is_not_part_of_the_trade_button_path(one_item_trade):
     assert s.runner(mode="auto").run_once().kind == "completed"
     actions = acts(s.game)
     neutral = ("press", *neutral_rect().center())
-    assert actions.count(neutral) == 1  # one defocus press only, never retried
-    trade_at = actions.index(("press", *center(trade_button_rect())))
-    assert actions.index(neutral) < trade_at
-    assert neutral not in actions[trade_at - 2:trade_at]
+    assert actions.count(neutral) == 0
+    assert ("press", *center(trade_button_rect())) in actions
 
 
 def test_checkbox_budget_is_the_aim_attempt_budget(one_item_trade):
@@ -943,11 +942,11 @@ def test_aimed_confirm_ticks_the_box_with_a_17px_offset(one_item_trade, tmp_path
     s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
     out = s.runner(mode="fill").run_once()
     assert out.kind == "filled" and s.game.own_confirm_checked
-    regions = [silver_rect("own"), neutral_rect(), checkbox_rect("own", "items")]
-    assert [in_rect(r, p) for r, p in zip(regions, s.game.press_points[-3:])] == [True, True, True]
-    # the silver box and the neutral strip are not hit-tested controls in the fake: both are 'strays'
-    assert len(s.game.stray_clicks) == 2
-    assert in_rect(silver_rect("own"), s.game.stray_clicks[0]) and in_rect(neutral_rect(), s.game.stray_clicks[1])
+    regions = [silver_rect("own"), checkbox_rect("own", "items")]
+    assert [in_rect(r, p) for r, p in zip(regions, s.game.press_points[-2:])] == [True, True]
+    # the silver box is not a hit-tested control in the fake: only it is recorded as a 'stray'
+    assert len(s.game.stray_clicks) == 1
+    assert in_rect(silver_rect("own"), s.game.stray_clicks[0])
 
 
 def test_a_swallowed_confirm_press_is_retried_until_it_ticks(one_item_trade, tmp_path):
@@ -970,14 +969,14 @@ def test_confirm_exhaustion_cancels_and_lists_the_aim_attempts(one_item_trade, t
 
 
 def test_confirm_with_a_vanished_cursor_stops_the_run_without_cancelling(one_item_trade, tmp_path):
-    # Two tab presses, the silver box and the defocus click use the first four presses; then the
+    # Two tab presses and the silver box use the first three presses; then the
     # sprite is gone (a skin change), so every confirm attempt finds no cursor.
-    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], hide_after_presses=4))
+    s = one_item_trade(cursor_world=CursorWorld(offsets=[FAR], hide_after_presses=3))
     s.cfg = replace(s.cfg, log_dir=tmp_path / "logs")
     out = s.runner(mode="fill").run_once()
     assert out.kind == "aborted" and out.reasons[0] == "AIM_CURSOR_LOST"
     assert "找不到游戏光标" in out.reasons[1] and "尝试 4 次" in out.reasons[1]
-    assert s.stop.is_set() and len(s.game.press_points) == 4
+    assert s.stop.is_set() and len(s.game.press_points) == 3
 
 
 class _StubAimer:
@@ -1005,9 +1004,8 @@ def test_the_defocus_step_is_skipped_when_it_cannot_be_aimed(one_item_trade, tmp
 
 
 # ---- aimed clicks: the 交易 button -------------------------------------------------------------------------------
-# Presses before the trade button in an auto run: two tab switches, the silver box, the defocus
-# strip and the confirm box.
-PRESSES_BEFORE_TRADE = 5
+# Presses before the trade button in an auto run: two tab switches, the silver box and the confirm box.
+PRESSES_BEFORE_TRADE = 4
 
 
 def _break_aiming_after_the_confirm_press(scenario):
@@ -1427,3 +1425,16 @@ def test_silver_box_falls_back_to_staged_arrow_when_background_window_hides_ibea
     out = s.runner(mode="auto").run_once()
     assert out.kind == "completed" and out.total == 100
     assert any(in_rect(box, p) for p in s.game.press_points)
+
+
+def test_optimized_auto_trade_stays_fast_with_live_settle_s(one_item_trade, tmp_path):
+    # Live default settle_s=0.3, items-only, with a 17px cursor offset requiring 2-step aims:
+    # simulated sleep budget across the entire auto trade (wait_confirm -> read -> silver ->
+    # verify -> confirm -> trade -> closed) must stay compact (< 2.5 s of sleeps, down from ~10 s).
+    s = one_item_trade(after_trade="gone", cursor_world=CursorWorld(offsets=[FAR]))
+    s.cfg = replace(s.cfg, trade_kind="items", settle_s=0.3, log_dir=tmp_path / "logs")
+    out = s.runner(mode="auto").run_once()
+    assert out.kind == "completed" and out.total == 100
+    assert s.clock.now() < 2.5
+    assert hits(s.game, neutral_rect()) == []
+    assert not any(in_rect(cancel_button_rect(), p) for p in s.game.press_points)

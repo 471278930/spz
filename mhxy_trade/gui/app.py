@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 
-from ..goods import DEFAULT_SHOUT_PREFIX, Good, GoodsError
+from ..goods import DEFAULT_SHOUT_PREFIX, Good, GoodsError, parse_wan_to_silver, silver_to_wan_str
 from ..server import SERVER_LABELS
 from ..winapi import current_process_elevated
 from .controller import Controller, ControllerError
@@ -18,6 +18,8 @@ FONT = "Microsoft YaHei UI"
 MODES = {"观察（只识别）": "observe", "填价（填金额并勾确认）": "fill", "全自动（自动点交易）": "auto"}
 TRADE_KINDS = {"只交易物品": "items", "只交易召唤兽": "summons", "物品和召唤兽": "both"}
 MATCH_LABELS = {"OCR 文字识别": "ocr", "像素模板（逐字）": "glyph"}
+_MAX_LOG_BOX_LINES = 1000
+_MAX_RESULT_BOX_LINES = 500
 
 
 def font(size: int = 13, weight: str = "normal"):
@@ -259,7 +261,7 @@ class App(ctk.CTk):
             ("类别", 56),
             ("识别", 105),
             ("变体", 105),
-            ("单价", 72),
+            ("单价(万)", 84),
             ("已收 / 目标", 90),
             ("模板", 130),
         )
@@ -376,7 +378,7 @@ class App(ctk.CTk):
                         g.category,
                         how,
                         g.variant or "—",
-                        g.price,
+                        f"{silver_to_wan_str(g.price)}万",
                         f"{g.collected} / {target}" + ("  已满" if g.full else ""),
                         status,
                     ),
@@ -741,7 +743,7 @@ class App(ctk.CTk):
                            text_color="#ffffff" if h == hwnd else TEXT)
         self._update_window_card(hwnd)
         self._sync_log_filter()
-        self._set_text(self.results, "\n".join(self.c.window_results(hwnd)))
+        self._set_text(self.results, "\n".join(self.c.window_results(hwnd)), max_lines=_MAX_RESULT_BOX_LINES)
         self._refresh_buttons()
 
     def _apply_config(self, cfg: dict) -> None:
@@ -890,7 +892,11 @@ class App(ctk.CTk):
 
     # ---- log page ---------------------------------------------------------------------------------------------
     def _log_page(self, page) -> None:
-        row = self.title_row(page, "日志", "运行和采集过程的记录；可以只看某一个窗口的日志")
+        row = self.title_row(
+            page,
+            "日志",
+            f"运行和采集过程的记录（界面保留最近 {_MAX_LOG_BOX_LINES} 条，关键日志自动保存至 logs/events/）",
+        )
         ctk.CTkButton(row, text="清空", width=80, height=32, fg_color=PANEL2, hover_color=LINE,
                       command=lambda: self._set_text(self.log_box, "")).pack(side="right")
         self.log_filter = ctk.CTkOptionMenu(row, values=["全部窗口"], width=230, height=32, font=font(12),
@@ -926,19 +932,39 @@ class App(ctk.CTk):
             info = self.c.window_info(hwnd)
             label = info.label if info else f"{hwnd:#x}"
             lines = [f"[{label}] {text}" for text in self.c.window_logs(hwnd)]
-        self._set_text(self.log_box, "\n".join(lines))
+        self._set_text(self.log_box, "\n".join(lines), max_lines=_MAX_LOG_BOX_LINES)
 
     @staticmethod
-    def _set_text(box, text: str) -> None:
+    def _trim_box(box, max_lines: int) -> None:
+        if max_lines <= 0:
+            return
+        try:
+            total = int(str(box.index("end-1c")).split(".")[0])
+        except (ValueError, AttributeError):
+            return
+        # Trailing newline adds one empty final line in Tk Text widgets.
+        excess = total - (max_lines + 1)
+        if excess > 0:
+            box.delete("1.0", f"{excess + 1}.0")
+
+    @classmethod
+    def _set_text(cls, box, text: str, *, max_lines: int | None = None) -> None:
+        if max_lines is not None and max_lines > 0 and text:
+            parts = text.splitlines()
+            if len(parts) > max_lines:
+                text = "\n".join(parts[-max_lines:])
         box.configure(state="normal")
         box.delete("1.0", "end")
-        box.insert("1.0", text)
+        if text:
+            box.insert("1.0", text + "\n")
         box.configure(state="disabled")
 
-    @staticmethod
-    def _append(box, line: str) -> None:
+    @classmethod
+    def _append(cls, box, line: str, *, max_lines: int | None = None) -> None:
         box.configure(state="normal")
         box.insert("end", line + "\n")
+        if max_lines is not None:
+            cls._trim_box(box, max_lines)
         box.see("end")
         box.configure(state="disabled")
 
@@ -948,9 +974,9 @@ class App(ctk.CTk):
             while True:
                 kind, value = self.c.events.get_nowait()
                 if kind == "log":
-                    self._append(self.log_box, value)
+                    self._append(self.log_box, value, max_lines=_MAX_LOG_BOX_LINES)
                     if "本笔结果" in value or "喊话" in value:
-                        self._append(self.results, value)
+                        self._append(self.results, value, max_lines=_MAX_RESULT_BOX_LINES)
                     if self.log_listener is not None:
                         self.log_listener(value)
                 elif kind == "win_log":
@@ -958,11 +984,11 @@ class App(ctk.CTk):
                     info = self.c.window_info(hwnd)
                     label = info.label if info else f"{hwnd:#x}"
                     if self._log_filter_hwnd in (None, hwnd):
-                        self._append(self.log_box, f"[{label}] {text}")
+                        self._append(self.log_box, f"[{label}] {text}", max_lines=_MAX_LOG_BOX_LINES)
                     if self._selected_hwnd in (None, hwnd) and any(
                         tag in text for tag in ("本笔结果", "存仓", "失败", "出错", "开始", "停止")
                     ):
-                        self._append(self.results, text)
+                        self._append(self.results, text, max_lines=_MAX_RESULT_BOX_LINES)
                     if self.log_listener is not None:
                         self.log_listener(text)
                 elif kind == "win_state":
@@ -1085,7 +1111,11 @@ class GoodDialog(ctk.CTkToplevel):
         self.match.set(next((k for k, v in MATCH_LABELS.items() if good and v == good.match), "OCR 文字识别"))
         self.variant = self._field("变体（提示框里的文字）", good.variant if good else "",
                                    "例如 否定信仰；多段用 · 分隔，如 火·魔力")
-        self.price = self._field("收购单价", str(good.price) if good else "", "每个多少银两")
+        self.price = self._field(
+            "收购单价（万）",
+            silver_to_wan_str(good.price) if good else "",
+            "单位：万，例如 3 表示 30000，0.5 表示 5000",
+        )
         self.target = self._field("累计收购数量", str(good.target) if good else "0", "收够这个数量就不再收；0 = 不限")
         self.slot_label = ctk.CTkLabel(self.body, text="", font=font(13, "bold"), text_color=TEXT, wraplength=500, justify="left")
         self.slot_label.pack(anchor="w", pady=(14, 4), **pad)
@@ -1180,15 +1210,16 @@ class GoodDialog(ctk.CTkToplevel):
         try:
             category = self.category.get()
             hover = category == "物品" and bool(self.hover.get())
-            price, target = self.price.get().strip(), self.target.get().strip() or "0"
-            if not price.isdigit() or not target.isdigit():
-                raise ControllerError("单价和收购数量必须是整数")
+            price_text, target = self.price.get().strip(), self.target.get().strip() or "0"
+            if not target.isdigit():
+                raise ControllerError("累计收购数量必须是整数")
+            price = parse_wan_to_silver(price_text, "收购单价（万）")
             good = Good(
                 category,
                 self._good_name(),
                 "名称" if category == "召唤兽" else ("悬停" if hover else "图标"),
                 self.variant.get().strip() if hover else "",
-                int(price),
+                price,
                 target=int(target),
                 match=MATCH_LABELS[self.match.get()] if hover else "",
                 group=self.group_entry.get().strip(),

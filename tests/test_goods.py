@@ -6,7 +6,8 @@ import pytest
 from mhxy_trade.config import Config
 from mhxy_trade.decision import Reason, decide
 from mhxy_trade.goods import (DEFAULT_GROUP, Good, GoodsError, GoodsStore, build_shout_text,
-                              format_price_w)
+                              format_price_w, parse_wan_to_silver, silver_to_wan_number,
+                              silver_to_wan_str)
 from mhxy_trade.model import ItemSlot, SummonSlot, TradeReading
 from mhxy_trade.pricebook import PriceBook
 
@@ -190,6 +191,30 @@ def test_format_price_w():
     assert format_price_w(500) == "500"
 
 
+def test_wan_price_conversions_and_validation():
+    assert silver_to_wan_str(30000) == "3"
+    assert silver_to_wan_str(35000) == "3.5"
+    assert silver_to_wan_str(12500) == "1.25"
+    assert silver_to_wan_str(500) == "0.05"
+    assert silver_to_wan_str(1) == "0.0001"
+    assert silver_to_wan_number(30000) == 3 and type(silver_to_wan_number(30000)) is int
+    assert silver_to_wan_number(35000) == 3.5
+
+    assert parse_wan_to_silver(3) == 30000
+    assert parse_wan_to_silver(3.5) == 35000
+    assert parse_wan_to_silver("0.05") == 500
+    assert parse_wan_to_silver("0.025") == 250
+    assert parse_wan_to_silver("0.0001") == 1
+    assert parse_wan_to_silver("3.5万") == 35000
+    assert parse_wan_to_silver("2.5W") == 25000
+    # IEEE-754 formula artifact from Excel (e.g. =0.1+0.2) resolves cleanly to exact silver
+    assert parse_wan_to_silver(0.1 + 0.2) == 3000
+
+    for bad in (None, "", "  ", True, False, 0, -1, "-2", "abc", "0.00005", 0.00005, float("nan"), float("inf")):
+        with pytest.raises(GoodsError):
+            parse_wan_to_silver(bad)
+
+
 def test_build_shout_text_handles_aliases_and_group_dedup():
     goods = [
         Good("物品", "货物1", "图标", "", 30000, group="杂货", alias="货物1别名"),
@@ -233,16 +258,29 @@ def test_excel_export_and_import_round_trip_and_overwrite_semantics(tmp_path):
     xlsx = s.export_excel(tmp_path / "goods.xlsx")
     assert xlsx.exists()
 
-    # Overwrite into a fresh store preserves empty group as "" (not "未分类").
+    # Exported workbook writes prices in 万 under the "单价(万)" header.
+    from openpyxl import load_workbook
+    wb = load_workbook(xlsx, data_only=True)
+    ws = wb.active
+    headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+    assert "单价(万)" in headers
+    price_col = headers.index("单价(万)") + 1
+    exported_prices = {ws.cell(r, 3).value: ws.cell(r, price_col).value for r in range(2, ws.max_row + 1)}
+    wb.close()
+    assert exported_prices == {"包子": 0.01, "魔兽要诀": 3, "大海龟": 0.02}
+
+    # Overwrite into a fresh store preserves exact silver prices & empty group as "" (not "未分类").
     fresh = GoodsStore(tmp_path / "fresh.json")
     fresh.upsert(Good("物品", "旧货物", "图标", "", 50))
     count = fresh.import_excel(xlsx)
     assert count == 3
     assert fresh.get("物品", "旧货物", "") is None
     bun = fresh.get("物品", "包子", "")
-    assert bun.group == "" and bun.alias == "大包子" and bun.collected == 4 and bun.enabled is True
+    assert bun.price == 100 and bun.group == "" and bun.alias == "大包子" and bun.collected == 4 and bun.enabled is True
     book = fresh.get("物品", "魔兽要诀", "神佑复生")
-    assert book.match == "glyph" and book.group == "兽诀" and book.use_group_text is True and book.enabled is False
+    assert book.price == 30000 and book.match == "glyph" and book.group == "兽诀" and book.use_group_text is True and book.enabled is False
+    turtle = fresh.get("召唤兽", "大海龟", "")
+    assert turtle.price == 200
 
 
 def test_excel_import_preserves_collected_when_blank_and_rolls_back_on_error(tmp_path):
@@ -252,30 +290,43 @@ def test_excel_import_preserves_collected_when_blank_and_rolls_back_on_error(tmp
     xlsx = tmp_path / "edit.xlsx"
     wb = Workbook()
     ws = wb.active
-    ws.append(["货物分类", "类别", "名称", "货物别名", "识别方式", "变体", "悬停识别方式", "单价",
+    ws.append(["货物分类", "类别", "名称", "货物别名", "识别方式", "变体", "悬停识别方式", "单价(万)",
                "累计收购数量", "已收数量", "是否按分类名输出文本", "是否收购"])
-    ws.append(["药品", "物品", "包子", "香包子", "图标", "", "", 150.0, 20, None, "否", "是"])
-    ws.append(["宝宝", "召唤兽", "树怪", "树", "名称", "", "", 500, None, 3, "是", "否"])
+    ws.append(["药品", "物品", "包子", "香包子", "图标", "", "", 1.5, 20, None, "否", "是"])
+    ws.append(["宝宝", "召唤兽", "树怪", "树", "名称", "", "", 5, None, 3, "是", "否"])
     wb.save(xlsx)
     wb.close()
 
     assert s.import_excel(xlsx) == 2
     assert s.get("物品", "包子", "").collected == 7
-    assert s.get("物品", "包子", "").price == 150
+    assert s.get("物品", "包子", "").price == 15000
     tree = s.get("召唤兽", "树怪", "")
-    assert tree.collected == 3 and tree.use_group_text is True and tree.enabled is False
+    assert tree.price == 50000 and tree.collected == 3 and tree.use_group_text is True and tree.enabled is False
+
+    # Legacy header "单价" is also accepted and parsed in 万; trading decision uses exact silver integer.
+    legacy_xlsx = tmp_path / "legacy.xlsx"
+    wb_legacy = Workbook()
+    ws_legacy = wb_legacy.active
+    ws_legacy.append(["类别", "名称", "识别方式", "单价", "是否收购"])
+    ws_legacy.append(["物品", "飞行符", "图标", 3.5, "是"])
+    wb_legacy.save(legacy_xlsx)
+    wb_legacy.close()
+    assert s.import_excel(legacy_xlsx) == 1
+    assert s.get("物品", "飞行符", "").price == 35000
+    d = decide(reading([ItemSlot(0, "known", "飞行符", None, 2)]), s.active_price_book(), CFG, goods=s)
+    assert d.accept and d.total == 70000
 
     # Bad row rolls back atomically: existing store remains untouched.
     bad_xlsx = tmp_path / "bad.xlsx"
     wb2 = Workbook()
     ws2 = wb2.active
-    ws2.append(["类别", "名称", "识别方式", "单价", "是否收购"])
-    ws2.append(["物品", "飞行符", "图标", 500, "是"])
+    ws2.append(["类别", "名称", "识别方式", "单价(万)", "是否收购"])
+    ws2.append(["物品", "包子", "图标", 0.5, "是"])
     ws2.append(["物品", "坏单价", "图标", True, "是"])
     wb2.save(bad_xlsx)
     wb2.close()
 
     with pytest.raises(GoodsError, match="第 3 行"):
         s.import_excel(bad_xlsx)
-    assert s.get("物品", "包子", "") is not None
-    assert s.get("物品", "飞行符", "") is None
+    assert s.get("物品", "飞行符", "") is not None
+    assert s.get("物品", "包子", "") is None

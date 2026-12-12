@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from .aiming import AIM_CLICK_ATTEMPTS, OUTCOME_AIMED, OUTCOME_REFUSED
+from .aiming import AIM_CLICK_ATTEMPTS, OUTCOME_AIMED, OUTCOME_REFUSED, Aimer
 from .clicking import TRAVEL_S
 from .layout import slot_rect
 from .model import Clock, Image
@@ -47,7 +47,9 @@ def read_hover(game, aimer, store: TemplateStore, index: int, item: str, lines: 
                capture: Callable[[], Image | None], park: Callable[[], bool],
                move: Callable[[int, int], bool], clock: Clock, settle_s: float, poll_s: float,
                timeout_s: float, check_stop: Callable[[], None] | None = None,
-               tries: int = AIM_CLICK_ATTEMPTS) -> HoverResult:
+               tries: int = AIM_CLICK_ATTEMPTS,
+               step_move: Callable[[int, int], bool] | None = None,
+               already_parked: bool = False) -> HoverResult:
     """Hover other-side slot ``index`` (holding ``item``) and read its tooltip, up to ``tries`` times.
 
     ``capture`` returns None when the caller's guard refuses; ``park``/``move`` return False then.
@@ -74,27 +76,28 @@ def read_hover(game, aimer, store: TemplateStore, index: int, item: str, lines: 
         attempts.append((outcome, hit))
         aimer.log(control, hit)
 
-    for _ in range(tries):
-        if not park():
-            return finish(refused=True)
+    for attempt in range(tries):
+        if not (already_parked and attempt == 0):
+            if not park():
+                return finish(refused=True)
+            clock.sleep(TRAVEL_S)
         # Resolve the slot after parking (the park guard locates a dragged trade window).
         rect = slot_rect("other", index)
-        clock.sleep(TRAVEL_S)
         if not move(*rect.center()):
             return finish(refused=True)
-        clock.sleep(settle_s)
-        aim = aimer.aim_hover(game, rect, capture=grab, move=move)
+        aim_kwargs = {"step_move": step_move} if (step_move is not None and isinstance(aimer, Aimer)) else {}
+        aim = aimer.aim_hover(game, rect, capture=grab, move=move, **aim_kwargs)
         if aim.outcome == OUTCOME_REFUSED:
             return finish(refused=True)
         if aim.outcome != OUTCOME_AIMED:
             record(aim.outcome, None)
             continue
         try:
-            read, box = _poll_tooltip(grab, store, index, item, lines, clock, poll_s, timeout_s,
-                                      check_stop)
+            read, box, tip_frame = _poll_tooltip(grab, store, index, item, lines, clock, poll_s,
+                                                 timeout_s, check_stop)
         except _Refused:
             return finish(refused=True)
-        if read.state == "absent" or not aimer.tip_inside_now(game, rect, capture=grab):
+        if read.state == "absent" or not aimer.tip_inside_now(game, rect, capture=grab, frame=tip_frame):
             record(OUTCOME_AIMED, False)
             continue
         record(OUTCOME_AIMED, True)
@@ -104,7 +107,7 @@ def read_hover(game, aimer, store: TemplateStore, index: int, item: str, lines: 
 
 def _poll_tooltip(grab: Callable[[], Image | None], store: TemplateStore, index: int, item: str,
                   lines: tuple[int, ...], clock: Clock, poll_s: float, timeout_s: float,
-                  check_stop: Callable[[], None] | None) -> tuple[TooltipRead, Image | None]:
+                  check_stop: Callable[[], None] | None) -> tuple[TooltipRead, Image | None, Image | None]:
     """Capture until a tooltip shows over slot ``index`` (or ``timeout_s`` passes); read it and copy its box."""
     deadline = clock.now() + timeout_s
     while True:
@@ -117,6 +120,6 @@ def _poll_tooltip(grab: Callable[[], Image | None], store: TemplateStore, index:
         read = read_tooltip(frame, index, item, store, lines)
         if read.state != "absent":
             box = find_tooltip(frame, index)
-            return read, (box.crop(frame).copy() if box is not None else None)
+            return read, (box.crop(frame).copy() if box is not None else None), frame
         if clock.now() >= deadline:
-            return read, None
+            return read, None, None

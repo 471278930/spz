@@ -333,7 +333,7 @@ def test_move_path_to_walks_an_interpolated_path_ending_at_the_target(monkeypatc
     game, clock, moves, sent = _pathed_game(monkeypatch, start=(0, 0))
     game.move_path_to(300, 200)
 
-    assert 6 <= len(moves) <= 10
+    assert winapi._PATH_MOVES_MIN <= len(moves) <= winapi._PATH_MOVES_MAX
     assert moves[-1] == (300, 200)  # the last move is exactly the target, not near it
     assert all(0 <= x < CLIENT_SIZE[0] and 0 <= y < CLIENT_SIZE[1] for x, y in moves)
     flags = [i.mi.dwFlags for (i,) in sent]

@@ -21,10 +21,11 @@ from tests.helpers import center, crop_qty, crop_row, crop_silver, crop_slot, in
 
 
 # A read that opens on the items view starts with three captures (read start, park guard, items frame);
-# the first 召唤兽 attempt then takes four guard/aim captures (park, move, aim, press) and a park guard,
-# so its first verification poll is the 9th capture.  A failed attempt costs those five plus the polls.
-FIRST_VERIFICATION = 9
-CAPTURES_PER_ATTEMPT = 5 + VERIFY_POLLS
+# the first 召唤兽 attempt skips the opening park (already parked) and takes three guard/aim captures
+# (move, aim, post-press park), so its first verification poll is the 7th capture.  Subsequent retry
+# attempts add an opening park guard (4 guard/aim captures plus VERIFY_POLLS).
+FIRST_VERIFICATION = 7
+CAPTURES_PER_ATTEMPT = 4 + VERIFY_POLLS
 
 
 def make_reader(game, enrolled, cfg=CFG, clock=None, stop=None, aimer=None) -> TradeReader:

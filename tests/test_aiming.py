@@ -233,7 +233,7 @@ def test_locate_needs_two_identical_consecutive_measurements():
     assert locate(seq, RECT, world.capture, world.sleep) == (20, 20)
     assert world.events.count(("capture",)) == 3
     world = World([(0, 0)], reroll=False, start=(0, 0))
-    seq = SequenceFinder([(10, 10), (20, 20), (10, 10), (20, 20)])
+    seq = SequenceFinder([(10, 10), (20, 20)] * (LOCATE_TRIES // 2 + 1))
     assert locate(seq, RECT, world.capture, world.sleep) is None
 
 
@@ -467,3 +467,21 @@ def test_build_aimer_saves_the_frame_it_could_not_find_the_cursor_in(fixture_fra
     with pytest.raises(AimSetupError):
         build_aimer(game, replace(CFG, log_dir=tmp_path), FakeClock())
     assert list((tmp_path / "diag").glob("aim-setup-fail-*.png"))
+
+
+def test_tip_inside_now_reuses_tooltip_frame_and_rejects_drifted_pointer():
+    world = World([(12, -5)], reroll=False, start=(335, 111))
+    game = SimpleNamespace(pointer_client=world.read_pointer)
+    step_moves = []
+    aimer = make_aimer(world)
+    res = aimer.aim_hover(game, RECT, capture=world.capture, move=world.move,
+                          step_move=lambda x, y: step_moves.append((x, y)) or world.move(x, y))
+    assert res.outcome == "aimed" and len(step_moves) == 1
+    captured_frame = world.capture()
+    before_captures = world.events.count(("capture",))
+    # Same frame + unchanged pointer: verifies with 0 extra captures.
+    assert aimer.tip_inside_now(game, RECT, capture=world.capture, frame=captured_frame) is True
+    assert world.events.count(("capture",)) == before_captures
+    # Pointer drifted after aim_hover: immediately rejected even with the old frame.
+    world.pointer = (world.pointer[0] + 60, world.pointer[1])
+    assert aimer.tip_inside_now(game, RECT, capture=world.capture, frame=captured_frame) is False
